@@ -1,0 +1,330 @@
+"""Optional local text-to-speech output for Lynx."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import importlib.util
+import queue
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+from typing import Callable, Protocol
+import wave
+
+
+DEFAULT_MAX_SPEECH_CHARS = 4_000
+CODE_BLOCK_OMITTED = "Code block omitted."
+
+
+def normalize_text_for_speech(
+    text: str,
+    *,
+    max_chars: int = DEFAULT_MAX_SPEECH_CHARS,
+) -> str:
+    """Derive bounded spoken prose without changing the visible response."""
+
+    speech = str(text or "")
+    speech = re.sub(
+        r"```[^\n]*\n.*?```",
+        f"\n{CODE_BLOCK_OMITTED}\n",
+        speech,
+        flags=re.DOTALL,
+    )
+    speech = re.sub(r"```.*?```", f" {CODE_BLOCK_OMITTED} ", speech, flags=re.DOTALL)
+    speech = re.sub(r"```.*$", f" {CODE_BLOCK_OMITTED} ", speech, flags=re.DOTALL)
+    speech = re.sub(r"^\s{0,3}#{1,6}\s+", "", speech, flags=re.MULTILINE)
+    speech = re.sub(r"^\s*[-*+]\s+", ". ", speech, flags=re.MULTILINE)
+    speech = re.sub(r"^\s*\d+[.)]\s+", ". ", speech, flags=re.MULTILINE)
+    speech = re.sub(r"!\[([^]]*)\]\([^)]*\)", r"\1", speech)
+    speech = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", speech)
+    speech = re.sub(r"https?://\S+", "link", speech)
+    speech = re.sub(r"`([^`]+)`", r"\1", speech)
+    speech = re.sub(r"[*_~>|]", " ", speech)
+    speech = re.sub(r"(?<=\d)\.(?=\d)", " point ", speech)
+    speech = re.sub(r"(?<=\d):(?=\d)", " port ", speech)
+    speech = " ".join(speech.split()).strip()
+
+    if len(speech) <= max_chars:
+        return speech
+    suffix = ". Response shortened for speech."
+    prefix = speech[: max(1, max_chars - len(suffix)) + 1]
+    if " " not in prefix:
+        return ""
+    return prefix.rsplit(" ", 1)[0].rstrip() + suffix
+
+
+class SpeechSynthesizer(Protocol):
+    def availability_error(self) -> str | None: ...
+
+    def initialize(self) -> None: ...
+
+    def synthesize(
+        self,
+        text: str,
+        output_path: Path,
+        *,
+        volume: float,
+        length_scale: float,
+    ) -> None: ...
+
+    def shutdown(self) -> None: ...
+
+
+class AudioPlayer(Protocol):
+    def availability_error(self) -> str | None: ...
+
+    def play(self, audio_path: Path, cancelled: Callable[[], bool]) -> None: ...
+
+    def stop(self) -> None: ...
+
+
+class PiperSynthesizer:
+    """Thin adapter around the current OHF Piper Python package."""
+
+    def __init__(self, voice_model_path: str | Path):
+        self.voice_model_path = Path(voice_model_path).expanduser()
+        self.voice_config_path = Path(str(self.voice_model_path) + ".json")
+        self._voice = None
+
+    def availability_error(self) -> str | None:
+        if importlib.util.find_spec("piper") is None:
+            return "piper-tts is not installed in the Lynx virtual environment"
+        if not self.voice_model_path.is_file():
+            return f"Piper voice model not found: {self.voice_model_path}"
+        if not self.voice_config_path.is_file():
+            return f"Piper voice configuration not found: {self.voice_config_path}"
+        return None
+
+    def initialize(self) -> None:
+        error = self.availability_error()
+        if error:
+            raise RuntimeError(error)
+        if self._voice is None:
+            from piper import PiperVoice
+
+            self._voice = PiperVoice.load(
+                self.voice_model_path,
+                config_path=self.voice_config_path,
+            )
+
+    def synthesize(
+        self,
+        text: str,
+        output_path: Path,
+        *,
+        volume: float,
+        length_scale: float,
+    ) -> None:
+        self.initialize()
+        from piper.config import SynthesisConfig
+
+        synthesis_config = SynthesisConfig(
+            volume=volume,
+            length_scale=length_scale,
+        )
+        with wave.open(str(output_path), "wb") as wav_file:
+            self._voice.synthesize_wav(
+                text,
+                wav_file,
+                syn_config=synthesis_config,
+            )
+
+    def shutdown(self) -> None:
+        self._voice = None
+
+
+class SubprocessAudioPlayer:
+    """Play WAV files through an available local Debian audio command."""
+
+    PLAYER_COMMANDS = ("pw-play", "paplay", "aplay")
+
+    def __init__(self):
+        self.player_path = next(
+            (shutil.which(command) for command in self.PLAYER_COMMANDS if shutil.which(command)),
+            None,
+        )
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen | None = None
+
+    def availability_error(self) -> str | None:
+        if self.player_path is None:
+            return "no supported audio player found (pw-play, paplay, or aplay)"
+        return None
+
+    def play(self, audio_path: Path, cancelled: Callable[[], bool]) -> None:
+        error = self.availability_error()
+        if error:
+            raise RuntimeError(error)
+        process = subprocess.Popen(
+            [self.player_path, str(audio_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        with self._lock:
+            self._process = process
+        try:
+            while process.poll() is None:
+                if cancelled():
+                    self.stop()
+                    try:
+                        process.wait(timeout=1)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=1)
+                    return
+                try:
+                    process.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+            _, stderr = process.communicate()
+            if process.returncode:
+                detail = (stderr or "").strip()
+                raise RuntimeError(detail or f"audio player exited with status {process.returncode}")
+        finally:
+            with self._lock:
+                if self._process is process:
+                    self._process = None
+
+    def stop(self) -> None:
+        with self._lock:
+            process = self._process
+        if process is not None and process.poll() is None:
+            process.terminate()
+
+
+@dataclass(frozen=True)
+class SpeechRequest:
+    generation: int
+    text: str
+
+
+class TextToSpeechService:
+    """A single, non-blocking latest-response-wins speech pipeline."""
+
+    def __init__(
+        self,
+        voice_model_path: str | Path,
+        *,
+        volume: float = 1.0,
+        length_scale: float = 1.0,
+        max_speech_chars: int = DEFAULT_MAX_SPEECH_CHARS,
+        synthesizer: SpeechSynthesizer | None = None,
+        audio_player: AudioPlayer | None = None,
+        error_callback: Callable[[str], None] | None = None,
+    ):
+        self.volume = volume
+        self.length_scale = length_scale
+        self.max_speech_chars = max_speech_chars
+        self.synthesizer = synthesizer or PiperSynthesizer(voice_model_path)
+        self.audio_player = audio_player or SubprocessAudioPlayer()
+        self.error_callback = error_callback
+        self._queue: queue.Queue[SpeechRequest | None] = queue.Queue(maxsize=1)
+        self._lock = threading.Lock()
+        self._generation = 0
+        self._thread: threading.Thread | None = None
+        self._shutdown = False
+
+    def availability_error(self) -> str | None:
+        return self.synthesizer.availability_error() or self.audio_player.availability_error()
+
+    def is_available(self) -> bool:
+        return self.availability_error() is None
+
+    def initialize(self) -> None:
+        """Validate eagerly; model loading remains on the speech worker."""
+
+        error = self.availability_error()
+        if error:
+            raise RuntimeError(error)
+
+    def speak(self, text: str) -> bool:
+        speech_text = normalize_text_for_speech(
+            text,
+            max_chars=self.max_speech_chars,
+        )
+        if not speech_text or self._shutdown:
+            return False
+        with self._lock:
+            self._generation += 1
+            request = SpeechRequest(self._generation, speech_text)
+        self.audio_player.stop()
+        self._discard_queued_request()
+        self._queue.put_nowait(request)
+        self._ensure_worker()
+        return True
+
+    def stop(self) -> None:
+        with self._lock:
+            self._generation += 1
+        self._discard_queued_request()
+        self.audio_player.stop()
+
+    def shutdown(self) -> None:
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self.stop()
+        self._queue.put_nowait(None)
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self.synthesizer.shutdown()
+
+    def _ensure_worker(self) -> None:
+        if self._thread is None or not self._thread.is_alive():
+            self._thread = threading.Thread(
+                target=self._run,
+                name="lynx-tts",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _discard_queued_request(self) -> None:
+        try:
+            self._queue.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _is_cancelled(self, generation: int) -> bool:
+        with self._lock:
+            return self._shutdown or generation != self._generation
+
+    def _run(self) -> None:
+        while True:
+            request = self._queue.get()
+            if request is None:
+                return
+            audio_path: Path | None = None
+            try:
+                if self._is_cancelled(request.generation):
+                    continue
+                with tempfile.NamedTemporaryFile(
+                    prefix="lynx-tts-",
+                    suffix=".wav",
+                    delete=False,
+                ) as temporary_audio:
+                    audio_path = Path(temporary_audio.name)
+                self.synthesizer.synthesize(
+                    request.text,
+                    audio_path,
+                    volume=self.volume,
+                    length_scale=self.length_scale,
+                )
+                if not self._is_cancelled(request.generation):
+                    self.audio_player.play(
+                        audio_path,
+                        lambda: self._is_cancelled(request.generation),
+                    )
+            except Exception as error:
+                if not self._is_cancelled(request.generation):
+                    self._report_error(str(error))
+            finally:
+                if audio_path is not None:
+                    audio_path.unlink(missing_ok=True)
+
+    def _report_error(self, message: str) -> None:
+        if self.error_callback is not None:
+            self.error_callback(f"Voice output unavailable: {message}")

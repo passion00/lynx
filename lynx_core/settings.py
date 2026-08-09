@@ -34,6 +34,13 @@ class LynxSettings:
     # Internal helper model-call settings
     fact_extractor_max_tokens: int = 160
 
+    # Optional local Piper text-to-speech settings
+    tts_enabled: bool = False
+    tts_voice_model: str = "~/lynx/data/voices/en_US-lessac-medium.onnx"
+    tts_volume: float = 1.0
+    tts_length_scale: float = 1.0
+    tts_max_speech_chars: int = 4000
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -62,6 +69,24 @@ class LynxSettings:
             32,
             2048,
             160,
+        )
+        self.tts_enabled = bool(self.tts_enabled)
+        self.tts_voice_model = (
+            str(self.tts_voice_model).strip()
+            or cls_default("tts_voice_model")
+        )
+        self.tts_volume = clamp_float(self.tts_volume, 0.0, 2.0, 1.0)
+        self.tts_length_scale = clamp_float(
+            self.tts_length_scale,
+            0.5,
+            2.0,
+            1.0,
+        )
+        self.tts_max_speech_chars = clamp_int(
+            self.tts_max_speech_chars,
+            200,
+            20_000,
+            4000,
         )
 
 

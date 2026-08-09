@@ -70,6 +70,7 @@ from lynx_core.wikipedia_tool import (
 )
 from lynx_core.file_tool_router import run_autonomous_file_tool
 from lynx_core.file_tools import load_attachment_context
+from lynx_core.text_to_speech import TextToSpeechService
 
 
 SYSTEM_PROMPT = (
@@ -226,6 +227,26 @@ class ModelSettingsDialog(QDialog):
         self.fact_extractor_tokens_input.setSingleStep(32)
         self.fact_extractor_tokens_input.setValue(settings.fact_extractor_max_tokens)
 
+        self.tts_voice_model_input = QLineEdit(settings.tts_voice_model)
+
+        self.tts_volume_input = QDoubleSpinBox()
+        self.tts_volume_input.setRange(0.0, 2.0)
+        self.tts_volume_input.setDecimals(2)
+        self.tts_volume_input.setSingleStep(0.1)
+        self.tts_volume_input.setValue(settings.tts_volume)
+
+        self.tts_length_scale_input = QDoubleSpinBox()
+        self.tts_length_scale_input.setRange(0.5, 2.0)
+        self.tts_length_scale_input.setDecimals(2)
+        self.tts_length_scale_input.setSingleStep(0.1)
+        self.tts_length_scale_input.setValue(settings.tts_length_scale)
+
+        self.tts_max_speech_chars_input = QSpinBox()
+        self.tts_max_speech_chars_input.setRange(200, 20_000)
+        self.tts_max_speech_chars_input.setSingleStep(200)
+        self.tts_max_speech_chars_input.setValue(settings.tts_max_speech_chars)
+        self.tts_enabled = settings.tts_enabled
+
         self.host_input = QLineEdit(settings.host)
 
         self.port_input = QSpinBox()
@@ -239,6 +260,10 @@ class ModelSettingsDialog(QDialog):
         form_layout.addRow("Temperature:", self.temperature_input)
         form_layout.addRow("Max response tokens:", self.max_response_tokens_input)
         form_layout.addRow("Fact extractor tokens:", self.fact_extractor_tokens_input)
+        form_layout.addRow("Piper voice model:", self.tts_voice_model_input)
+        form_layout.addRow("Voice volume:", self.tts_volume_input)
+        form_layout.addRow("Voice length scale:", self.tts_length_scale_input)
+        form_layout.addRow("Max speech characters:", self.tts_max_speech_chars_input)
         form_layout.addRow("Host:", self.host_input)
         form_layout.addRow("Port:", self.port_input)
 
@@ -262,6 +287,11 @@ class ModelSettingsDialog(QDialog):
             temperature=self.temperature_input.value(),
             max_response_tokens=self.max_response_tokens_input.value(),
             fact_extractor_max_tokens=self.fact_extractor_tokens_input.value(),
+            tts_enabled=self.tts_enabled,
+            tts_voice_model=self.tts_voice_model_input.text().strip(),
+            tts_volume=self.tts_volume_input.value(),
+            tts_length_scale=self.tts_length_scale_input.value(),
+            tts_max_speech_chars=self.tts_max_speech_chars_input.value(),
             host=self.host_input.text().strip(),
             port=self.port_input.value(),
         )
@@ -298,6 +328,12 @@ class StartServerWorker(QObject):
             self.finished.emit()
         except Exception as error:
             self.error.emit(str(error))
+
+
+class TtsEventBridge(QObject):
+    """Deliver background TTS failures safely to the Qt GUI thread."""
+
+    error = Signal(str)
 
 
 class SendMessageWorker(QObject):
@@ -484,6 +520,10 @@ class LynxMainWindow(QMainWindow):
         self.worker: QObject | None = None
         self.shutting_down = False
         self.selected_file_paths: list[str] = []
+        self.voice_enabled = False
+        self.tts_events = TtsEventBridge()
+        self.tts_events.error.connect(self.on_tts_error)
+        self.tts_service: TextToSpeechService | None = None
 
         self.chat_screen = QTextEdit()
         self.chat_screen.setReadOnly(True)
@@ -504,6 +544,13 @@ class LynxMainWindow(QMainWindow):
         self.browse_button = QPushButton("Browse")
         self.browse_button.clicked.connect(self.browse_files)
 
+        self.voice_toggle_button = QPushButton("Voice: Off")
+        self.voice_toggle_button.setCheckable(True)
+        self.voice_toggle_button.clicked.connect(self.toggle_voice)
+
+        self.stop_voice_button = QPushButton("Stop Voice")
+        self.stop_voice_button.clicked.connect(self.stop_voice)
+
         self.attachment_list = QListWidget()
         self.attachment_list.setMaximumHeight(90)
         self.attachment_list.setVisible(False)
@@ -520,6 +567,8 @@ class LynxMainWindow(QMainWindow):
         input_layout = QHBoxLayout()
         input_layout.addWidget(self.input_box)
         input_layout.addWidget(self.browse_button)
+        input_layout.addWidget(self.voice_toggle_button)
+        input_layout.addWidget(self.stop_voice_button)
         input_layout.addWidget(self.send_button)
         input_layout.addWidget(self.kill_button)
 
@@ -552,6 +601,7 @@ class LynxMainWindow(QMainWindow):
 
         self.load_conversation(self.active_conversation_id, clear_attachments=False)
         self.refresh_conversation_sidebar()
+        self.configure_tts(load_settings(), show_unavailable=True)
 
         self.set_input_enabled(False)
         self.append_system_message("Starting Lynx model server. This may take a while...")
@@ -592,6 +642,7 @@ class LynxMainWindow(QMainWindow):
         new_settings = dialog.get_settings()
         needs_restart = server_restart_required(old_settings, new_settings)
         save_settings(new_settings)
+        self.configure_tts(new_settings, show_unavailable=new_settings.tts_enabled)
 
         if needs_restart:
             self.append_system_message(
@@ -600,6 +651,64 @@ class LynxMainWindow(QMainWindow):
             self.restart_server_in_background()
         else:
             self.append_system_message("Settings saved. New chat settings will apply to the next answer.")
+
+    def configure_tts(
+        self,
+        settings: LynxSettings,
+        *,
+        show_unavailable: bool = False,
+    ) -> None:
+        if self.tts_service is not None:
+            self.tts_service.shutdown()
+        self.tts_service = TextToSpeechService(
+            settings.tts_voice_model,
+            volume=settings.tts_volume,
+            length_scale=settings.tts_length_scale,
+            max_speech_chars=settings.tts_max_speech_chars,
+            error_callback=self.tts_events.error.emit,
+        )
+        self.voice_enabled = settings.tts_enabled
+        if self.voice_enabled:
+            error = self.tts_service.availability_error()
+            if error:
+                self.voice_enabled = False
+                if show_unavailable:
+                    self.append_system_message(f"Voice unavailable: {error}.")
+        self.voice_toggle_button.blockSignals(True)
+        self.voice_toggle_button.setChecked(self.voice_enabled)
+        self.voice_toggle_button.setText(
+            "Voice: On" if self.voice_enabled else "Voice: Off"
+        )
+        self.voice_toggle_button.blockSignals(False)
+
+    def toggle_voice(self, enabled: bool) -> None:
+        if self.tts_service is None:
+            return
+        if enabled:
+            error = self.tts_service.availability_error()
+            if error:
+                self.voice_toggle_button.setChecked(False)
+                self.voice_toggle_button.setText("Voice: Off")
+                self.voice_enabled = False
+                self.append_error_message(f"Voice unavailable: {error}.")
+                return
+        else:
+            self.tts_service.stop()
+        self.voice_enabled = enabled
+        self.voice_toggle_button.setText("Voice: On" if enabled else "Voice: Off")
+        settings = load_settings()
+        settings.tts_enabled = enabled
+        save_settings(settings)
+
+    def stop_voice(self) -> None:
+        if self.tts_service is not None:
+            self.tts_service.stop()
+
+    def on_tts_error(self, message: str) -> None:
+        self.voice_enabled = False
+        self.voice_toggle_button.setChecked(False)
+        self.voice_toggle_button.setText("Voice: Off")
+        self.append_error_message(message)
 
     def restart_server_in_background(self) -> None:
         self.set_input_enabled(False)
@@ -926,6 +1035,12 @@ class LynxMainWindow(QMainWindow):
 
         self.append_lynx_message(answer)
 
+        if self.voice_enabled and self.tts_service is not None:
+            try:
+                self.tts_service.speak(answer)
+            except Exception as error:
+                self.on_tts_error(f"Voice output unavailable: {error}")
+
         if facts_extracted_count > 0:
             self.append_system_message(
                 f"Saved {facts_extracted_count} durable fact(s) to memory."
@@ -989,6 +1104,9 @@ class LynxMainWindow(QMainWindow):
 
     def finish_shutdown(self) -> None:
         self.status_label.setText("Stopping Lynx model server...")
+
+        if self.tts_service is not None:
+            self.tts_service.shutdown()
 
         try:
             self.db.close()

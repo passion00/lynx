@@ -2,6 +2,8 @@
 __pycache__/
 *.pyc
 .venv/
+.env
+.env.*
 
 # Lynx data
 data/
@@ -33,3 +35,16 @@ backups/
 
 # Lynx playground outputs
 playground/
+
+# Local models, voices, and generated audio
+voices/
+*.onnx
+*.onnx.json
+*.gguf
+*.wav
+lynx-tts-*
+
+# Private local context/profile transfers
+profile*.txt
+*_profile.txt
+context_transfer*.txt
