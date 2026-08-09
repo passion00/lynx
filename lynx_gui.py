@@ -25,7 +25,7 @@ from pathlib import Path
 import sys
 import requests
 
-from PySide6.QtCore import QObject, QThread, Signal
+from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -38,9 +38,11 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QPushButton,
     QSpinBox,
+    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -48,6 +50,10 @@ from PySide6.QtWidgets import (
 
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.database import LynxDatabase
+from lynx_core.conversation_titles import (
+    fallback_conversation_title,
+    generate_semantic_title,
+)
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
 from lynx_core.fact_extractor import extract_and_store_facts
@@ -72,6 +78,24 @@ SYSTEM_PROMPT = (
 )
 
 ATTACHMENT_MAX_FILES = 10
+ACTIVE_MEMORY_MAX_MESSAGES = 30
+
+
+def build_active_memory_from_history(messages: list[dict]) -> ActiveMemory:
+    """Build bounded model context from one persisted conversation only."""
+
+    memory = ActiveMemory(
+        system_prompt=SYSTEM_PROMPT,
+        max_messages=ACTIVE_MEMORY_MAX_MESSAGES,
+    )
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content", "")
+        if role == "user":
+            memory.add_user_message(content)
+        elif role == "assistant":
+            memory.add_assistant_message(content)
+    return memory
 
 
 def ask_model(messages: list[dict[str, str]]) -> str:
@@ -289,7 +313,7 @@ class SendMessageWorker(QObject):
     6. Ask the model for the assistant response.
     """
 
-    finished = Signal(str, int, str)
+    finished = Signal(str, int, str, str)
     error = Signal(str)
     attachment_notice = Signal(str, bool)
 
@@ -300,6 +324,7 @@ class SendMessageWorker(QObject):
         conversation_id: int,
         current_message_id: int | None,
         attachment_paths: list[str] | None = None,
+        should_generate_title: bool = False,
     ):
         super().__init__()
         self.user_message = user_message
@@ -307,6 +332,7 @@ class SendMessageWorker(QObject):
         self.conversation_id = conversation_id
         self.current_message_id = current_message_id
         self.attachment_paths = list(attachment_paths or [])
+        self.should_generate_title = should_generate_title
 
     def run(self) -> None:
         try:
@@ -373,7 +399,22 @@ class SendMessageWorker(QObject):
             )
 
             answer = ask_model(messages_for_model)
-            self.finished.emit(answer, len(extracted_facts), file_tool_title)
+            generated_title = ""
+            if self.should_generate_title:
+                title_messages = list(self.active_messages) + [
+                    {"role": "assistant", "content": answer}
+                ]
+                try:
+                    generated_title = generate_semantic_title(title_messages).title
+                except Exception:
+                    # Title generation is optional and must never discard an answer.
+                    generated_title = fallback_conversation_title(title_messages)
+            self.finished.emit(
+                answer,
+                len(extracted_facts),
+                file_tool_title,
+                generated_title,
+            )
 
         except Exception as error:
             self.error.emit(str(error))
@@ -427,13 +468,15 @@ class LynxMainWindow(QMainWindow):
         self.create_menu_bar()
 
         self.db = LynxDatabase()
-        self.conversation_id = self.db.start_conversation(title="Lynx GUI chat")
+        recent_conversations = self.db.list_recent_conversations()
+        if recent_conversations:
+            self.active_conversation_id = int(recent_conversations[0]["id"])
+        else:
+            self.active_conversation_id = self.db.start_conversation(
+                title="New Conversation"
+            )
 
-        self.memory = ActiveMemory(
-            system_prompt=SYSTEM_PROMPT,
-            max_messages=30,
-        )
-
+        self.memory = build_active_memory_from_history([])
         # This transcript is used only for shutdown summary.
         self.session_messages_for_summary: list[dict[str, str]] = []
 
@@ -444,6 +487,12 @@ class LynxMainWindow(QMainWindow):
 
         self.chat_screen = QTextEdit()
         self.chat_screen.setReadOnly(True)
+
+        self.new_chat_button = QPushButton("+ New Chat")
+        self.new_chat_button.clicked.connect(self.start_new_conversation)
+
+        self.conversation_list = QListWidget()
+        self.conversation_list.itemClicked.connect(self.open_conversation_item)
 
         self.input_box = QLineEdit()
         self.input_box.setPlaceholderText("Type your message here...")
@@ -474,16 +523,35 @@ class LynxMainWindow(QMainWindow):
         input_layout.addWidget(self.send_button)
         input_layout.addWidget(self.kill_button)
 
-        main_layout = QVBoxLayout()
-        main_layout.addWidget(self.chat_screen)
-        main_layout.addWidget(self.attachment_list)
-        main_layout.addWidget(self.remove_attachment_button)
-        main_layout.addLayout(input_layout)
-        main_layout.addWidget(self.status_label)
+        conversation_layout = QVBoxLayout()
+        conversation_layout.addWidget(self.chat_screen)
+        conversation_layout.addWidget(self.attachment_list)
+        conversation_layout.addWidget(self.remove_attachment_button)
+        conversation_layout.addLayout(input_layout)
+        conversation_layout.addWidget(self.status_label)
 
-        container = QWidget()
-        container.setLayout(main_layout)
-        self.setCentralWidget(container)
+        conversation_widget = QWidget()
+        conversation_widget.setLayout(conversation_layout)
+
+        sidebar_layout = QVBoxLayout()
+        sidebar_layout.addWidget(self.new_chat_button)
+        sidebar_layout.addWidget(self.conversation_list)
+
+        sidebar_widget = QWidget()
+        sidebar_widget.setLayout(sidebar_layout)
+        sidebar_widget.setMinimumWidth(190)
+        sidebar_widget.setMaximumWidth(320)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(sidebar_widget)
+        splitter.addWidget(conversation_widget)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([220, 680])
+        self.setCentralWidget(splitter)
+
+        self.load_conversation(self.active_conversation_id, clear_attachments=False)
+        self.refresh_conversation_sidebar()
 
         self.set_input_enabled(False)
         self.append_system_message("Starting Lynx model server. This may take a while...")
@@ -581,6 +649,78 @@ class LynxMainWindow(QMainWindow):
         self.chat_screen.append(f"<b>Error:</b> {self.escape_html(text)}")
         self.scroll_to_bottom()
 
+    def refresh_conversation_sidebar(self) -> None:
+        conversations = self.db.list_recent_conversations()
+        self.conversation_list.blockSignals(True)
+        self.conversation_list.clear()
+
+        active_item = None
+        for conversation in conversations:
+            title = conversation.get("title") or "New Conversation"
+            updated_at = conversation.get("updated_at") or conversation.get("started_at", "")
+            display_time = str(updated_at).replace("T", " ")[:16]
+            label = f"{title}\n{display_time}" if display_time else title
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, int(conversation["id"]))
+            self.conversation_list.addItem(item)
+            if int(conversation["id"]) == self.active_conversation_id:
+                active_item = item
+
+        if active_item is not None:
+            self.conversation_list.setCurrentItem(active_item)
+        self.conversation_list.blockSignals(False)
+
+    def start_new_conversation(self) -> None:
+        if self.shutting_down:
+            return
+        conversation_id = self.db.start_conversation(title="New Conversation")
+        self.load_conversation(conversation_id)
+        self.refresh_conversation_sidebar()
+
+    def open_conversation_item(self, item: QListWidgetItem) -> None:
+        conversation_id = item.data(Qt.ItemDataRole.UserRole)
+        if conversation_id is None or int(conversation_id) == self.active_conversation_id:
+            return
+        self.load_conversation(int(conversation_id))
+        self.refresh_conversation_sidebar()
+
+    def load_conversation(
+        self,
+        conversation_id: int,
+        *,
+        clear_attachments: bool = True,
+    ) -> None:
+        conversation = self.db.get_conversation(conversation_id)
+        if conversation is None:
+            self.append_error_message(
+                f"Could not open conversation {conversation_id}: it no longer exists."
+            )
+            return
+
+        messages = self.db.get_conversation_messages(conversation_id)
+        visible_messages = [
+            message
+            for message in messages
+            if message.get("role") in {"user", "assistant"}
+        ]
+
+        self.active_conversation_id = conversation_id
+        self.memory = build_active_memory_from_history(visible_messages)
+        self.session_messages_for_summary = [
+            {"role": message["role"], "content": message["content"]}
+            for message in visible_messages
+        ]
+        self.chat_screen.clear()
+        self.input_box.clear()
+        if clear_attachments:
+            self.clear_attachments()
+
+        for message in visible_messages:
+            if message["role"] == "user":
+                self.append_user_message(message["content"])
+            else:
+                self.append_lynx_message(message["content"])
+
     def browse_files(self) -> None:
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
@@ -640,6 +780,8 @@ class LynxMainWindow(QMainWindow):
         self.browse_button.setEnabled(enabled)
         self.remove_attachment_button.setEnabled(enabled)
         self.send_button.setEnabled(enabled)
+        self.new_chat_button.setEnabled(enabled)
+        self.conversation_list.setEnabled(enabled)
         self.kill_button.setEnabled(True)
 
     @staticmethod
@@ -705,22 +847,31 @@ class LynxMainWindow(QMainWindow):
 
         try:
             user_message_id = self.db.save_message(
-                self.conversation_id,
+                self.active_conversation_id,
                 "user",
                 user_message,
             )
         except Exception as error:
             self.append_error_message(f"Could not save user message: {error}")
 
+        if user_message_id is not None:
+            self.refresh_conversation_sidebar()
+
         active_messages = self.memory.get_messages()
+        conversation = self.db.get_conversation(self.active_conversation_id) or {}
+        should_generate_title = (
+            conversation.get("title") == "New Conversation"
+            and conversation.get("title_source", "automatic") != "manual"
+        )
 
         self.worker_thread = QThread()
         self.worker = SendMessageWorker(
             user_message=user_message,
             active_messages=active_messages,
-            conversation_id=self.conversation_id,
+            conversation_id=self.active_conversation_id,
             current_message_id=user_message_id,
             attachment_paths=self.selected_file_paths,
+            should_generate_title=should_generate_title,
         )
         self.worker.moveToThread(self.worker_thread)
 
@@ -737,7 +888,13 @@ class LynxMainWindow(QMainWindow):
 
         self.worker_thread.start()
 
-    def on_answer_ready(self, answer: str, facts_extracted_count: int = 0, file_tool_title: str = "") -> None:
+    def on_answer_ready(
+        self,
+        answer: str,
+        facts_extracted_count: int = 0,
+        file_tool_title: str = "",
+        generated_title: str = "",
+    ) -> None:
         self.clear_attachments()
         self.memory.add_assistant_message(answer)
         self.session_messages_for_summary.append(
@@ -747,10 +904,25 @@ class LynxMainWindow(QMainWindow):
             }
         )
 
+        assistant_message_saved = False
         try:
-            self.db.save_message(self.conversation_id, "assistant", answer)
+            self.db.save_message(self.active_conversation_id, "assistant", answer)
+            assistant_message_saved = True
         except Exception as error:
             self.append_error_message(f"Could not save assistant message: {error}")
+
+        if assistant_message_saved and generated_title:
+            try:
+                self.db.update_conversation_title(
+                    self.active_conversation_id,
+                    generated_title,
+                    title_source="automatic",
+                )
+            except Exception as error:
+                self.append_error_message(
+                    f"Could not update conversation title: {error}"
+                )
+        self.refresh_conversation_sidebar()
 
         self.append_lynx_message(answer)
 
@@ -785,7 +957,7 @@ class LynxMainWindow(QMainWindow):
 
         self.worker_thread = QThread()
         self.worker = ShutdownWorker(
-            conversation_id=self.conversation_id,
+            conversation_id=self.active_conversation_id,
             session_messages_for_summary=self.session_messages_for_summary,
         )
         self.worker.moveToThread(self.worker_thread)

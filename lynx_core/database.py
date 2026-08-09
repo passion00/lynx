@@ -23,6 +23,23 @@ def current_timestamp() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def current_activity_timestamp() -> str:
+    """Return a precise timestamp for deterministic conversation activity sorting."""
+
+    return datetime.now().isoformat(timespec="microseconds")
+
+
+def generate_conversation_title(user_message: str, max_length: int = 50) -> str:
+    """Generate a short local title from a conversation's first user message."""
+
+    normalized = " ".join((user_message or "").split()).strip()
+    if not normalized:
+        return "New Conversation"
+    if len(normalized) <= max_length:
+        return normalized
+    return normalized[: max_length - 3].rstrip() + "..."
+
+
 class LynxDatabase:
     def __init__(self, db_path: Path | None = None):
         if db_path is None:
@@ -46,7 +63,9 @@ class LynxDatabase:
             CREATE TABLE IF NOT EXISTS conversations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT,
+                title_source TEXT NOT NULL DEFAULT 'automatic',
                 started_at TEXT NOT NULL,
+                updated_at TEXT,
                 ended_at TEXT
             );
             """
@@ -126,6 +145,9 @@ class LynxDatabase:
             """
         )
 
+        self._migrate_conversations_updated_at()
+        self._migrate_conversations_title_source()
+
         self.connection.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_messages_conversation_id
@@ -142,6 +164,12 @@ class LynxDatabase:
             """
             CREATE INDEX IF NOT EXISTS idx_conversation_summaries_conversation_id
             ON conversation_summaries (conversation_id);
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_conversations_updated_at
+            ON conversations (updated_at);
             """
         )
         self.connection.execute(
@@ -177,16 +205,59 @@ class LynxDatabase:
 
         self.connection.commit()
 
+    def _migrate_conversations_updated_at(self) -> None:
+        """Add and backfill updated_at without replacing existing conversation data."""
+
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(conversations);")
+        }
+        if "updated_at" not in columns:
+            self.connection.execute(
+                "ALTER TABLE conversations ADD COLUMN updated_at TEXT;"
+            )
+
+        self.connection.execute(
+            """
+            UPDATE conversations
+            SET updated_at = COALESCE(
+                (
+                    SELECT MAX(messages.created_at)
+                    FROM messages
+                    WHERE messages.conversation_id = conversations.id
+                ),
+                ended_at,
+                started_at
+            )
+            WHERE updated_at IS NULL OR updated_at = '';
+            """
+        )
+
+    def _migrate_conversations_title_source(self) -> None:
+        """Add title provenance without changing existing conversation titles."""
+
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(conversations);")
+        }
+        if "title_source" not in columns:
+            self.connection.execute(
+                "ALTER TABLE conversations "
+                "ADD COLUMN title_source TEXT NOT NULL DEFAULT 'automatic';"
+            )
+
     def start_conversation(self, title: str | None = None) -> int:
         if title is None:
-            title = "Untitled conversation"
+            title = "New Conversation"
+
+        timestamp = current_activity_timestamp()
 
         cursor = self.connection.execute(
             """
-            INSERT INTO conversations (title, started_at)
-            VALUES (?, ?);
+            INSERT INTO conversations (title, started_at, updated_at)
+            VALUES (?, ?, ?);
             """,
-            (title, current_timestamp()),
+            (title, timestamp, timestamp),
         )
         self.connection.commit()
         return int(cursor.lastrowid)
@@ -206,15 +277,48 @@ class LynxDatabase:
         if role not in {"user", "assistant", "system"}:
             raise ValueError(f"Invalid message role: {role}")
 
+        message_timestamp = current_timestamp()
+        activity_timestamp = current_activity_timestamp()
         cursor = self.connection.execute(
             """
             INSERT INTO messages (conversation_id, role, content, created_at)
             VALUES (?, ?, ?, ?);
             """,
-            (conversation_id, role, content, current_timestamp()),
+            (conversation_id, role, content, message_timestamp),
+        )
+        self.connection.execute(
+            """
+            UPDATE conversations
+            SET updated_at = ?
+            WHERE id = ?;
+            """,
+            (activity_timestamp, conversation_id),
         )
         self.connection.commit()
         return int(cursor.lastrowid)
+
+    def update_conversation_title(
+        self,
+        conversation_id: int,
+        title: str,
+        *,
+        title_source: str = "automatic",
+        preserve_manual: bool = True,
+    ) -> bool:
+        if title_source not in {"automatic", "manual"}:
+            raise ValueError(f"Invalid title source: {title_source}")
+        clean_title = " ".join((title or "").split()).strip() or "New Conversation"
+        manual_guard = "AND title_source != 'manual'" if preserve_manual else ""
+        cursor = self.connection.execute(
+            f"""
+            UPDATE conversations
+            SET title = ?, title_source = ?
+            WHERE id = ? {manual_guard};
+            """,
+            (clean_title, title_source, conversation_id),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
 
     def save_conversation_summary(self, conversation_id: int, summary: str) -> int:
         cursor = self.connection.execute(
@@ -366,15 +470,26 @@ class LynxDatabase:
         )
         return [dict(row) for row in cursor.fetchall()]
 
-    def list_recent_conversations(self, limit: int = 10) -> list[dict]:
+    def get_conversation(self, conversation_id: int) -> dict | None:
+        row = self.connection.execute(
+            """
+            SELECT id, title, title_source, started_at, updated_at, ended_at
+            FROM conversations
+            WHERE id = ?;
+            """,
+            (conversation_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_recent_conversations(self, limit: int | None = None) -> list[dict]:
         cursor = self.connection.execute(
             """
-            SELECT id, title, started_at, ended_at
+            SELECT id, title, title_source, started_at, updated_at, ended_at
             FROM conversations
-            ORDER BY id DESC
+            ORDER BY updated_at DESC, id DESC
             LIMIT ?;
             """,
-            (limit,),
+            (-1 if limit is None else limit,),
         )
         return [dict(row) for row in cursor.fetchall()]
 
