@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -17,9 +17,10 @@ from lynx_core.text_to_speech import (
     CODE_BLOCK_OMITTED,
     PiperSynthesizer,
     TextToSpeechService,
+    find_installed_voice_models,
     normalize_text_for_speech,
 )
-from lynx_gui import LynxMainWindow
+from lynx_gui import LynxMainWindow, ModelSettingsDialog
 
 
 class FakeSynthesizer:
@@ -69,6 +70,30 @@ class FakePlayer:
 
 
 class TextNormalizationTests(unittest.TestCase):
+    def test_default_voice_is_northern_english_male(self) -> None:
+        self.assertTrue(
+            LynxSettings().tts_voice_model.endswith(
+                "en_GB-northern_english_male-medium.onnx"
+            )
+        )
+
+    def test_installed_voice_discovery_requires_model_and_config(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            voice_directory = Path(temporary_directory)
+            complete_model = voice_directory / "en_US-john-medium.onnx"
+            complete_model.touch()
+            Path(str(complete_model) + ".json").touch()
+            (voice_directory / "incomplete.onnx").touch()
+
+            models = find_installed_voice_models(
+                "~/custom/male.onnx",
+                voice_directory=voice_directory,
+            )
+
+        self.assertEqual(models[0], "~/custom/male.onnx")
+        self.assertIn(str(complete_model), models)
+        self.assertFalse(any("incomplete" in model for model in models))
+
     def test_markdown_and_fenced_code_are_normalized(self) -> None:
         visible = """### Result
 
@@ -137,6 +162,21 @@ class TextToSpeechServiceTests(unittest.TestCase):
             service.shutdown()
         self.assertTrue(synthesizer.shutdown_called)
         self.assertTrue(all(not path.exists() for path in synthesizer.paths))
+
+    def test_piper_receives_unicode_normalized_speech_text(self) -> None:
+        synthesizer = FakeSynthesizer()
+        player = FakePlayer()
+        service = TextToSpeechService(
+            "unused.onnx",
+            synthesizer=synthesizer,
+            audio_player=player,
+        )
+        try:
+            service.speak("Orion’s Lynx—don’t break")
+            self.assertTrue(player.played_event.wait(timeout=2))
+            self.assertEqual(synthesizer.calls, ["Orion's Lynx-don't break"])
+        finally:
+            service.shutdown()
 
     def test_new_response_cancels_previous_without_overlapping_playback(self) -> None:
         synthesizer = FakeSynthesizer()
@@ -217,6 +257,39 @@ class GuiVoiceRoutingTests(unittest.TestCase):
             window = LynxMainWindow()
         return temporary_directory, database, window, fake_tts
 
+    def test_settings_dialog_selects_an_installed_voice(self) -> None:
+        settings = LynxSettings(tts_voice_model="~/voices/current.onnx")
+        choices = [
+            "~/voices/current.onnx",
+            "~/voices/en_US-john-medium.onnx",
+        ]
+        with patch("lynx_gui.find_installed_voice_models", return_value=choices):
+            dialog = ModelSettingsDialog(settings)
+        dialog.tts_voice_model_input.setCurrentText(choices[1])
+        updated = dialog.get_settings()
+        self.assertEqual(updated.tts_voice_model, choices[1])
+        dialog.deleteLater()
+
+    def test_changing_voice_stops_and_replaces_tts_service(self) -> None:
+        temporary, database, window, first_tts = self.make_window(
+            voice_enabled=True
+        )
+        replacement = FakeGuiTtsService()
+        new_settings = LynxSettings(
+            tts_enabled=True,
+            tts_voice_model="~/voices/en_US-john-medium.onnx",
+        )
+        try:
+            with patch("lynx_gui.TextToSpeechService", return_value=replacement) as factory:
+                window.configure_tts(new_settings)
+            self.assertTrue(first_tts.shutdown_called)
+            self.assertIs(window.tts_service, replacement)
+            self.assertEqual(factory.call_args.args[0], new_settings.tts_voice_model)
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
     def test_voice_off_does_not_speak_new_reply(self) -> None:
         temporary, database, window, tts = self.make_window(voice_enabled=False)
         try:
@@ -243,14 +316,104 @@ class GuiVoiceRoutingTests(unittest.TestCase):
             database.close()
             temporary.cleanup()
 
+    def test_reasoning_is_ephemeral_and_never_persisted_or_spoken(self) -> None:
+        temporary, database, window, tts = self.make_window(voice_enabled=True)
+        try:
+            reasoning = "Private model-generated reasoning"
+            final_answer = "Only this final answer is persistent and spoken"
+            window.on_reasoning_update(reasoning)
+            self.assertEqual(window.thinking_panel.toPlainText(), reasoning)
+
+            window.on_answer_ready(
+                final_answer,
+                generated_title="A Clean Conversation Title",
+            )
+
+            self.assertEqual(window.thinking_panel.toPlainText(), "")
+            self.assertNotIn(reasoning, window.chat_screen.toPlainText())
+            self.assertEqual(tts.spoken, [final_answer])
+            stored = database.get_conversation_messages(
+                window.active_conversation_id
+            )
+            self.assertEqual(stored[-1]["content"], final_answer)
+            self.assertFalse(any(reasoning in message["content"] for message in stored))
+            self.assertFalse(
+                any(
+                    reasoning in message["content"]
+                    for message in window.memory.get_messages()
+                )
+            )
+            self.assertFalse(
+                any(
+                    reasoning in message["content"]
+                    for message in window.session_messages_for_summary
+                )
+            )
+            self.assertNotIn(
+                reasoning,
+                database.get_conversation(window.active_conversation_id)["title"],
+            )
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
     def test_loading_history_never_speaks_restored_assistant_messages(self) -> None:
         temporary, database, window, tts = self.make_window(voice_enabled=True)
         try:
             old_id = database.start_conversation("Old chat")
             database.save_message(old_id, "assistant", "Historical response")
+            window.thinking_panel.setPlainText("Previous ephemeral reasoning")
             window.load_conversation(old_id)
             self.assertIn("Historical response", window.chat_screen.toPlainText())
+            self.assertEqual(window.thinking_panel.toPlainText(), "")
             self.assertEqual(tts.spoken, [])
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
+    def test_composer_and_right_toolbar_layout(self) -> None:
+        temporary, database, window, _ = self.make_window(voice_enabled=False)
+        try:
+            self.assertEqual(window.composer_layout.count(), 2)
+            self.assertIs(window.composer_layout.itemAt(0).widget(), window.input_box)
+            self.assertIs(window.composer_layout.itemAt(1).widget(), window.send_button)
+            toolbar_widgets = [
+                window.auxiliary_toolbar_layout.itemAt(index).widget()
+                for index in range(window.auxiliary_toolbar_layout.count())
+            ]
+            self.assertIn(window.browse_button, toolbar_widgets)
+            self.assertIn(window.voice_toggle_button, toolbar_widgets)
+            self.assertIn(window.stop_voice_button, toolbar_widgets)
+            self.assertIn(window.kill_button, toolbar_widgets)
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
+    def test_sending_new_request_clears_thinking_panel(self) -> None:
+        temporary, database, window, _ = self.make_window(voice_enabled=False)
+        fake_thread = Mock()
+        fake_thread.started.connect = Mock()
+        fake_thread.finished.connect = Mock()
+        fake_worker = Mock()
+        fake_worker.finished.connect = Mock()
+        fake_worker.error.connect = Mock()
+        fake_worker.attachment_notice.connect = Mock()
+        fake_worker.reasoning_update.connect = Mock()
+        try:
+            window.thinking_panel.setPlainText("Old reasoning")
+            window.input_box.setText("A new typed request")
+            with (
+                patch("lynx_gui.QThread", return_value=fake_thread),
+                patch("lynx_gui.SendMessageWorker", return_value=fake_worker),
+            ):
+                window.send_message()
+            self.assertEqual(window.thinking_panel.toPlainText(), "")
+            fake_worker.reasoning_update.connect.assert_called_once_with(
+                window.on_reasoning_update
+            )
         finally:
             window.deleteLater()
             database.close()
@@ -268,6 +431,38 @@ class GuiVoiceRoutingTests(unittest.TestCase):
                 original,
             )
             self.assertIn("Voice output unavailable", window.chat_screen.toPlainText())
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
+    def test_gui_normalizes_new_answer_before_display_storage_and_tts(self) -> None:
+        temporary, database, window, tts = self.make_window(voice_enabled=True)
+        try:
+            window.on_answer_ready("Orion’s Lynx ð\x9f\x98\x8a")
+            expected = "Orion's Lynx 😊"
+            self.assertIn(expected, window.chat_screen.toPlainText())
+            self.assertEqual(tts.spoken, [expected])
+            stored = database.get_conversation_messages(
+                window.active_conversation_id
+            )[-1]["content"]
+            self.assertEqual(stored, expected)
+        finally:
+            window.deleteLater()
+            database.close()
+            temporary.cleanup()
+
+    def test_historical_mojibake_is_normalized_only_for_display(self) -> None:
+        temporary, database, window, tts = self.make_window(voice_enabled=True)
+        malformed = "Lynxâ\x80\x99s historical response"
+        try:
+            old_id = database.start_conversation("Unicode history")
+            database.save_message(old_id, "assistant", malformed)
+            window.load_conversation(old_id)
+            self.assertIn("Lynx's historical response", window.chat_screen.toPlainText())
+            stored = database.get_conversation_messages(old_id)[0]["content"]
+            self.assertEqual(stored, malformed)
+            self.assertEqual(tts.spoken, [])
         finally:
             window.deleteLater()
             database.close()

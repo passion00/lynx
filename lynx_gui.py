@@ -23,7 +23,6 @@ It uses existing lynx_core modules:
 
 from pathlib import Path
 import sys
-import requests
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtGui import QAction
@@ -41,6 +40,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QPushButton,
+    QComboBox,
     QSpinBox,
     QSplitter,
     QTextEdit,
@@ -59,10 +59,10 @@ from lynx_core.conversation_summarizer import summarize_and_store_current_conver
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.settings import LynxSettings, load_settings, save_settings, server_restart_required
 from lynx_core.model_server import (
-    get_chat_url,
     start_llama_server,
     stop_llama_server,
 )
+from lynx_core.model_response import ModelResponse, stream_chat_completion
 from lynx_core.wikipedia_tool import (
     extract_wikipedia_query,
     format_wikipedia_context,
@@ -70,7 +70,8 @@ from lynx_core.wikipedia_tool import (
 )
 from lynx_core.file_tool_router import run_autonomous_file_tool
 from lynx_core.file_tools import load_attachment_context
-from lynx_core.text_to_speech import TextToSpeechService
+from lynx_core.text_to_speech import TextToSpeechService, find_installed_voice_models
+from lynx_core.text_normalization import normalize_display_text
 
 
 SYSTEM_PROMPT = (
@@ -99,27 +100,22 @@ def build_active_memory_from_history(messages: list[dict]) -> ActiveMemory:
     return memory
 
 
-def ask_model(messages: list[dict[str, str]]) -> str:
+def ask_model(
+    messages: list[dict[str, str]],
+    *,
+    on_reasoning_delta=None,
+) -> ModelResponse:
     """
     Send messages to the local llama.cpp server and return Lynx's answer.
     """
 
     settings = load_settings()
 
-    payload = {
-        "model": settings.model_name,
-        "messages": messages,
-        "temperature": settings.temperature,
-    }
-
-    if settings.max_response_tokens > 0:
-        payload["max_tokens"] = settings.max_response_tokens
-
-    response = requests.post(get_chat_url(settings), json=payload, timeout=None)
-    response.raise_for_status()
-
-    data = response.json()
-    return data["choices"][0]["message"]["content"]
+    return stream_chat_completion(
+        messages,
+        settings,
+        on_reasoning_delta=on_reasoning_delta,
+    )
 
 
 def build_messages_for_model(
@@ -227,7 +223,12 @@ class ModelSettingsDialog(QDialog):
         self.fact_extractor_tokens_input.setSingleStep(32)
         self.fact_extractor_tokens_input.setValue(settings.fact_extractor_max_tokens)
 
-        self.tts_voice_model_input = QLineEdit(settings.tts_voice_model)
+        self.tts_voice_model_input = QComboBox()
+        self.tts_voice_model_input.setEditable(True)
+        self.tts_voice_model_input.addItems(
+            find_installed_voice_models(settings.tts_voice_model)
+        )
+        self.tts_voice_model_input.setCurrentText(settings.tts_voice_model)
 
         self.tts_volume_input = QDoubleSpinBox()
         self.tts_volume_input.setRange(0.0, 2.0)
@@ -288,7 +289,7 @@ class ModelSettingsDialog(QDialog):
             max_response_tokens=self.max_response_tokens_input.value(),
             fact_extractor_max_tokens=self.fact_extractor_tokens_input.value(),
             tts_enabled=self.tts_enabled,
-            tts_voice_model=self.tts_voice_model_input.text().strip(),
+            tts_voice_model=self.tts_voice_model_input.currentText().strip(),
             tts_volume=self.tts_volume_input.value(),
             tts_length_scale=self.tts_length_scale_input.value(),
             tts_max_speech_chars=self.tts_max_speech_chars_input.value(),
@@ -352,6 +353,7 @@ class SendMessageWorker(QObject):
     finished = Signal(str, int, str, str)
     error = Signal(str)
     attachment_notice = Signal(str, bool)
+    reasoning_update = Signal(str)
 
     def __init__(
         self,
@@ -434,7 +436,27 @@ class SendMessageWorker(QObject):
                 attachment_context=attachment_result.context,
             )
 
-            answer = ask_model(messages_for_model)
+            reasoning_buffer: list[str] = []
+
+            def handle_reasoning_delta(delta: str) -> None:
+                reasoning_buffer.append(delta)
+                buffered = "".join(reasoning_buffer)
+                if len(buffered) >= 32 or "\n" in buffered:
+                    reasoning_buffer.clear()
+                    self.reasoning_update.emit(buffered)
+
+            model_response = ask_model(
+                messages_for_model,
+                on_reasoning_delta=handle_reasoning_delta,
+            )
+            if reasoning_buffer:
+                self.reasoning_update.emit("".join(reasoning_buffer))
+
+            # Retain compatibility with tests/extensions that replace ask_model.
+            if isinstance(model_response, str):
+                answer = model_response
+            else:
+                answer = model_response.content
             generated_title = ""
             if self.should_generate_title:
                 title_messages = list(self.active_messages) + [
@@ -528,6 +550,19 @@ class LynxMainWindow(QMainWindow):
         self.chat_screen = QTextEdit()
         self.chat_screen.setReadOnly(True)
 
+        self.thinking_label = QLabel("Thinking")
+        self.thinking_panel = QTextEdit()
+        self.thinking_panel.setReadOnly(True)
+        self.thinking_panel.setMinimumHeight(70)
+        self.thinking_panel.setMaximumHeight(150)
+        self.thinking_panel.setPlaceholderText(
+            "Actual model reasoning appears here when the model exposes it."
+        )
+        self.thinking_panel.setStyleSheet(
+            "QTextEdit { background: #20242b; color: #d9dde5; "
+            "border: 1px solid #555; }"
+        )
+
         self.new_chat_button = QPushButton("+ New Chat")
         self.new_chat_button.clicked.connect(self.start_new_conversation)
 
@@ -566,21 +601,41 @@ class LynxMainWindow(QMainWindow):
 
         input_layout = QHBoxLayout()
         input_layout.addWidget(self.input_box)
-        input_layout.addWidget(self.browse_button)
-        input_layout.addWidget(self.voice_toggle_button)
-        input_layout.addWidget(self.stop_voice_button)
         input_layout.addWidget(self.send_button)
-        input_layout.addWidget(self.kill_button)
+        self.composer_layout = input_layout
 
         conversation_layout = QVBoxLayout()
+        conversation_layout.addWidget(self.thinking_label)
+        conversation_layout.addWidget(self.thinking_panel)
         conversation_layout.addWidget(self.chat_screen)
         conversation_layout.addWidget(self.attachment_list)
-        conversation_layout.addWidget(self.remove_attachment_button)
         conversation_layout.addLayout(input_layout)
         conversation_layout.addWidget(self.status_label)
 
         conversation_widget = QWidget()
         conversation_widget.setLayout(conversation_layout)
+
+        toolbar_layout = QVBoxLayout()
+        toolbar_layout.addWidget(self.browse_button)
+        toolbar_layout.addWidget(self.remove_attachment_button)
+        toolbar_layout.addWidget(self.voice_toggle_button)
+        toolbar_layout.addWidget(self.stop_voice_button)
+        toolbar_layout.addWidget(self.kill_button)
+        toolbar_layout.addStretch(1)
+        self.auxiliary_toolbar_layout = toolbar_layout
+
+        toolbar_widget = QWidget()
+        toolbar_widget.setLayout(toolbar_layout)
+        toolbar_widget.setMinimumWidth(120)
+        toolbar_widget.setMaximumWidth(170)
+
+        central_layout = QHBoxLayout()
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.addWidget(conversation_widget, 1)
+        central_layout.addWidget(toolbar_widget)
+
+        central_widget = QWidget()
+        central_widget.setLayout(central_layout)
 
         sidebar_layout = QVBoxLayout()
         sidebar_layout.addWidget(self.new_chat_button)
@@ -593,7 +648,7 @@ class LynxMainWindow(QMainWindow):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(sidebar_widget)
-        splitter.addWidget(conversation_widget)
+        splitter.addWidget(central_widget)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([220, 680])
@@ -750,7 +805,9 @@ class LynxMainWindow(QMainWindow):
         self.scroll_to_bottom()
 
     def append_lynx_message(self, text: str) -> None:
-        safe_text = self.escape_html(text).replace("\n", "<br>")
+        safe_text = self.escape_html(normalize_display_text(text)).replace(
+            "\n", "<br>"
+        )
         self.chat_screen.append(f"<b>Lynx:</b> {safe_text}")
         self.scroll_to_bottom()
 
@@ -820,6 +877,7 @@ class LynxMainWindow(QMainWindow):
             for message in visible_messages
         ]
         self.chat_screen.clear()
+        self.thinking_panel.clear()
         self.input_box.clear()
         if clear_attachments:
             self.clear_attachments()
@@ -938,6 +996,7 @@ class LynxMainWindow(QMainWindow):
         if not user_message:
             return
 
+        self.thinking_panel.clear()
         self.input_box.clear()
         self.set_input_enabled(False)
         self.status_label.setText("Lynx is extracting facts, checking tools, and thinking...")
@@ -988,6 +1047,7 @@ class LynxMainWindow(QMainWindow):
         self.worker.finished.connect(self.on_answer_ready)
         self.worker.error.connect(self.on_answer_error)
         self.worker.attachment_notice.connect(self.on_attachment_notice)
+        self.worker.reasoning_update.connect(self.on_reasoning_update)
 
         self.worker.finished.connect(self.worker_thread.quit)
         self.worker.error.connect(self.worker_thread.quit)
@@ -997,6 +1057,18 @@ class LynxMainWindow(QMainWindow):
 
         self.worker_thread.start()
 
+    def on_reasoning_update(self, reasoning_delta: str) -> None:
+        """Append only model-emitted reasoning delivered through a Qt signal."""
+
+        if not reasoning_delta:
+            return
+        cursor = self.thinking_panel.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        cursor.insertText(reasoning_delta)
+        self.thinking_panel.setTextCursor(cursor)
+        scrollbar = self.thinking_panel.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
     def on_answer_ready(
         self,
         answer: str,
@@ -1004,6 +1076,7 @@ class LynxMainWindow(QMainWindow):
         file_tool_title: str = "",
         generated_title: str = "",
     ) -> None:
+        answer = normalize_display_text(answer)
         self.clear_attachments()
         self.memory.add_assistant_message(answer)
         self.session_messages_for_summary.append(
@@ -1052,9 +1125,11 @@ class LynxMainWindow(QMainWindow):
         self.status_label.setText("Ready.")
         self.set_input_enabled(True)
         self.input_box.setFocus()
+        self.thinking_panel.clear()
 
     def on_answer_error(self, error: str) -> None:
         self.append_error_message(error)
+        self.thinking_panel.clear()
         self.status_label.setText("Error.")
         self.set_input_enabled(True)
         self.input_box.setFocus()

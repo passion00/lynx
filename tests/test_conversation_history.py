@@ -13,6 +13,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase, generate_conversation_title
+from lynx_core.settings import LynxSettings
 from lynx_gui import LynxMainWindow, build_active_memory_from_history
 
 
@@ -184,6 +185,10 @@ class ConversationSidebarTests(unittest.TestCase):
 
             with (
                 patch("lynx_gui.LynxDatabase", return_value=database),
+                patch(
+                    "lynx_gui.load_settings",
+                    return_value=LynxSettings(tts_enabled=False),
+                ),
                 patch.object(LynxMainWindow, "start_server_in_background"),
             ):
                 window = LynxMainWindow()

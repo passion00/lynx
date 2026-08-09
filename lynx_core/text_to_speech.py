@@ -14,9 +14,45 @@ from pathlib import Path
 from typing import Callable, Protocol
 import wave
 
+from lynx_core.text_normalization import normalize_display_text
+
 
 DEFAULT_MAX_SPEECH_CHARS = 4_000
 CODE_BLOCK_OMITTED = "Code block omitted."
+DEFAULT_VOICE_DIRECTORY = Path.home() / "lynx" / "data" / "voices"
+
+
+def find_installed_voice_models(
+    configured_model: str | Path | None = None,
+    *,
+    voice_directory: str | Path = DEFAULT_VOICE_DIRECTORY,
+) -> list[str]:
+    """List complete local Piper voice pairs, retaining the configured path."""
+
+    models: list[str] = []
+    seen: set[Path] = set()
+
+    def add_model(model: str | Path) -> None:
+        path = Path(model).expanduser()
+        identity = path.resolve(strict=False)
+        if identity in seen:
+            return
+        seen.add(identity)
+        try:
+            relative = path.relative_to(Path.home())
+            models.append(str(Path("~") / relative))
+        except ValueError:
+            models.append(str(path))
+
+    if configured_model:
+        add_model(configured_model)
+
+    directory = Path(voice_directory).expanduser()
+    if directory.is_dir():
+        for model_path in sorted(directory.glob("*.onnx")):
+            if Path(str(model_path) + ".json").is_file():
+                add_model(model_path)
+    return models
 
 
 def normalize_text_for_speech(
@@ -26,7 +62,7 @@ def normalize_text_for_speech(
 ) -> str:
     """Derive bounded spoken prose without changing the visible response."""
 
-    speech = str(text or "")
+    speech = normalize_display_text(text)
     speech = re.sub(
         r"```[^\n]*\n.*?```",
         f"\n{CODE_BLOCK_OMITTED}\n",

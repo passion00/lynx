@@ -92,10 +92,10 @@ Install the documented default English voice once:
 ```bash
 mkdir -p data/voices
 .venv/bin/python -m piper.download_voices \
-  --download-dir data/voices en_US-lessac-medium
+  --download-dir data/voices en_GB-northern_english_male-medium
 ```
 
-The default model path is `~/lynx/data/voices/en_US-lessac-medium.onnx`. Change it, volume, speech length scale, or narration limit in **Settings → Model settings**. **Voice: On/Off** controls automatic speech for new assistant replies; **Stop Voice** cancels current playback. A newer reply replaces queued/current speech.
+The default is the deep male `en_GB-northern_english_male-medium` voice. Installed models appear in the editable **Piper voice model** selector under **Settings → Model settings**, alongside volume, speech length scale, and narration limit. Applying a new model stops current speech, unloads the old voice, and persists the selection. **Voice: On/Off** controls automatic speech for new assistant replies; **Stop Voice** cancels current playback. A newer reply replaces queued/current speech.
 
 Piper synthesis uses its Python API and a local PipeWire, PulseAudio-compatible, or ALSA player. Temporary WAV files are created in the operating-system temporary directory and removed after use. If Piper, the voice, or audio playback is unavailable, text chat continues and the GUI reports the problem.
 

@@ -203,6 +203,10 @@ class TitleMessagingTests(unittest.TestCase):
             database.save_message(conversation_id, "user", "Plan an RTX workstation")
             with (
                 patch("lynx_gui.LynxDatabase", return_value=database),
+                patch(
+                    "lynx_gui.load_settings",
+                    return_value=LynxSettings(tts_enabled=False),
+                ),
                 patch.object(LynxMainWindow, "start_server_in_background"),
             ):
                 window = LynxMainWindow()

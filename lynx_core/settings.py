@@ -36,7 +36,9 @@ class LynxSettings:
 
     # Optional local Piper text-to-speech settings
     tts_enabled: bool = False
-    tts_voice_model: str = "~/lynx/data/voices/en_US-lessac-medium.onnx"
+    tts_voice_model: str = (
+        "~/lynx/data/voices/en_GB-northern_english_male-medium.onnx"
+    )
     tts_volume: float = 1.0
     tts_length_scale: float = 1.0
     tts_max_speech_chars: int = 4000
