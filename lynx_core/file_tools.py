@@ -17,9 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
+from lynx_core.permission_manager import (
+    PermissionDecision,
+    PermissionKind,
+    PermissionManager,
+    get_permission_manager,
+)
 
-LYNX_DIR = Path.home() / "lynx"
-PLAYGROUND_DIR = LYNX_DIR / "playground"
 
 MAX_READ_BYTES = 2_000_000
 MAX_TEXT_CHARS = 30_000
@@ -27,15 +31,9 @@ MAX_LIST_ENTRIES = 250
 MAX_SEARCH_RESULTS = 80
 MAX_TEXT_SEARCH_FILE_BYTES = 1_000_000
 MAX_WALK_DIRS = 20_000
-
-# These are virtual/special filesystems. Reading them as normal files can hang,
-# produce unstable data, or expose device interfaces. Normal user files remain readable.
-BLOCKED_ROOTS = [
-    Path("/proc"),
-    Path("/sys"),
-    Path("/dev"),
-    Path("/run"),
-]
+MAX_ATTACHMENT_BYTES_PER_FILE = 128_000
+MAX_ATTACHMENT_CHARS_PER_FILE = 22_000
+MAX_ATTACHMENT_CHARS_TOTAL = 22_000
 
 
 @dataclass
@@ -45,26 +43,46 @@ class FileToolResult:
     is_error: bool = False
 
 
-def _resolve_user_path(path_text: str) -> Path:
-    path_text = path_text.strip().strip('"').strip("'")
-    if not path_text:
-        raise ValueError("No path was provided.")
-    return Path(path_text).expanduser().resolve(strict=False)
+@dataclass
+class TextFileReadResult:
+    path: Path | None
+    content: str = ""
+    size_bytes: int = 0
+    truncated: bool = False
+    had_decode_errors: bool = False
+    error: str = ""
+
+    @property
+    def is_error(self) -> bool:
+        return bool(self.error)
 
 
-def _is_under(path: Path, base: Path) -> bool:
-    path = path.resolve(strict=False)
-    base = base.resolve(strict=False)
-    try:
-        path.relative_to(base)
-        return True
-    except ValueError:
-        return False
+@dataclass
+class AttachmentContextResult:
+    context: str
+    errors: list[str]
+    warnings: list[str]
+    attached_count: int
 
 
-def _is_blocked_path(path: Path) -> bool:
-    resolved = path.resolve(strict=False)
-    return any(resolved == root or _is_under(resolved, root) for root in BLOCKED_ROOTS)
+def _manager(permission_manager: PermissionManager | None) -> PermissionManager:
+    return permission_manager or get_permission_manager()
+
+
+def _denied_message(decision: PermissionDecision) -> str:
+    return f"Refused: {decision.reason}"
+
+
+def _finish(
+    manager: PermissionManager,
+    decision: PermissionDecision,
+    content: str,
+    *,
+    status: str = "success",
+    detail: str | None = None,
+) -> str:
+    manager.record_outcome(decision, status=status, detail=detail)
+    return content
 
 
 def _human_size(size: int | None) -> str:
@@ -88,69 +106,222 @@ def _safe_stat(path: Path):
         return None
 
 
-def read_text_file(path_text: str) -> str:
-    path = _resolve_user_path(path_text)
+def read_text_file_content(
+    path_text: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+    max_bytes: int = MAX_READ_BYTES,
+    max_chars: int = MAX_TEXT_CHARS,
+    allow_truncation: bool = True,
+    operation: str = "read_file",
+) -> TextFileReadResult:
+    """Read text through PermissionManager and return structured content."""
 
-    if _is_blocked_path(path):
-        return f"Refused to read special/virtual filesystem path: {path}"
+    if not path_text.strip().strip('"').strip("'"):
+        return TextFileReadResult(path=None, error="No path was provided.")
+
+    manager = _manager(permission_manager)
+    decision = manager.check(PermissionKind.READ, path_text, operation)
+    if not decision.allowed:
+        return TextFileReadResult(
+            path=decision.resolved_target,
+            error=_denied_message(decision),
+        )
+    path = decision.resolved_target
 
     if not path.exists():
-        return f"File does not exist: {path}"
+        manager.record_outcome(decision, "failed", "not_found")
+        return TextFileReadResult(path=path, error=f"File does not exist: {path}")
 
     if path.is_dir():
-        return f"Path is a directory, not a file: {path}"
+        manager.record_outcome(decision, "failed", "not_a_file")
+        return TextFileReadResult(
+            path=path,
+            error=f"Path is a directory, not a file: {path}",
+        )
 
     stat_result = _safe_stat(path)
     if stat_result is None:
-        return f"Could not stat file: {path}"
+        manager.record_outcome(decision, "failed", "stat_failed")
+        return TextFileReadResult(path=path, error=f"Could not stat file: {path}")
 
-    if stat_result.st_size > MAX_READ_BYTES:
-        return (
-            f"Refused to read file larger than {_human_size(MAX_READ_BYTES)}: "
-            f"{path} ({_human_size(stat_result.st_size)})"
+    if stat_result.st_size > max_bytes:
+        manager.record_outcome(decision, "failed", "size_limit")
+        return TextFileReadResult(
+            path=path,
+            size_bytes=stat_result.st_size,
+            error=(
+                f"Refused to read file larger than {_human_size(max_bytes)}: "
+                f"{path} ({_human_size(stat_result.st_size)})"
+            ),
         )
 
     try:
         data = path.read_bytes()
     except Exception as error:
-        return f"Could not read file {path}: {error}"
+        manager.record_outcome(decision, "failed", "read_failed")
+        return TextFileReadResult(
+            path=path,
+            size_bytes=stat_result.st_size,
+            error=f"Could not read file {path}: {error}",
+        )
 
     if b"\x00" in data[:4096]:
-        return f"Refused to display likely-binary file: {path}"
+        manager.record_outcome(decision, "failed", "binary_file")
+        return TextFileReadResult(
+            path=path,
+            size_bytes=stat_result.st_size,
+            error=f"Refused to display likely-binary file: {path}",
+        )
 
-    text = data.decode("utf-8", errors="replace")
+    had_decode_errors = False
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("utf-8", errors="replace")
+        had_decode_errors = True
+
     truncated = False
-    if len(text) > MAX_TEXT_CHARS:
-        text = text[:MAX_TEXT_CHARS]
+    if len(text) > max_chars:
+        if not allow_truncation:
+            manager.record_outcome(decision, "failed", "character_limit")
+            return TextFileReadResult(
+                path=path,
+                size_bytes=stat_result.st_size,
+                error=(
+                    f"Attachment {path.name} has {len(text):,} characters; "
+                    f"maximum allowed is {max_chars:,} characters. Path: {path}"
+                ),
+            )
+        text = text[:max_chars]
         truncated = True
+
+    manager.record_outcome(
+        decision,
+        "success",
+        "decoded_with_replacements" if had_decode_errors else "completed",
+    )
+    return TextFileReadResult(
+        path=path,
+        content=text,
+        size_bytes=stat_result.st_size,
+        truncated=truncated,
+        had_decode_errors=had_decode_errors,
+    )
+
+
+def read_text_file(
+    path_text: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> str:
+    result = read_text_file_content(
+        path_text,
+        permission_manager=permission_manager,
+    )
+    if result.is_error:
+        return result.error
+
+    path = result.path
 
     header = (
         f"File read result\n"
         f"Path: {path}\n"
-        f"Size: {_human_size(stat_result.st_size)}\n"
-        f"Truncated: {'yes' if truncated else 'no'}\n"
+        f"Size: {_human_size(result.size_bytes)}\n"
+        f"Truncated: {'yes' if result.truncated else 'no'}\n"
         f"--- file content starts ---\n"
     )
     footer = "\n--- file content ends ---"
-    return header + text + footer
+    return header + result.content + footer
 
 
-def list_directory(path_text: str) -> str:
-    path = _resolve_user_path(path_text)
+def load_attachment_context(
+    file_paths: list[str],
+    *,
+    max_file_bytes: int = MAX_ATTACHMENT_BYTES_PER_FILE,
+    max_file_chars: int = MAX_ATTACHMENT_CHARS_PER_FILE,
+    max_total_chars: int = MAX_ATTACHMENT_CHARS_TOTAL,
+    permission_manager: PermissionManager | None = None,
+) -> AttachmentContextResult:
+    """Read selected text files and build temporary, delimited model context."""
 
-    if _is_blocked_path(path):
-        return f"Refused to list special/virtual filesystem path: {path}"
+    blocks: list[str] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    readable_results: list[TextFileReadResult] = []
+
+    for file_path in file_paths:
+        result = read_text_file_content(
+            file_path,
+            permission_manager=permission_manager,
+            max_bytes=max_file_bytes,
+            max_chars=max_file_chars,
+            allow_truncation=False,
+            operation="read_attachment",
+        )
+        if result.is_error:
+            errors.append(result.error)
+            continue
+
+        readable_results.append(result)
+
+    total_chars = sum(len(result.content) for result in readable_results)
+    if total_chars > max_total_chars:
+        errors.append(
+            f"Selected attachments contain {total_chars:,} characters; maximum "
+            f"total allowed is {max_total_chars:,} characters."
+        )
+        return AttachmentContextResult(
+            context="",
+            errors=errors,
+            warnings=warnings,
+            attached_count=0,
+        )
+
+    for result in readable_results:
+        if result.had_decode_errors:
+            warnings.append(
+                f"Attached with invalid UTF-8 bytes replaced: {result.path}"
+            )
+        blocks.append(
+            "--- BEGIN ATTACHED FILE ---\n"
+            f"Path: {result.path}\n\n"
+            f"{result.content}\n"
+            "--- END ATTACHED FILE ---"
+        )
+
+    return AttachmentContextResult(
+        context="\n\n".join(blocks),
+        errors=errors,
+        warnings=warnings,
+        attached_count=len(blocks),
+    )
+
+
+def list_directory(
+    path_text: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> str:
+    if not path_text.strip().strip('"').strip("'"):
+        return "No path was provided."
+
+    manager = _manager(permission_manager)
+    decision = manager.check(PermissionKind.READ, path_text, "list_directory")
+    if not decision.allowed:
+        return _denied_message(decision)
+    path = decision.resolved_target
 
     if not path.exists():
-        return f"Directory does not exist: {path}"
+        return _finish(manager, decision, f"Directory does not exist: {path}", status="failed", detail="not_found")
 
     if not path.is_dir():
-        return f"Path is not a directory: {path}"
+        return _finish(manager, decision, f"Path is not a directory: {path}", status="failed", detail="not_a_directory")
 
     try:
         entries = list(path.iterdir())
     except Exception as error:
-        return f"Could not list directory {path}: {error}"
+        return _finish(manager, decision, f"Could not list directory {path}: {error}", status="failed", detail="list_failed")
 
     def sort_key(item: Path):
         return (not item.is_dir(), item.name.lower())
@@ -176,24 +347,31 @@ def list_directory(path_text: str) -> str:
     if len(entries) > len(shown):
         lines.append(f"... {len(entries) - len(shown)} more entries not shown")
 
-    return "\n".join(lines)
+    return _finish(manager, decision, "\n".join(lines), detail="completed")
 
 
-def search_file_names(root_text: str, pattern: str) -> str:
-    root = _resolve_user_path(root_text)
+def search_file_names(
+    root_text: str,
+    pattern: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> str:
     pattern = pattern.strip().lower()
 
     if not pattern:
         return "No filename search pattern was provided."
 
-    if _is_blocked_path(root):
-        return f"Refused to search special/virtual filesystem path: {root}"
+    manager = _manager(permission_manager)
+    decision = manager.check(PermissionKind.READ, root_text, "search_file_names")
+    if not decision.allowed:
+        return _denied_message(decision)
+    root = decision.resolved_target
 
     if not root.exists():
-        return f"Search root does not exist: {root}"
+        return _finish(manager, decision, f"Search root does not exist: {root}", status="failed", detail="not_found")
 
     if not root.is_dir():
-        return f"Search root is not a directory: {root}"
+        return _finish(manager, decision, f"Search root is not a directory: {root}", status="failed", detail="not_a_directory")
 
     results: list[str] = []
     visited_dirs = 0
@@ -208,10 +386,15 @@ def search_file_names(root_text: str, pattern: str) -> str:
         # Prune blocked directories.
         dirnames[:] = [
             dirname for dirname in dirnames
-            if not _is_blocked_path(current_path / dirname)
+            if manager.is_read_path_permitted(current_path / dirname)
         ]
 
-        for name in dirnames + filenames:
+        permitted_filenames = [
+            filename
+            for filename in filenames
+            if manager.is_read_path_permitted(current_path / filename)
+        ]
+        for name in dirnames + permitted_filenames:
             if pattern in name.lower():
                 results.append(str(current_path / name))
                 if len(results) >= MAX_SEARCH_RESULTS:
@@ -220,34 +403,46 @@ def search_file_names(root_text: str, pattern: str) -> str:
             break
 
     if not results:
-        return f"No filenames containing {pattern!r} were found under {root}."
+        return _finish(
+            manager,
+            decision,
+            f"No filenames containing {pattern!r} were found under {root}.",
+            detail="completed_no_matches",
+        )
 
-    return "\n".join([
+    return _finish(manager, decision, "\n".join([
         "Filename search result",
         f"Root: {root}",
         f"Pattern: {pattern}",
         f"Results shown: {len(results)}",
         "--- matches ---",
         *results,
-    ])
+    ]), detail="completed")
 
 
-def search_text_files(root_text: str, query: str) -> str:
-    root = _resolve_user_path(root_text)
+def search_text_files(
+    root_text: str,
+    query: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> str:
     query = query.strip()
     query_lower = query.lower()
 
     if not query:
         return "No text search query was provided."
 
-    if _is_blocked_path(root):
-        return f"Refused to search special/virtual filesystem path: {root}"
+    manager = _manager(permission_manager)
+    decision = manager.check(PermissionKind.READ, root_text, "search_text_files")
+    if not decision.allowed:
+        return _denied_message(decision)
+    root = decision.resolved_target
 
     if not root.exists():
-        return f"Search root does not exist: {root}"
+        return _finish(manager, decision, f"Search root does not exist: {root}", status="failed", detail="not_found")
 
     if not root.is_dir():
-        return f"Search root is not a directory: {root}"
+        return _finish(manager, decision, f"Search root is not a directory: {root}", status="failed", detail="not_a_directory")
 
     results: list[str] = []
     visited_dirs = 0
@@ -262,11 +457,13 @@ def search_text_files(root_text: str, query: str) -> str:
 
         dirnames[:] = [
             dirname for dirname in dirnames
-            if not _is_blocked_path(current_path / dirname)
+            if manager.is_read_path_permitted(current_path / dirname)
         ]
 
         for filename in filenames:
             file_path = current_path / filename
+            if not manager.is_read_path_permitted(file_path):
+                continue
             stat_result = _safe_stat(file_path)
             if stat_result is None or stat_result.st_size > MAX_TEXT_SEARCH_FILE_BYTES:
                 continue
@@ -295,9 +492,14 @@ def search_text_files(root_text: str, query: str) -> str:
             break
 
     if not results:
-        return f"No text matches for {query!r} were found under {root}. Scanned files: {scanned_files}."
+        return _finish(
+            manager,
+            decision,
+            f"No text matches for {query!r} were found under {root}. Scanned files: {scanned_files}.",
+            detail="completed_no_matches",
+        )
 
-    return "\n".join([
+    return _finish(manager, decision, "\n".join([
         "Text search result",
         f"Root: {root}",
         f"Query: {query}",
@@ -305,10 +507,15 @@ def search_text_files(root_text: str, query: str) -> str:
         f"Results shown: {len(results)}",
         "--- matches ---",
         *results,
-    ])
+    ]), detail="completed")
 
 
-def write_playground_file(relative_path_text: str, content: str) -> str:
+def write_playground_file(
+    relative_path_text: str,
+    content: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> str:
     """
     Create a new text file inside ~/lynx/playground only.
     This refuses absolute paths, parent-directory escape, and overwriting.
@@ -318,33 +525,58 @@ def write_playground_file(relative_path_text: str, content: str) -> str:
     if not relative_path_text:
         return "No playground filename was provided."
 
-    relative_path = Path(relative_path_text)
-    if relative_path.is_absolute():
-        return "Refused: playground output path must be relative, not absolute."
-
-    target = (PLAYGROUND_DIR / relative_path).resolve(strict=False)
-    playground = PLAYGROUND_DIR.resolve(strict=False)
-
-    if not _is_under(target, playground):
-        return "Refused: output path escapes ~/lynx/playground."
+    manager = _manager(permission_manager)
+    decision = manager.check(
+        PermissionKind.PLAYGROUND_WRITE,
+        relative_path_text,
+        "write_playground_file",
+    )
+    if not decision.allowed:
+        return _denied_message(decision)
+    target = decision.resolved_target
 
     if target.exists():
-        return f"Refused to overwrite existing playground file: {target}"
+        return _finish(
+            manager,
+            decision,
+            f"Refused to overwrite existing playground file: {target}",
+            status="failed",
+            detail="target_exists",
+        )
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        with target.open("x", encoding="utf-8") as output_file:
+            output_file.write(content)
+    except FileExistsError:
+        return _finish(
+            manager,
+            decision,
+            f"Refused to overwrite existing playground file: {target}",
+            status="failed",
+            detail="target_exists",
+        )
     except Exception as error:
-        return f"Could not write playground file {target}: {error}"
+        return _finish(
+            manager,
+            decision,
+            f"Could not write playground file {target}: {error}",
+            status="failed",
+            detail="write_failed",
+        )
 
-    return "\n".join([
+    return _finish(manager, decision, "\n".join([
         "Playground file created",
         f"Path: {target}",
         f"Characters written: {len(content)}",
-    ])
+    ]), detail="completed")
 
 
-def run_file_tool_from_message(user_message: str) -> FileToolResult | None:
+def run_file_tool_from_message(
+    user_message: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> FileToolResult | None:
     """
     Parse explicit file-tool commands.
 
@@ -366,19 +598,19 @@ def run_file_tool_from_message(user_message: str) -> FileToolResult | None:
     try:
         if lowered.startswith("read file:"):
             path = stripped.split(":", 1)[1].strip()
-            return FileToolResult("File read", read_text_file(path))
+            return FileToolResult("File read", read_text_file(path, permission_manager=permission_manager))
 
         if lowered.startswith("inspect file:"):
             path = stripped.split(":", 1)[1].strip()
-            return FileToolResult("File read", read_text_file(path))
+            return FileToolResult("File read", read_text_file(path, permission_manager=permission_manager))
 
         if lowered.startswith("list directory:"):
             path = stripped.split(":", 1)[1].strip()
-            return FileToolResult("Directory listing", list_directory(path))
+            return FileToolResult("Directory listing", list_directory(path, permission_manager=permission_manager))
 
         if lowered.startswith("ls:"):
             path = stripped.split(":", 1)[1].strip()
-            return FileToolResult("Directory listing", list_directory(path))
+            return FileToolResult("Directory listing", list_directory(path, permission_manager=permission_manager))
 
         if lowered.startswith("search files:"):
             rest = stripped.split(":", 1)[1].strip()
@@ -392,7 +624,7 @@ def run_file_tool_from_message(user_message: str) -> FileToolResult | None:
                 )
             pattern = rest[:idx].strip()
             root = rest[idx + len(marker):].strip()
-            return FileToolResult("Filename search", search_file_names(root, pattern))
+            return FileToolResult("Filename search", search_file_names(root, pattern, permission_manager=permission_manager))
 
         if lowered.startswith("search text:"):
             rest = stripped.split(":", 1)[1].strip()
@@ -406,7 +638,7 @@ def run_file_tool_from_message(user_message: str) -> FileToolResult | None:
                 )
             query = rest[:idx].strip()
             root = rest[idx + len(marker):].strip()
-            return FileToolResult("Text search", search_text_files(root, query))
+            return FileToolResult("Text search", search_text_files(root, query, permission_manager=permission_manager))
 
         if lowered.startswith("write playground:"):
             rest = stripped.split(":", 1)[1].strip()
@@ -418,7 +650,10 @@ def run_file_tool_from_message(user_message: str) -> FileToolResult | None:
                     is_error=True,
                 )
             filename, content = rest.split(marker, 1)
-            return FileToolResult("Playground write", write_playground_file(filename, content.strip()))
+            return FileToolResult(
+                "Playground write",
+                write_playground_file(filename, content.strip(), permission_manager=permission_manager),
+            )
 
     except Exception as error:
         return FileToolResult("File tool error", str(error), is_error=True)

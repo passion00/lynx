@@ -27,7 +27,8 @@ from typing import Any
 import requests
 
 from lynx_core.database import LynxDatabase, current_timestamp
-from lynx_core.model_server import CHAT_URL, MODEL_NAME
+from lynx_core.settings import load_settings
+from lynx_core.model_server import get_chat_url
 
 
 LOG_PATH = Path.home() / "lynx" / "data" / "fact_extractor.log"
@@ -92,20 +93,23 @@ def _short(text: str, limit: int = 1400) -> str:
     return text[:limit] + "\n...[truncated]..."
 
 
-def _call_fact_model(user_message: str, max_tokens: int = 120) -> str:
+def _call_fact_model(user_message: str, max_tokens: int | None = None) -> str:
     """Ask the local model to extract durable facts from one user message."""
 
+    settings = load_settings()
+    token_limit = max_tokens if max_tokens is not None else settings.fact_extractor_max_tokens
+
     payload = {
-        "model": MODEL_NAME,
+        "model": settings.model_name,
         "messages": [
             {"role": "system", "content": FACT_EXTRACTOR_SYSTEM_PROMPT},
             {"role": "user", "content": f"/no_think\nUser message:\n{user_message}"},
         ],
         "temperature": 0.0,
-        "max_tokens": max_tokens,
+        "max_tokens": token_limit,
     }
 
-    response = requests.post(CHAT_URL, json=payload, timeout=None)
+    response = requests.post(get_chat_url(settings), json=payload, timeout=None)
     response.raise_for_status()
     data = response.json()
     return data["choices"][0]["message"]["content"]

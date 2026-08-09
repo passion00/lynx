@@ -32,6 +32,7 @@ from lynx_core.file_tools import (
     write_playground_file,
 )
 from lynx_core.model_server import get_chat_url
+from lynx_core.permission_manager import PermissionManager
 from lynx_core.settings import load_settings
 
 
@@ -284,7 +285,11 @@ def decide_file_tool(user_message: str) -> dict[str, Any] | None:
     return normalized
 
 
-def execute_file_tool_plan(plan: dict[str, Any]) -> FileToolResult | None:
+def execute_file_tool_plan(
+    plan: dict[str, Any],
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> FileToolResult | None:
     """Execute a normalized tool plan using only safe file_tools.py functions."""
 
     if not plan or not plan.get("use_tool"):
@@ -295,18 +300,24 @@ def execute_file_tool_plan(plan: dict[str, Any]) -> FileToolResult | None:
     try:
         if action == "read_file":
             path = str(plan["path"])
-            return FileToolResult(f"Autonomous file read: {path}", read_text_file(path))
+            return FileToolResult(
+                f"Autonomous file read: {path}",
+                read_text_file(path, permission_manager=permission_manager),
+            )
 
         if action == "list_directory":
             path = str(plan["path"])
-            return FileToolResult(f"Autonomous directory listing: {path}", list_directory(path))
+            return FileToolResult(
+                f"Autonomous directory listing: {path}",
+                list_directory(path, permission_manager=permission_manager),
+            )
 
         if action == "search_file_names":
             root = str(plan["root"])
             pattern = str(plan["pattern"])
             return FileToolResult(
                 f"Autonomous filename search: {pattern}",
-                search_file_names(root, pattern),
+                search_file_names(root, pattern, permission_manager=permission_manager),
             )
 
         if action == "search_text_files":
@@ -314,7 +325,7 @@ def execute_file_tool_plan(plan: dict[str, Any]) -> FileToolResult | None:
             query = str(plan["query"])
             return FileToolResult(
                 f"Autonomous text search: {query}",
-                search_text_files(root, query),
+                search_text_files(root, query, permission_manager=permission_manager),
             )
 
         if action == "write_playground_file":
@@ -322,7 +333,11 @@ def execute_file_tool_plan(plan: dict[str, Any]) -> FileToolResult | None:
             content = str(plan.get("content", ""))
             return FileToolResult(
                 f"Autonomous playground write: {relative_path}",
-                write_playground_file(relative_path, content),
+                write_playground_file(
+                    relative_path,
+                    content,
+                    permission_manager=permission_manager,
+                ),
             )
 
     except Exception as error:
@@ -331,7 +346,11 @@ def execute_file_tool_plan(plan: dict[str, Any]) -> FileToolResult | None:
     return FileToolResult("Autonomous file tool error", f"Unknown action: {action}", is_error=True)
 
 
-def run_autonomous_file_tool(user_message: str) -> FileToolResult | None:
+def run_autonomous_file_tool(
+    user_message: str,
+    *,
+    permission_manager: PermissionManager | None = None,
+) -> FileToolResult | None:
     """
     Run file tools autonomously.
 
@@ -339,7 +358,10 @@ def run_autonomous_file_tool(user_message: str) -> FileToolResult | None:
     detected, Lynx asks the local model whether a file tool should be used.
     """
 
-    explicit_result = run_file_tool_from_message(user_message)
+    explicit_result = run_file_tool_from_message(
+        user_message,
+        permission_manager=permission_manager,
+    )
     if explicit_result is not None:
         return explicit_result
 
@@ -347,4 +369,4 @@ def run_autonomous_file_tool(user_message: str) -> FileToolResult | None:
     if plan is None or not plan.get("use_tool"):
         return None
 
-    return execute_file_tool_plan(plan)
+    return execute_file_tool_plan(plan, permission_manager=permission_manager)
