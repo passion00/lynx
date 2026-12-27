@@ -12,6 +12,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - Template-aware budgets cover messages, tools, files, memory and reserved output. Oversized requests retain the draft. All 119 tests pass.
 - Memory Manager and searchable sidebar are implemented. All 129 offline tests pass, including FTS5, fallback, Unicode navigation, source links and confirmed deletion. Synthetic offscreen screens reviewed.
 - One-slot offline server startup, bounded timeouts, safe reconnect, metadata-only logging and a portable launcher are in place. All 140 offline tests pass.
-- Next – diagnostics, release validation and publication.
+- Live testing exposed two helper failures. Quoting messages as data and disabling reasoning for short helper calls restored extraction and kept partial outputs out of storage. Managed offline startup, deferred extraction, cross-chat recall, a temporary attachment and shutdown passed. Piper synthesized a valid WAV.
+- Next – finish diagnostics and regression checks, validate migration and publish.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.

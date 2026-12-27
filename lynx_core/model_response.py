@@ -120,7 +120,8 @@ def complete_chat(
     timeout: float | None = None,
     request_post: Callable | None = None,
 ) -> str:
-    """Keep reasoning out of helper output and all persistent storage."""
+    """Use the small helper budgets for structured output, excluding reasoning."""
+    payload = {"chat_template_kwargs": {"enable_thinking": False}, **payload}
     if request_post:
         response = request_post(
             get_chat_url(settings), json=payload, timeout=timeout or settings.request_timeout
@@ -130,7 +131,10 @@ def complete_chat(
     else:
         data = request_json(settings, CHAT_ROUTE, payload, timeout=timeout)
     try:
-        message = data["choices"][0]["message"]
+        choice = data["choices"][0]
+        if not isinstance(choice, dict) or choice.get("finish_reason") not in (None, "stop"):
+            raise ModelError("Incomplete helper response")
+        message = choice["message"]
         if not isinstance(message["content"], str):
             raise ModelError("Missing model text")
     except (TypeError, KeyError, IndexError) as error:
