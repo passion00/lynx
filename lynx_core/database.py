@@ -21,6 +21,8 @@ from lynx_core.conversation_search import Match, ensure_search_index, search
 from lynx_core.memory_store import MemoryStore
 from lynx_core.paths import DATA_DIR
 
+SCHEMA_VERSION = 4
+
 
 def current_timestamp() -> str:
     """Return current local timestamp as ISO-like text."""
@@ -57,11 +59,11 @@ class LynxDatabase(MemoryStore):
 
         self._enable_foreign_keys()
         try:
-            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 3:
+            if self.connection.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 with self.connection:
                     self.connection.execute("BEGIN IMMEDIATE")
                     self._create_tables()
-                    self.connection.execute("PRAGMA user_version=3")
+                    self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.fts_enabled = ensure_search_index(self.connection, use_fts)
         except sqlite3.Error:
             self.connection.close()
@@ -322,7 +324,7 @@ class LynxDatabase(MemoryStore):
             cursor = self.connection.execute(
                 """INSERT INTO messages (conversation_id, role, content, created_at)
                    VALUES (?, ?, ?, ?)""",
-                (conversation_id, role, content, current_timestamp()),
+                (conversation_id, role, content, current_activity_timestamp()),
             )
             self.connection.execute(
                 "UPDATE conversations SET updated_at=? WHERE id=?",

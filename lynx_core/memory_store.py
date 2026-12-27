@@ -5,7 +5,14 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
-from lynx_core.memory_text import fact_key, fold, index_terms, tokenize
+from lynx_core.memory_text import (
+    MIN_CONFIDENCE,
+    fact_key,
+    fold,
+    index_terms,
+    same_claim,
+    tokenize,
+)
 
 
 def _now() -> str:
@@ -52,13 +59,16 @@ class MemoryStore:
         self.connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_terms_fact ON fact_terms(fact_id)"
         )
-        self.connection.execute("CREATE INDEX IF NOT EXISTS idx_fact_key ON facts(memory_key)")
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_fact_key ON facts(memory_key)"
+        )
         self.connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_fact_text ON facts(fact COLLATE NOCASE)
         """)
-        if "memory_key" not in columns:
-            for row in self.connection.execute("SELECT id, fact, category FROM facts"):
-                self._index_fact(row["id"], row["fact"], row["category"])
+        # Run once per schema upgrade so additions to the bilingual vocabulary
+        # also work on existing databases. No original fact fields are rewritten.
+        for row in self.connection.execute("SELECT id, fact, category FROM facts"):
+            self._index_fact(row["id"], row["fact"], row["category"])
 
     def _index_fact(self, fact_id: int, text: str, category: str | None) -> None:
         self.connection.execute("DELETE FROM fact_terms WHERE fact_id=?", (fact_id,))
@@ -137,11 +147,14 @@ class MemoryStore:
         text = _clean(fact)
         if not text:
             return None
+        confidence = min(1.0, max(0.0, float(confidence)))
+        active = confidence >= MIN_CONFIDENCE
         with self.connection:
             self.connection.execute("BEGIN IMMEDIATE")
             if source_message_id is not None:
                 source = self.connection.execute(
-                    "SELECT conversation_id, recall_allowed FROM messages WHERE id=?",
+                    """SELECT conversation_id, recall_allowed, created_at FROM messages
+                       WHERE id=? AND role='user'""",
                     (source_message_id,),
                 ).fetchone()
                 if not source or not source["recall_allowed"]:
@@ -150,8 +163,10 @@ class MemoryStore:
                     raise ValueError("Mismatched fact provenance")
                 source_conversation_id = source["conversation_id"]
                 if self.connection.execute(
-                    "SELECT 1 FROM facts WHERE is_active AND memory_key=? AND source_message_id>?",
-                    (fact_key(text), source_message_id),
+                    """SELECT 1 FROM facts WHERE is_active AND memory_key=? AND (
+                        source_message_id>? OR (source_message_id IS NULL AND updated_at>?)
+                    )""",
+                    (fact_key(text), source_message_id, source["created_at"]),
                 ).fetchone():
                     return None
             if self.connection.execute(
@@ -162,7 +177,7 @@ class MemoryStore:
             cursor = self.connection.execute(
                 """INSERT INTO facts(category, fact, source_conversation_id,
                        source_message_id, created_at, updated_at, confidence, is_active)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 1)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     category,
                     text,
@@ -170,12 +185,14 @@ class MemoryStore:
                     source_message_id,
                     stamp,
                     stamp,
-                    min(1.0, max(0.0, float(confidence))),
+                    confidence,
+                    int(active),
                 ),
             )
             fact_id = int(cursor.lastrowid)
             self._index_fact(fact_id, text, category)
-            self._select_winner(fact_id, new=True)
+            if active:
+                self._select_winner(fact_id, new=True)
             return fact_id
 
     def edit_fact(self, fact_id: int, fact: str, category: str | None = None) -> bool:
@@ -212,8 +229,10 @@ class MemoryStore:
             if not active:
                 self._exclude_old_claim(row)
             self.connection.execute(
-                "UPDATE facts SET is_active=?, updated_at=?, superseded_by=NULL WHERE id=?",
-                (int(active), _now(), fact_id),
+                """UPDATE facts SET is_active=?, updated_at=?, superseded_by=NULL,
+                       confidence=CASE WHEN ? AND coalesce(confidence,0)<? THEN 1.0
+                       ELSE confidence END WHERE id=?""",
+                (int(active), _now(), int(active), MIN_CONFIDENCE, fact_id),
             )
             if active:
                 self._select_winner(fact_id)
@@ -222,11 +241,27 @@ class MemoryStore:
     def forget_fact(self, fact_id: int) -> bool:
         """Delete the fact and prevent paraphrases in any past chat from resurfacing."""
         with self.connection:
-            if not self.connection.execute("DELETE FROM facts WHERE id=?", (fact_id,)).rowcount:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                "SELECT fact FROM facts WHERE id=?", (fact_id,)
+            ).fetchone()
+            if not row:
                 return False
+            self.connection.execute("DELETE FROM facts WHERE id=?", (fact_id,))
+            # Legacy databases or edits can contain duplicates. Keep those rows
+            # available for review, but remove them from automatic retrieval.
+            text = row["fact"]
+            for candidate in self.fact_candidates(set(tokenize(text)[:64])):
+                if same_claim(text, candidate["fact"]):
+                    self.connection.execute(
+                        "UPDATE facts SET is_active=0, updated_at=? WHERE id=?",
+                        (_now(), candidate["id"]),
+                    )
             # No retained copy, fingerprint or list of forgotten private terms.
             # New messages and summaries remain eligible. Chat/search are unaffected.
-            self.connection.execute("UPDATE messages SET recall_allowed=0 WHERE recall_allowed")
+            self.connection.execute(
+                "UPDATE messages SET recall_allowed=0, needs_facts=0, needs_title=0 WHERE recall_allowed"
+            )
             self.connection.execute(
                 "UPDATE conversation_summaries SET recall_allowed=0 WHERE recall_allowed"
             )

@@ -5,12 +5,16 @@ from __future__ import annotations
 import itertools
 import re
 from dataclasses import dataclass
+from functools import cache
 from typing import Protocol
 
 from lynx_core.database import LynxDatabase
 from lynx_core.memory_text import (
     CATEGORIES,
     ENTITIES,
+    MIN_CONFIDENCE,
+    asserted_claims,
+    fact_key,
     fold,
     lookup_terms,
     tokenize,
@@ -50,10 +54,25 @@ class LexicalBackend:
         self.entities = self.terms & ENTITIES
         self.attributes = self.words & {"name", "age", "birthday", "color", "live"}
         self.categories = {CATEGORIES[t] for t in self.words if t in CATEGORIES}
+        self.personal_attribute = bool(
+            self.attributes
+            and not self.entities
+            and re.search(r"\b(my|i|benim|adim|ismim|yasim|rengim)\b", fold(query))
+        )
+        if self.words == {"name"} and re.search(
+            r"\b(your name|senin|adin|ismin)\b", fold(query)
+        ):
+            self.words.clear()
 
-    def compatible(self, words: set[str]) -> bool:
+    def compatible(self, words: set[str], category: str | None = None) -> bool:
         # A match on "name" alone must never bridge unrelated people or pets.
-        if self.entities and not (self.entities & words):
+        if (
+            self.entities
+            and not (self.entities & words)
+            and not (self.words == {"family"} and category == "family")
+        ):
+            return False
+        if self.personal_attribute and words & ENTITIES:
             return False
         if "identity" in self.words and "identity" not in words and words & ENTITIES:
             return False
@@ -62,7 +81,7 @@ class LexicalBackend:
     def score(self, text: str, category: str | None = None) -> float:
         tokens = tokenize(text)
         words = set(tokens)
-        if not self.words or not self.compatible(words):
+        if not self.words or not self.compatible(words, category):
             return 0
         common = words & self.terms
         category_match = category in self.categories
@@ -119,6 +138,32 @@ def _unique(ranked: list[tuple[MemoryHit, str | None, str]], k: int) -> list[Mem
     return result
 
 
+def _pending_claims(
+    db: LynxDatabase, current_message_id: int | None
+) -> dict[str, tuple[int, int, str, str]]:
+    """Surface clear corrections during preemption without persisting guesses."""
+    pending = {}
+    rows = db.connection.execute(
+        """SELECT id, conversation_id, created_at, content FROM messages
+           WHERE (needs_facts OR needs_title) AND needs_facts AND recall_allowed
+           AND role='user' AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT 32""",
+        (current_message_id, current_message_id),
+    )
+    for row in rows:
+        for key, value in asserted_claims(row["content"]).items():
+            if key in pending:
+                continue
+            if db.connection.execute(
+                """SELECT 1 FROM facts WHERE memory_key=? AND is_active AND (
+                       source_message_id>=? OR (source_message_id IS NULL AND updated_at>?)
+                   )""",
+                (key, row["id"], row["created_at"]),
+            ).fetchone():
+                continue
+            pending[key] = (row["id"], row["conversation_id"], row["created_at"], value)
+    return pending
+
+
 def ranked_memories(
     db: LynxDatabase,
     user_message: str,
@@ -138,6 +183,30 @@ def ranked_memories(
     if not query.words:
         return []
     ranked: list[tuple[MemoryHit, str | None, str]] = []
+    excluded = set(exclude_message_ids or ())
+    if current_message_id is not None:
+        excluded.add(current_message_id)
+    present = set(asserted_claims(user_message))
+    pending = _pending_claims(db, current_message_id) if message_limit > 0 else {}
+    for key, (message_id, chat_id, stamp, text) in pending.items():
+        if key in present or message_id in excluded:
+            continue
+        if score := query.score(text):
+            hit = MemoryHit("message", message_id, text, score, chat_id, message_id)
+            ranked.append((hit, key, stamp))
+    overridden = present | pending.keys()
+
+    @cache
+    def latest_id(key: str) -> int | None:
+        # Older releases could leave several active values. Prefer the latest
+        # correction even when only a stale value contains the search phrase.
+        row = db.connection.execute(
+            """SELECT id FROM facts WHERE is_active=1 AND memory_key=? AND confidence>=?
+               ORDER BY coalesce(updated_at, created_at, '') DESC, id DESC LIMIT 1""",
+            (key, MIN_CONFIDENCE),
+        ).fetchone()
+        return row["id"] if row else None
+
     if fact_limit > 0:
         candidates = {row["id"]: row for row in db.fact_candidates(query.terms)}
         similarities = semantic.scores(db, user_message) if semantic else {}
@@ -148,18 +217,21 @@ def ranked_memories(
             if row:
                 candidates[fact_id] = dict(row)
         for row in candidates.values():
+            key = row["memory_key"]
+            if key in overridden or (key and row["id"] != latest_id(key)):
+                continue
             if (
                 current_message_id is not None
                 and row["source_message_id"] == current_message_id
             ):
                 continue
             confidence = min(1.0, max(0.0, float(row["confidence"] or 0)))
-            if confidence < 0.35:
+            if confidence < MIN_CONFIDENCE:
                 continue
             text = row["fact"]
             score = query.score(text, row["category"])
             similarity = similarities.get(row["id"], 0.0)
-            if similarity and query.compatible(set(tokenize(text))):
+            if similarity and query.compatible(set(tokenize(text)), row["category"]):
                 score += 4 * similarity
             if score <= 0:
                 continue
@@ -178,9 +250,6 @@ def ranked_memories(
         if ranked:
             return _unique(ranked, min(top_k, fact_limit))
 
-    excluded = set(exclude_message_ids or ())
-    if current_message_id is not None:
-        excluded.add(current_message_id)
     for kind, rows in (
         ("summary", db.list_recent_summaries(limit=summary_limit, for_recall=True)),
         ("message", db.list_recent_messages(limit=message_limit, for_recall=True)),
@@ -198,6 +267,9 @@ def ranked_memories(
                     continue
                 score = query.score(part)
                 if score > 0:
+                    key = fact_key(part)
+                    if key in overridden or (key and fact_limit > 0 and latest_id(key)):
+                        continue
                     hit = MemoryHit(
                         kind,
                         row[kind + "_id"],
@@ -206,7 +278,7 @@ def ranked_memories(
                         row["conversation_id"],
                         message_id,
                     )
-                    ranked.append((hit, None, row["created_at"]))
+                    ranked.append((hit, key, row["created_at"]))
     return _unique(ranked, top_k)
 
 

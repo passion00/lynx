@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+MIN_CONFIDENCE = 0.35
+
 
 def fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
@@ -39,6 +41,12 @@ _GROUPS = {
     "age": "old yas yasi yasim yasinda yasindayim",
 }
 _ALIASES = {word: key for key, words in _GROUPS.items() for word in words.split()}
+# Conservative shorthand for a name. "My cat is hungry" describes a state.
+_IMPLICIT_NAME = re.compile(
+    r"(?:(?i:\b(?:my|(?:the )?user['’]s) (?:cat|kitten|dog|father|mother|dad|mom|mum)"
+    r" is )[A-ZÇĞİÖŞÜ][^\W\d_]+|^[A-ZÇĞİÖŞÜ][^\W\d_]+"
+    r"(?i: is my (?:cat|dog|father|mother|dad|mom|mum)))[.!]?$"
+)
 _STOP = set(
     """
 a am an and are as at be been but by can could did do does for from had has have he
@@ -68,6 +76,10 @@ def tokenize(text: str) -> list[str]:
     normalized = fold(text)
     words = re.findall(r"[^\W_]+", normalized)
     terms = [_ALIASES.get(word, word) for word in words if word not in _STOP]
+    if "en sevdigim" in normalized:
+        terms.append("favorite")
+    if "name" not in terms and set(terms) & ENTITIES and _IMPLICIT_NAME.search(text.strip()):
+        terms.append("name")
     if "name" in terms and not (set(terms) & ENTITIES):
         if re.search(r"\b(my name|user['’]?s name|adim|ismim)\b", normalized):
             terms.append("identity")
@@ -84,7 +96,9 @@ def fact_key(text: str) -> str | None:
         if len(entities) == 1:
             entity = next(iter(entities))
             # Two pets or a relative's pet are not a single identity.
-            if not re.search(r"\b(cats|dogs|other|second|another|ikinci|diger)\b", fold(text)):
+            if not re.search(
+                r"\b(cats|dogs|other|second|another|ikinci|diger)\b", fold(text)
+            ):
                 return entity + ".name"
         elif "identity" in words and not entities:
             return "identity.name"
@@ -94,6 +108,39 @@ def fact_key(text: str) -> str | None:
         if "live" in words and re.search(r"\b(lives? in|yasiyorum|yasiyor)\b", fold(text)):
             return "identity.residence"
     return None
+
+
+def asserted_claims(text: str) -> dict[str, str]:
+    """Use only clear declarations to bridge the delay before fact extraction."""
+    claims = {}
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sentence = sentence.strip()
+        if not sentence or len(sentence) > 600 or "?" in sentence:
+            continue
+        normalized = fold(sentence)
+        if not re.match(
+            r"^(?:(?:actually|correction|update|remember|duzeltme|aslinda|benim)[,: ]+)*"
+            r"(?:my .+? (?:is|called|named)|i live in|(?:kedimin|kopegimin|babamin|"
+            r"annemin|abimin|ablamin) (?:adi|ismi)|adim|ismim|en sevdigim renk)\s+\w",
+            normalized,
+        ):
+            continue
+        if key := fact_key(sentence):
+            claims[key] = sentence
+    return claims
+
+
+def same_claim(first: str, second: str) -> bool:
+    """Recognize duplicate saved facts even with different punctuation or aliases."""
+    if fold(first) == fold(second):
+        return True
+    left, right = tokenize(first), tokenize(second)
+    if len(left) < 2:
+        return False
+    if left == right:
+        return True
+    key = fact_key(first)
+    return bool(key and key == fact_key(second) and sorted(left) == sorted(right))
 
 
 def index_terms(text: str, category: str | None) -> set[str]:

@@ -253,7 +253,8 @@ class MemoryManager(QDialog):
             and QMessageBox.question(
                 self,
                 "Forget memory?",
-                "Permanently delete this memory and its cached embedding? Other saved facts stay available. "
+                "Permanently delete this memory and its cached embedding? Lynx will disable "
+                "matching duplicate facts and keep other saved facts available. "
                 "To prevent paraphrases from bringing it back, Lynx will exclude all existing chat text "
                 "and summaries from automatic context, including this chat. You can still read and search them.",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
