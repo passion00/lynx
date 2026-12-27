@@ -1,5 +1,6 @@
 """Lynx desktop application. Keep slow work off the Qt event thread."""
 
+import html
 import logging
 import sqlite3
 import sys
@@ -7,8 +8,8 @@ from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -45,6 +47,7 @@ from lynx_core.context_budget import (
 from lynx_core.context_budget import (
     build_messages_for_model as build_messages_for_model,
 )
+from lynx_core.conversation_search import Match, find_span
 from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
 from lynx_core.conversation_titles import (
     fallback_conversation_title,
@@ -55,6 +58,7 @@ from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.file_tool_router import run_autonomous_file_tool
 from lynx_core.file_tools import load_attachment_context
 from lynx_core.inference import InferenceScheduler, may_contain_facts, trivial_message
+from lynx_core.memory_dialog import MemoryManager
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.model_http import Cancellation, Cancelled, inference_scope
 from lynx_core.model_response import DeltaBuffer, ModelResponse, stream_chat_completion
@@ -117,6 +121,39 @@ def ask_model(
         on_reasoning_delta=on_reasoning_delta,
         on_content_delta=on_content_delta,
     )
+
+
+def search_label(hit: Match, query: str, width: int) -> QLabel:
+    """Show an escaped preview centered on the matched text."""
+    text = hit.content
+    start, end = find_span(text, query) or (0, 0)
+    label = QLabel()
+    metrics = label.fontMetrics()
+    left = max(0, start - 6)
+    before = ("…" if left else "") + text[left:start]
+    width = max(100, width - 28)
+    highlight = metrics.elidedText(text[start:end], Qt.TextElideMode.ElideRight, width)
+    if metrics.horizontalAdvance(before + highlight) > width:
+        before = ""
+    space = width - metrics.horizontalAdvance(before + highlight)
+    after = metrics.elidedText(text[end : end + 80], Qt.TextElideMode.ElideRight, max(0, space))
+    snippet = (
+        html.escape(before)
+        + '<span style="background-color:#f4d477;color:#191919">'
+        + html.escape(highlight)
+        + "</span>"
+        + html.escape(after)
+    )
+    label.setTextFormat(Qt.TextFormat.RichText)
+    label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    label.setMargin(4)
+    if hit.message_id is None:
+        label.setText(f"<b>{snippet}</b><br>Conversation title")
+    else:
+        title = metrics.elidedText(hit.title, Qt.TextElideMode.ElideRight, int(width * 0.9))
+        label.setText(f"<b>{html.escape(title)}</b><br>{snippet}")
+    label.setFixedHeight(label.fontMetrics().lineSpacing() * 2 + 12)
+    return label
 
 
 class ModelSettingsDialog(QDialog):
@@ -559,14 +596,16 @@ class LynxMainWindow(QMainWindow):
         )
         self.tts_service: TextToSpeechService | None = None
 
+        self.message_spans: dict[int, tuple[int, int]] = {}
         self.chat_screen = QTextEdit()
         self.chat_screen.setReadOnly(True)
+        self.chat_screen.document().setDocumentMargin(10)
 
         self.thinking_label = QLabel("Thinking")
         self.thinking_panel = QTextEdit()
         self.thinking_panel.setReadOnly(True)
         self.thinking_panel.setMinimumHeight(70)
-        self.thinking_panel.setMaximumHeight(150)
+        self.thinking_panel.setMaximumHeight(105)
         self.thinking_panel.setPlaceholderText(
             "Actual model reasoning appears here when the model exposes it."
         )
@@ -577,8 +616,29 @@ class LynxMainWindow(QMainWindow):
         self.new_chat_button = QPushButton("+ New Chat")
         self.new_chat_button.clicked.connect(self.start_new_conversation)
 
+        self.conversation_search = QLineEdit()
+        self.conversation_search.setPlaceholderText("Search titles and messages")
+        self.conversation_search.setClearButtonEnabled(True)
+        self.search_limit = 100
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(170)
+        self.search_timer.timeout.connect(self.refresh_conversation_sidebar)
+        self.conversation_search.textChanged.connect(self._queue_search)
+        self.conversation_search.returnPressed.connect(self.refresh_conversation_sidebar)
+        self.rename_button = QPushButton("Rename…")
+        self.rename_button.clicked.connect(self.rename_conversation)
+        self.delete_button = QPushButton("Delete…")
+        self.delete_button.clicked.connect(self.delete_conversation)
+        self.memory_button = QPushButton("Memory Manager")
+        self.memory_button.clicked.connect(self.open_memory_manager)
         self.conversation_list = QListWidget()
+        self.conversation_list.setSpacing(2)
+        self.conversation_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
         self.conversation_list.itemClicked.connect(self.open_conversation_item)
+        self.conversation_list.itemActivated.connect(self.open_conversation_item)
 
         self.context_label = QLabel()
         self.context_label.setAlignment(Qt.AlignmentFlag.AlignRight)
@@ -645,6 +705,7 @@ class LynxMainWindow(QMainWindow):
         toolbar_layout.addWidget(self.stop_generation_button)
         toolbar_layout.addWidget(self.browse_button)
         toolbar_layout.addWidget(self.remove_attachment_button)
+        toolbar_layout.addWidget(self.memory_button)
         toolbar_layout.addWidget(self.voice_toggle_button)
         toolbar_layout.addWidget(self.stop_voice_button)
         toolbar_layout.addWidget(self.kill_button)
@@ -666,7 +727,12 @@ class LynxMainWindow(QMainWindow):
 
         sidebar_layout = QVBoxLayout()
         sidebar_layout.addWidget(self.new_chat_button)
+        sidebar_layout.addWidget(self.conversation_search)
         sidebar_layout.addWidget(self.conversation_list)
+        actions = QHBoxLayout()
+        actions.addWidget(self.rename_button)
+        actions.addWidget(self.delete_button)
+        sidebar_layout.addLayout(actions)
 
         sidebar_widget = QWidget()
         sidebar_widget.setLayout(sidebar_layout)
@@ -698,6 +764,10 @@ class LynxMainWindow(QMainWindow):
         settings_menu.addAction(model_settings_action)
 
         tools_menu = self.menuBar().addMenu("Tools")
+        self.memory_action = QAction("Memory Manager…", self)
+        self.memory_action.setShortcut("Ctrl+M")
+        self.memory_action.triggered.connect(self.open_memory_manager)
+        tools_menu.addAction(self.memory_action)
         file_help_action = QAction("Autonomous file tools", self)
         file_help_action.triggered.connect(self.show_file_tool_help)
         tools_menu.addAction(file_help_action)
@@ -854,53 +924,182 @@ class LynxMainWindow(QMainWindow):
         self.chat_screen.append(f"<b>System:</b> {self.escape_html(text)}")
         self.scroll_to_bottom()
 
-    def append_user_message(self, text: str) -> None:
-        self.chat_screen.append(f"<b>You:</b> {self.escape_html(text)}")
-        self.scroll_to_bottom()
+    def _append_role(self, role: str, text: str) -> tuple[int, int]:
+        cursor = QTextCursor(self.chat_screen.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        if cursor.position():
+            block = QTextBlockFormat()
+            block.setTopMargin(8)
+            cursor.insertBlock(block)
+        cursor.insertHtml(f"<b>{role}:</b>")
+        cursor.insertText(" ", QTextCharFormat())
+        start = cursor.position()
+        cursor.insertText(text, QTextCharFormat())
+        if self.chat_screen.updatesEnabled():
+            self.scroll_to_bottom()
+        return start, cursor.position()
 
-    def append_lynx_message(self, text: str) -> None:
-        safe_text = self.escape_html(normalize_display_text(text)).replace("\n", "<br>")
-        self.chat_screen.append(f"<b>Lynx:</b> {safe_text}")
-        self.scroll_to_bottom()
+    def append_user_message(self, text: str) -> tuple[int, int]:
+        return self._append_role("You", text)
+
+    def append_lynx_message(self, text: str) -> tuple[int, int]:
+        return self._append_role("Lynx", normalize_display_text(text))
 
     def append_error_message(self, text: str) -> None:
         self.chat_screen.append(f"<b>Error:</b> {self.escape_html(text)}")
         self.scroll_to_bottom()
 
+    def _queue_search(self) -> None:
+        self.search_limit = 100
+        self.search_timer.start()
+
     def refresh_conversation_sidebar(self) -> None:
-        conversations = self.db.list_recent_conversations()
+        self.search_timer.stop()
+        query = self.conversation_search.text().strip()
         self.conversation_list.blockSignals(True)
         self.conversation_list.clear()
-
         active_item = None
-        for conversation in conversations:
-            title = conversation.get("title") or "New Conversation"
-            updated_at = conversation.get("updated_at") or conversation.get("started_at", "")
-            display_time = str(updated_at).replace("T", " ")[:16]
-            label = f"{title}\n{display_time}" if display_time else title
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, int(conversation["id"]))
-            self.conversation_list.addItem(item)
-            if int(conversation["id"]) == self.active_conversation_id:
-                active_item = item
-
-        if active_item is not None:
+        if query:
+            matches = self.db.search_conversations(query, self.search_limit + 1)
+            for hit in matches[: self.search_limit]:
+                item = QListWidgetItem()
+                item.setData(Qt.ItemDataRole.AccessibleTextRole, hit.title)
+                item.setData(Qt.ItemDataRole.UserRole, hit.conversation_id)
+                item.setData(Qt.ItemDataRole.UserRole + 1, hit.message_id)
+                label = search_label(hit, query, self.conversation_list.viewport().width())
+                item.setSizeHint(QSize(0, label.height()))
+                self.conversation_list.addItem(item)
+                self.conversation_list.setItemWidget(item, label)
+            if len(matches) > self.search_limit:
+                self.conversation_list.addItem("Show more matches…")
+            elif not matches:
+                empty = QListWidgetItem("No matches")
+                empty.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.conversation_list.addItem(empty)
+        else:
+            for conversation in self.db.list_recent_conversations():
+                title = conversation.get("title") or "New Conversation"
+                date = conversation.get("updated_at") or conversation.get("started_at", "")
+                display_time = str(date).replace("T", " ")[:16]
+                item = QListWidgetItem(f"{title}\n{display_time}" if display_time else title)
+                item.setData(Qt.ItemDataRole.UserRole, conversation["id"])
+                self.conversation_list.addItem(item)
+                if conversation["id"] == self.active_conversation_id:
+                    active_item = item
+        if active_item:
             self.conversation_list.setCurrentItem(active_item)
         self.conversation_list.blockSignals(False)
 
     def start_new_conversation(self) -> None:
         if self.shutting_down or self._turn:
             return
-        conversation_id = self.db.start_conversation(title="New Conversation")
-        self.load_conversation(conversation_id)
+        self.conversation_search.clear()
+        self.load_conversation(self.db.start_conversation())
         self.refresh_conversation_sidebar()
 
     def open_conversation_item(self, item: QListWidgetItem) -> None:
-        conversation_id = item.data(Qt.ItemDataRole.UserRole)
-        if conversation_id is None or int(conversation_id) == self.active_conversation_id:
+        chat = item.data(Qt.ItemDataRole.UserRole)
+        if chat is None:
+            self.search_limit += 100
+            self.refresh_conversation_sidebar()
             return
-        self.load_conversation(int(conversation_id))
+        if chat != self.active_conversation_id:
+            self.load_conversation(chat)
+        message_id = item.data(Qt.ItemDataRole.UserRole + 1)
+        if message_id:
+            self.navigate_to_message(message_id, self.conversation_search.text().strip())
+
+    def navigate_to_message(self, message_id: int, query: str = "") -> None:
+        if message_id not in self.message_spans:
+            return
+        start, end = self.message_spans[message_id]
+        cursor = QTextCursor(self.chat_screen.document())
+        cursor.setPosition(start)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        text = cursor.selectedText().replace("\u2029", "\n")
+        span = find_span(text, query) if query else None
+        if span:
+            # QTextCursor offsets count UTF-16 code units, including emoji pairs.
+            left, right = span
+            end = start + len(text[:right].encode("utf-16-le")) // 2
+            start += len(text[:left].encode("utf-16-le")) // 2
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        self.chat_screen.setTextCursor(cursor)
+        self.chat_screen.ensureCursorVisible()
+        self.chat_screen.setFocus()
+
+    def _selected_chat(self) -> int | None:
+        item = self.conversation_list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def rename_conversation(self) -> None:
+        chat = self._selected_chat()
+        if not chat or self._turn or self.shutting_down:
+            return
+        current = self.db.get_conversation(chat)
+        if current:
+            title, accepted = QInputDialog.getText(
+                self,
+                "Rename conversation",
+                "Title",
+                text=current["title"],
+            )
+            if accepted and title.strip():
+                self.db.update_conversation_title(
+                    chat,
+                    title,
+                    title_source="manual",
+                    preserve_manual=False,
+                )
+                self.refresh_conversation_sidebar()
+
+    def delete_conversation(self) -> None:
+        chat = self._selected_chat()
+        if not chat or self._turn or self.shutting_down:
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "Delete conversation?",
+                "Permanently delete the selected conversation, its messages and summaries? "
+                "Saved facts remain in Memory Manager without a source link.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        self.db.delete_conversation(chat)
+        self._completed_chats.discard(chat)
+        if self.active_conversation_id == chat:
+            self.stop_voice()
+            recent = self.db.list_recent_conversations(limit=1)
+            self.load_conversation(recent[0]["id"] if recent else self.db.start_conversation())
+        self.conversation_search.clear()
         self.refresh_conversation_sidebar()
+
+    def open_memory_manager(self) -> None:
+        if self._turn or self.shutting_down:
+            return
+        dialog = MemoryManager(self.db, self)
+        self.tts_events.memory_changed.connect(dialog.refresh)
+        dialog.exec()
+        self.tts_events.memory_changed.disconnect(dialog.refresh)
+        if dialog.source_target:
+            chat, message = dialog.source_target
+            self.conversation_search.clear()
+            if self.active_conversation_id != chat:
+                self.load_conversation(chat)
+            if message:
+                self.navigate_to_message(message)
+            self.refresh_conversation_sidebar()
+        # Rebuild only automatic context, leaving the displayed transcript and draft intact.
+        messages = self.db.recent_history(self.active_conversation_id)
+        self.memory = build_active_memory_from_history(messages)
+        self.session_messages_for_summary = self.memory.get_messages()[1:]
+        self.preview_context()
+        dialog.deleteLater()
 
     def load_conversation(
         self,
@@ -928,18 +1127,25 @@ class LynxMainWindow(QMainWindow):
         self.session_messages_for_summary = [
             {"role": message["role"], "content": message["content"]} for message in recallable
         ]
+        self.message_spans.clear()
         self.chat_screen.clear()
         self.thinking_panel.clear()
         self.input_box.clear()
         if clear_attachments:
             self.clear_attachments()
 
-        for message in visible_messages:
-            if message["role"] == "user":
-                self.append_user_message(message["content"])
-            else:
-                self.append_lynx_message(message["content"])
-
+        self.chat_screen.setUpdatesEnabled(False)
+        try:
+            for message in visible_messages:
+                append = (
+                    self.append_user_message
+                    if message["role"] == "user"
+                    else self.append_lynx_message
+                )
+                self.message_spans[message["id"]] = append(message["content"])
+        finally:
+            self.chat_screen.setUpdatesEnabled(True)
+        self.scroll_to_bottom()
         self.preview_context()
 
     def _queue_preview(self) -> None:
@@ -1040,6 +1246,11 @@ class LynxMainWindow(QMainWindow):
         self.send_button.setEnabled(enabled)
         self.new_chat_button.setEnabled(enabled)
         self.conversation_list.setEnabled(enabled)
+        self.conversation_search.setEnabled(enabled)
+        self.rename_button.setEnabled(enabled)
+        self.delete_button.setEnabled(enabled)
+        self.memory_action.setEnabled(enabled)
+        self.memory_button.setEnabled(enabled)
         self.kill_button.setEnabled(True)
 
     @staticmethod
@@ -1088,7 +1299,7 @@ class LynxMainWindow(QMainWindow):
         self.input_box.clear()
         self.set_input_enabled(False)
         self.status_label.setText("Generating…")
-        self.append_user_message(text)
+        self.message_spans[message_id] = self.append_user_message(text)
         self.memory.add_user_message(text)
         self.session_messages_for_summary.append({"role": "user", "content": text})
         self.refresh_conversation_sidebar()
@@ -1156,6 +1367,7 @@ class LynxMainWindow(QMainWindow):
                 cursor.setPosition(self._stream_start)
                 cursor.setPosition(self._stream_end, QTextCursor.MoveMode.KeepAnchor)
                 cursor.insertText(answer, QTextCharFormat())
+                self._stream_end = cursor.position()
         self._stream_start = None
         self._streamed.clear()
         self.stop_generation_button.setEnabled(False)
@@ -1200,8 +1412,9 @@ class LynxMainWindow(QMainWindow):
             and not extract_wikipedia_query(text)
         )
         title = bool(message_id and generated_title and not trivial_message(text))
+        reply_id = None
         try:
-            self.db.save_message(
+            reply_id = self.db.save_message(
                 chat, "assistant", answer, reply_to=message_id, extract=extract, title=title
             )
             self._completed_chats.add(chat)
@@ -1216,7 +1429,15 @@ class LynxMainWindow(QMainWindow):
             self.clear_attachments()
             self.memory.add_assistant_message(answer)
             self.session_messages_for_summary.append({"role": "assistant", "content": answer})
+            before = self._stream_start
             self._finish_stream(answer)
+            if reply_id:
+                end = (
+                    self._stream_end
+                    if before is not None
+                    else self.chat_screen.document().characterCount() - 1
+                )
+                self.message_spans[reply_id] = (end - len(answer.encode("utf-16-le")) // 2, end)
             if self.voice_enabled and self.tts_service is not None:
                 try:
                     self.tts_service.speak(answer)

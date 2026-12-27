@@ -17,6 +17,7 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from lynx_core.conversation_search import Match, ensure_search_index, search
 from lynx_core.memory_store import MemoryStore
 from lynx_core.paths import DATA_DIR
 
@@ -44,7 +45,7 @@ def generate_conversation_title(user_message: str, max_length: int = 50) -> str:
 
 
 class LynxDatabase(MemoryStore):
-    def __init__(self, db_path: Path | None = None):
+    def __init__(self, db_path: Path | None = None, *, use_fts: bool = True):
         if db_path is None:
             db_path = DATA_DIR / "lynx.db"
 
@@ -61,6 +62,7 @@ class LynxDatabase(MemoryStore):
                     self.connection.execute("BEGIN IMMEDIATE")
                     self._create_tables()
                     self.connection.execute("PRAGMA user_version=3")
+            self.fts_enabled = ensure_search_index(self.connection, use_fts)
         except sqlite3.Error:
             self.connection.close()
             raise
@@ -304,8 +306,14 @@ class LynxDatabase(MemoryStore):
         self.connection.commit()
 
     def save_message(
-        self, conversation_id: int, role: str, content: str, *,
-        reply_to: int | None = None, extract: bool = False, title: bool = False,
+        self,
+        conversation_id: int,
+        role: str,
+        content: str,
+        *,
+        reply_to: int | None = None,
+        extract: bool = False,
+        title: bool = False,
     ) -> int:
         """Store a reply and its deferred work flags in the same transaction."""
         if role not in {"user", "assistant", "system"}:
@@ -331,13 +339,18 @@ class LynxDatabase(MemoryStore):
             return int(cursor.lastrowid)
 
     def recent_history(
-        self, conversation_id: int, limit: int = 30, *, byte_budget: int | None = None,
+        self,
+        conversation_id: int,
+        limit: int = 30,
+        *,
+        byte_budget: int | None = None,
     ) -> list[dict]:
         """Read a bounded suffix without materializing a long transcript."""
         rows = self.connection.execute(
             """SELECT id, role, content FROM messages
                WHERE conversation_id=? AND recall_allowed=1 AND role IN ('user', 'assistant')
-               ORDER BY id DESC LIMIT ?""", (conversation_id, limit),
+               ORDER BY id DESC LIMIT ?""",
+            (conversation_id, limit),
         )
         result = []
         used = 0
@@ -384,6 +397,23 @@ class LynxDatabase(MemoryStore):
         )
         self.connection.commit()
         return cursor.rowcount > 0
+
+    def delete_conversation(self, conversation_id: int) -> bool:
+        """Remove the chat and summaries. Independent facts lose their source links."""
+        with self.connection:
+            # Legacy databases did not always declare cascading foreign keys.
+            for table in ("messages", "conversation_summaries"):
+                self.connection.execute(
+                    f"DELETE FROM {table} WHERE conversation_id=?", (conversation_id,)
+                )
+            return bool(
+                self.connection.execute(
+                    "DELETE FROM conversations WHERE id=?", (conversation_id,)
+                ).rowcount
+            )
+
+    def search_conversations(self, query: str, limit: int = 100) -> list[Match]:
+        return search(self.connection, query, self.fts_enabled, max(0, limit))
 
     def save_conversation_summary(self, conversation_id: int, summary: str) -> int:
         cursor = self.connection.execute(
