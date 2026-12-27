@@ -1,6 +1,7 @@
 import atexit
 import sys
 
+from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.context_budget import ContextOverflow, TokenCounter, plan_context
 from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
@@ -64,6 +65,9 @@ def build_messages_for_model(
 
 
 def main() -> None:
+    if "--version" in sys.argv[1:]:
+        print(f"Lynx {__version__}")
+        return
     atexit.register(stop_llama_server)
 
     db = None
@@ -84,7 +88,7 @@ def main() -> None:
         db = LynxDatabase()
         conversation_id = db.start_conversation(title="Lynx chat")
 
-        print("\nLynx controller started.")
+        print(f"\nLynx {__version__} controller started.")
         print('Type "kill" to exit.')
         print('Type "clear" to clear active memory.')
         print('Type "status" to show active memory status.')

@@ -6,7 +6,9 @@ import sqlite3
 import sys
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from time import monotonic
 
 from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QTextBlockFormat, QTextCharFormat, QTextCursor
@@ -36,9 +38,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.context_budget import (
     ContextOverflow,
+    ContextPlan,
     TokenCounter,
     conservative_tokens,
     plan_context,
@@ -54,6 +58,7 @@ from lynx_core.conversation_titles import (
     generate_semantic_title,
 )
 from lynx_core.database import LynxDatabase
+from lynx_core.diagnostics import Diagnostics
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.file_tool_router import run_autonomous_file_tool
 from lynx_core.file_tools import load_attachment_context
@@ -394,6 +399,7 @@ class SendMessageWorker(QObject):
         attachment_paths: list[str] | None = None,
         should_generate_title: bool = False,
         scheduler: InferenceScheduler | None = None,
+        diagnostics: Diagnostics | None = None,
         settings: LynxSettings | None = None,
     ):
         super().__init__()
@@ -405,8 +411,10 @@ class SendMessageWorker(QObject):
         self.should_generate_title = should_generate_title
         self.scheduler = scheduler
         self.settings = settings or load_settings()
+        self.diagnostics = diagnostics or Diagnostics()
         self.cancel = Cancellation(
-            recover=(lambda: start_llama_server(self.settings)) if scheduler else None
+            self.diagnostics.foreground_request,
+            recover=partial(start_llama_server, self.settings) if scheduler else None,
         )
 
     @Slot()
@@ -421,16 +429,28 @@ class SendMessageWorker(QObject):
                 with closing(
                     LynxDatabase(self.scheduler.db_path if self.scheduler else None)
                 ) as db:
-                    messages, tool = self._prepare(db)
+                    plan, tool = self._prepare(db)
                 self.cancel.check()
                 reasoning = DeltaBuffer(self.reasoning_update.emit)
                 content = DeltaBuffer(self.content_update.emit)
+                started = monotonic()
                 response = ask_model(
-                    messages,
+                    plan.messages,
                     settings=self.settings,
                     on_reasoning_delta=reasoning.add,
                     on_content_delta=content.add,
                 )
+                self.diagnostics.generated(
+                    monotonic() - started, getattr(response, "tokens_per_second", None)
+                )
+                actual = getattr(response, "prompt_tokens", None)
+                if type(actual) is int and actual > 0 and (
+                    plan.estimated or actual != plan.prompt_tokens
+                ):
+                    self.diagnostics.context(actual, plan.window, False)
+                    self.context_update.emit(
+                        actual, plan.window, plan.reserved_tokens, False, plan.omitted
+                    )
                 reasoning.flush()
                 content.flush()
                 self.cancel.check()
@@ -452,7 +472,7 @@ class SendMessageWorker(QObject):
                 f"Could not generate an answer ({type(error).__name__}). Please retry."
             )
 
-    def _prepare(self, db: LynxDatabase) -> tuple[list[dict], str]:
+    def _prepare(self, db: LynxDatabase) -> tuple[ContextPlan, str]:
         history_ids: set[int] = set()
         if self.scheduler:
             # Re-read after preempting the previous extraction. A correction may
@@ -499,6 +519,7 @@ class SendMessageWorker(QObject):
         self.cancel.check()
         settings = self.settings
         recalled = ""
+        retrieval_started = monotonic()
         if not trivial_message(self.user_message):
             recalled = retrieve_relevant_context(
                 db=db,
@@ -509,6 +530,7 @@ class SendMessageWorker(QObject):
                 current_message_id=self.current_message_id,
                 exclude_message_ids=history_ids,
             )
+        self.diagnostics.memory(monotonic() - retrieval_started)
         plan = plan_context(
             self.active_messages,
             settings,
@@ -521,6 +543,7 @@ class SendMessageWorker(QObject):
             else "",
             counter=TokenCounter(settings if self.scheduler else None),
         )
+        self.diagnostics.context(plan.prompt_tokens, plan.window, plan.estimated)
         self.context_update.emit(
             plan.prompt_tokens,
             plan.window,
@@ -532,7 +555,7 @@ class SendMessageWorker(QObject):
             self.settings = replace(
                 settings, max_response_tokens=plan.window - plan.prompt_tokens
             )
-        return plan.messages, tool.title if tool else ""
+        return plan, tool.title if tool else ""
 
 
 class ShutdownWorker(QObject):
@@ -551,7 +574,7 @@ class ShutdownWorker(QObject):
         self.conversation_id = conversation_id
         self.summarize = summarize
         self.tts = tts
-        self.cancel = Cancellation()
+        self.cancel = Cancellation(scheduler.on_request)
 
     @Slot()
     def run(self) -> None:
@@ -587,10 +610,11 @@ class LynxMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("Lynx")
+        self.setWindowTitle(f"Lynx {__version__}")
         self.resize(900, 650)
 
         self.settings = load_settings()
+        self.diagnostics = Diagnostics()
         self.create_menu_bar()
 
         self.db = LynxDatabase()
@@ -622,6 +646,7 @@ class LynxMainWindow(QMainWindow):
         self.scheduler = InferenceScheduler(
             self.db.db_path,
             on_changed=self.tts_events.memory_changed.emit,
+            on_request=self.diagnostics.background_request,
             extract=extract_and_store_facts,
             title=generate_semantic_title,
         )
@@ -804,9 +829,36 @@ class LynxMainWindow(QMainWindow):
         self.memory_action.setShortcut("Ctrl+M")
         self.memory_action.triggered.connect(self.open_memory_manager)
         tools_menu.addAction(self.memory_action)
+        diagnostics = QAction("Performance diagnostics…", self)
+        diagnostics.triggered.connect(self.show_diagnostics)
+        tools_menu.addAction(diagnostics)
         file_help_action = QAction("Autonomous file tools", self)
         file_help_action.triggered.connect(self.show_file_tool_help)
         tools_menu.addAction(file_help_action)
+
+    def show_diagnostics(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Performance diagnostics")
+        layout = QVBoxLayout(dialog)
+        values = QLabel()
+        values.setTextFormat(Qt.TextFormat.PlainText)
+        values.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(values)
+        layout.addWidget(QLabel("Measurements stay in memory until Lynx closes."))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.close)
+        layout.addWidget(buttons)
+        timer = QTimer(dialog)
+        timer.setInterval(500)
+
+        def update() -> None:
+            values.setText(self.diagnostics.snapshot().display())
+
+        timer.timeout.connect(update)
+        update()
+        timer.start()
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
 
     def show_file_tool_help(self) -> None:
         self.append_system_message(
@@ -1328,10 +1380,12 @@ class LynxMainWindow(QMainWindow):
         text = self.input_box.text()
         if not text.strip():
             return
+        self.diagnostics.begin()
         chat = self.active_conversation_id
         try:
             message_id = self.db.save_message(chat, "user", text)
         except sqlite3.Error:
+            self.diagnostics.finish(interrupted=True)
             self.append_error_message("Could not store this message. Check database access.")
             return
         self.context_timer.stop()
@@ -1356,6 +1410,7 @@ class LynxMainWindow(QMainWindow):
                 and conversation.get("title_source") != "manual"
             ),
             scheduler=self.scheduler,
+            diagnostics=self.diagnostics,
             settings=self.settings,
         )
         worker.attachment_notice.connect(self.on_attachment_notice)
@@ -1394,6 +1449,8 @@ class LynxMainWindow(QMainWindow):
         cursor.insertText(text, QTextCharFormat())
         self._stream_end = cursor.position()
         self._streamed.append(text)
+        if text.strip():
+            self.diagnostics.visible()
         if follow:
             self.scroll_to_bottom()
 
@@ -1472,6 +1529,7 @@ class LynxMainWindow(QMainWindow):
             self.session_messages_for_summary.append({"role": "assistant", "content": answer})
             before = self._stream_start
             self._finish_stream(answer)
+            self.diagnostics.visible()
             if reply_id:
                 end = (
                     self._stream_end
@@ -1486,6 +1544,7 @@ class LynxMainWindow(QMainWindow):
                     self.on_tts_error(f"Voice output unavailable: {error}")
             if file_tool_title:
                 self.append_system_message(f"File tool used: {file_tool_title}.")
+        self.diagnostics.finish()
         self.retry_button.hide()
         self.status_label.setText("Ready.")
         self.set_input_enabled(True)
@@ -1494,6 +1553,7 @@ class LynxMainWindow(QMainWindow):
 
     @Slot(str)
     def on_answer_error(self, error: str) -> None:
+        self.diagnostics.finish(interrupted=True)
         if self._stream_start is not None:
             error += " Partial text was not saved."
         if self._turn and error.startswith("Context limit."):
@@ -1556,7 +1616,12 @@ class LynxMainWindow(QMainWindow):
 
 
 def main() -> None:
+    if "--version" in sys.argv[1:]:
+        print(f"Lynx {__version__}")
+        return
     app = QApplication(sys.argv)
+    app.setApplicationName("Lynx")
+    app.setApplicationVersion(__version__)
     window = LynxMainWindow()
     window.show()
     sys.exit(app.exec())

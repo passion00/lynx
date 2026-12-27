@@ -1,15 +1,4 @@
-"""
-lynx_core
-
-Core modules for the Lynx local AI assistant.
-
-This package will contain:
-- model server control
-- model client communication
-- active memory
-- chat loop logic
-- persistent memory later
-"""
+"""Shared components of the local Lynx desktop and terminal assistants."""
 
 __project_name__ = "Lynx"
-__version__ = "0.1.0"
+__version__ = "0.2.0"

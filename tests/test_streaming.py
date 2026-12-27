@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QApplication
 from lynx_core.database import LynxDatabase
 from lynx_core.model_http import Cancellation, Cancelled, ModelError
 from lynx_core.model_response import StreamingResponseParser, stream_chat_completion
+from lynx_core.permission_manager import PermissionManager
 from lynx_core.settings import LynxSettings, save_settings
 from lynx_gui import LynxMainWindow
 from tests.local_http import server
@@ -206,7 +207,26 @@ class StreamingGuiTests(unittest.TestCase):
         self.assertEqual(self.window.thinking_panel.toPlainText(), "")
         self.tts.speak.assert_not_called()
 
-    def test_overflow_restores_unchanged_draft_and_attachments_without_inference(self):
+    def test_full_attachment_is_retained_when_prompt_will_not_fit(self):
+        directory = self.db.db_path.parent
+        note = directory / "full.txt"
+        note.write_text("large" * 1500)
+        self.window.selected_file_paths = [str(note)]
+        self.window.refresh_attachment_list()
+        self.window.input_box.setText("Summarize my attachment.")
+        with patch(
+            "lynx_core.file_tools.get_permission_manager",
+            return_value=PermissionManager(home_dir=directory),
+        ):
+            self.window.send_message()
+            self.wait(lambda: self.window.send_button.isEnabled())
+        self.assertEqual(self.window.selected_file_paths, [str(note)])
+        self.assertEqual(self.request_count, 0)
+        self.assertIn("full attachments", self.window.chat_screen.toPlainText())
+        self.assertEqual(self.window.input_box.text(), "Summarize my attachment.")
+        self.tts.speak.assert_not_called()
+
+    def test_overflow_restores_unchanged_draft_without_inference(self):
         draft = "İstanbul" * 5000
         self.window.input_box.setText(draft)
         self.assertEqual(self.window.input_box.text(), draft)
