@@ -6,6 +6,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 
 - Baseline and synthetic desktop benchmark harness prepared.
 - Indexed lexical recall, corrections, provenance and recall boundaries implemented. All 87 offline tests pass, including 12 new memory and migration cases.
-- Next – optional local vectors, inference scheduling, streaming, budgeting, memory management, search, diagnostics, release validation and publication.
+- Local embedding batches with cache invalidation, a Settings tab and lexical fallback tested with simulated services. All 94 offline tests pass.
+- Next – inference scheduling, streaming, budgeting, memory management, search, diagnostics, release validation and publication.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.

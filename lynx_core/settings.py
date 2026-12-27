@@ -1,7 +1,7 @@
 """
 settings.py
 
-Persistent Lynx settings stored in ~/lynx/data/settings.json.
+Persistent Lynx settings stored in the local data directory.
 
 These settings are intentionally simple and human-editable. The GUI can change
 most of them. Model-server settings require a server restart before they apply.
@@ -9,13 +9,16 @@ most of them. Model-server settings require a server restart before they apply.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
 import json
+import math
+import tempfile
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from lynx_core.paths import DATA_DIR
 
-SETTINGS_PATH = Path.home() / "lynx" / "data" / "settings.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
 
 
 @dataclass
@@ -34,11 +37,15 @@ class LynxSettings:
     # Internal helper model-call settings
     fact_extractor_max_tokens: int = 160
 
+    # Local memory. The embedding service must be explicitly enabled.
+    memory_top_k: int = 4
+    semantic_enabled: bool = False
+    embedding_endpoint: str = "http://127.0.0.1:8082/v1/embeddings"
+    embedding_model: str = "local"
+
     # Optional local Piper text-to-speech settings
     tts_enabled: bool = False
-    tts_voice_model: str = (
-        "~/lynx/data/voices/en_GB-northern_english_male-medium.onnx"
-    )
+    tts_voice_model: str = str(DATA_DIR / "voices" / "en_GB-northern_english_male-medium.onnx")
     tts_volume: float = 1.0
     tts_length_scale: float = 1.0
     tts_max_speech_chars: int = 4000
@@ -72,10 +79,13 @@ class LynxSettings:
             2048,
             160,
         )
-        self.tts_enabled = bool(self.tts_enabled)
-        self.tts_voice_model = (
-            str(self.tts_voice_model).strip()
-            or cls_default("tts_voice_model")
+        self.memory_top_k = clamp_int(self.memory_top_k, 0, 20, 4)
+        self.semantic_enabled = self.semantic_enabled is True
+        self.embedding_endpoint = str(self.embedding_endpoint).strip()
+        self.embedding_model = str(self.embedding_model).strip() or "local"
+        self.tts_enabled = self.tts_enabled is True
+        self.tts_voice_model = str(self.tts_voice_model).strip() or cls_default(
+            "tts_voice_model"
         )
         self.tts_volume = clamp_float(self.tts_volume, 0.0, 2.0, 1.0)
         self.tts_length_scale = clamp_float(
@@ -99,7 +109,7 @@ def cls_default(field_name: str) -> Any:
 def clamp_int(value: Any, minimum: int, maximum: int, default: int) -> int:
     try:
         parsed = int(value)
-    except Exception:
+    except (ValueError, TypeError, OverflowError):
         return default
     return max(minimum, min(maximum, parsed))
 
@@ -107,48 +117,48 @@ def clamp_int(value: Any, minimum: int, maximum: int, default: int) -> int:
 def clamp_float(value: Any, minimum: float, maximum: float, default: float) -> float:
     try:
         parsed = float(value)
-    except Exception:
+        if not math.isfinite(parsed):
+            return default
+    except (ValueError, TypeError, OverflowError):
         return default
     return max(minimum, min(maximum, parsed))
 
 
+def _read_settings(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Expected a settings object")
+    return raw
+
+
 def load_settings(path: Path | None = None) -> LynxSettings:
-    """Load settings from disk, creating the file with defaults if needed."""
-
-    settings_path = path or SETTINGS_PATH
-
-    if not settings_path.exists():
-        settings = LynxSettings()
-        save_settings(settings, settings_path)
-        return settings
-
+    """Read without mutating a running application's settings or replacing malformed files."""
     try:
-        raw_data = json.loads(settings_path.read_text(encoding="utf-8"))
-    except Exception:
-        settings = LynxSettings()
-        save_settings(settings, settings_path)
-        return settings
-
-    if not isinstance(raw_data, dict):
-        settings = LynxSettings()
-        save_settings(settings, settings_path)
-        return settings
-
-    settings = LynxSettings.from_dict(raw_data)
-    save_settings(settings, settings_path)
-    return settings
+        return LynxSettings.from_dict(_read_settings(path or SETTINGS_PATH))
+    except (OSError, ValueError):
+        return LynxSettings()
 
 
 def save_settings(settings: LynxSettings, path: Path | None = None) -> None:
-    """Save settings to disk."""
-
+    """Replace atomically and preserve unrelated local configuration."""
     settings.normalize()
-    settings_path = path or SETTINGS_PATH
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    settings_path.write_text(
-        json.dumps(settings.to_dict(), indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    destination = path or SETTINGS_PATH
+    values = _read_settings(destination)
+    values.update(settings.to_dict())
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=destination.parent, delete=False
+    ) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(values, output, indent=2, ensure_ascii=False)
+            output.write("\n")
+            output.flush()
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def server_restart_required(old: LynxSettings, new: LynxSettings) -> bool:

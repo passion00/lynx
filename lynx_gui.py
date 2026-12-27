@@ -28,6 +28,9 @@ from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QTabWidget,
+    QMessageBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -57,6 +60,7 @@ from lynx_core.conversation_titles import (
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
 from lynx_core.fact_extractor import extract_and_store_facts
+from lynx_core.semantic_memory import LocalEmbeddings, validate_endpoint
 from lynx_core.settings import LynxSettings, load_settings, save_settings, server_restart_required
 from lynx_core.model_server import (
     start_llama_server,
@@ -254,17 +258,49 @@ class ModelSettingsDialog(QDialog):
         self.port_input.setRange(1, 65535)
         self.port_input.setValue(settings.port)
 
-        form_layout = QFormLayout()
+        self.memory_top_k_input = QSpinBox()
+        self.memory_top_k_input.setRange(0, 20)
+        self.memory_top_k_input.setSpecialValueText("Off")
+        self.memory_top_k_input.setValue(settings.memory_top_k)
+        self.semantic_input = QCheckBox("Use local embeddings")
+        self.semantic_input.setChecked(settings.semantic_enabled)
+        self.embedding_endpoint_input = QLineEdit(settings.embedding_endpoint)
+        self.embedding_model_input = QLineEdit(settings.embedding_model)
+        tabs = QTabWidget()
+
+        def tab(name: str) -> QFormLayout:
+            page = QWidget()
+            tabs.addTab(page, name)
+            return QFormLayout(page)
+
+        form_layout = tab("Model")
+        voice_layout = tab("Voice")
+        memory_layout = tab("Memory")
+        memory_layout.addRow("Maximum recalled items", self.memory_top_k_input)
+        memory_layout.addRow(self.semantic_input)
+        memory_layout.addRow("Loopback endpoint", self.embedding_endpoint_input)
+        memory_layout.addRow("Embedding model", self.embedding_model_input)
+        note = QLabel(
+            "Optional. Sends queries and active facts to a local embedding service you run. "
+            "Lynx stores vectors locally and uses keyword matching if it is unavailable."
+        )
+        note.setWordWrap(True)
+        memory_layout.addRow(note)
+        self.semantic_input.toggled.connect(self.embedding_endpoint_input.setEnabled)
+        self.semantic_input.toggled.connect(self.embedding_model_input.setEnabled)
+        self.embedding_endpoint_input.setEnabled(settings.semantic_enabled)
+        self.embedding_model_input.setEnabled(settings.semantic_enabled)
+
         form_layout.addRow("Model repo/tag:", self.model_name_input)
         form_layout.addRow("Context size (-c):", self.context_size_input)
         form_layout.addRow("GPU layers (-ngl):", self.gpu_layers_input)
         form_layout.addRow("Temperature:", self.temperature_input)
         form_layout.addRow("Max response tokens:", self.max_response_tokens_input)
         form_layout.addRow("Fact extractor tokens:", self.fact_extractor_tokens_input)
-        form_layout.addRow("Piper voice model:", self.tts_voice_model_input)
-        form_layout.addRow("Voice volume:", self.tts_volume_input)
-        form_layout.addRow("Voice length scale:", self.tts_length_scale_input)
-        form_layout.addRow("Max speech characters:", self.tts_max_speech_chars_input)
+        voice_layout.addRow("Piper voice model:", self.tts_voice_model_input)
+        voice_layout.addRow("Voice volume:", self.tts_volume_input)
+        voice_layout.addRow("Voice length scale:", self.tts_length_scale_input)
+        voice_layout.addRow("Max speech characters:", self.tts_max_speech_chars_input)
         form_layout.addRow("Host:", self.host_input)
         form_layout.addRow("Port:", self.port_input)
 
@@ -276,9 +312,19 @@ class ModelSettingsDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout()
-        layout.addLayout(form_layout)
+        layout.addWidget(tabs)
+        self.resize(530, 380)
         layout.addWidget(self.buttons)
         self.setLayout(layout)
+
+    def accept(self) -> None:
+        if self.semantic_input.isChecked():
+            try:
+                validate_endpoint(self.embedding_endpoint_input.text().strip())
+            except ValueError:
+                QMessageBox.warning(self, "Local embeddings", "Use a loopback URL with a port.")
+                return
+        super().accept()
 
     def get_settings(self) -> LynxSettings:
         settings = LynxSettings(
@@ -288,6 +334,10 @@ class ModelSettingsDialog(QDialog):
             temperature=self.temperature_input.value(),
             max_response_tokens=self.max_response_tokens_input.value(),
             fact_extractor_max_tokens=self.fact_extractor_tokens_input.value(),
+            memory_top_k=self.memory_top_k_input.value(),
+            semantic_enabled=self.semantic_input.isChecked(),
+            embedding_endpoint=self.embedding_endpoint_input.text().strip(),
+            embedding_model=self.embedding_model_input.text().strip(),
             tts_enabled=self.tts_enabled,
             tts_voice_model=self.tts_voice_model_input.currentText().strip(),
             tts_volume=self.tts_volume_input.value(),
@@ -419,10 +469,13 @@ class SendMessageWorker(QObject):
                         conversation_id=self.conversation_id,
                     )
 
+            settings = load_settings()
             recalled_context = retrieve_relevant_context(
                 db=db,
                 user_message=self.user_message,
                 summary_limit=30,
+                top_k=settings.memory_top_k,
+                semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
                 current_message_id=self.current_message_id,
             )
 

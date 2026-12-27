@@ -7,6 +7,8 @@ from lynx_core.active_memory import ActiveMemory
 from lynx_core.database import LynxDatabase
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
+from lynx_core.settings import load_settings
+from lynx_core.semantic_memory import LocalEmbeddings
 from lynx_core.model_server import (
     CHAT_URL,
     MODEL_NAME,
@@ -180,11 +182,14 @@ def main() -> None:
                     {"role": "user", "content": user_input}
                 )
 
+                settings = load_settings()
                 recalled_context = retrieve_relevant_context(
                     db=db,
                     user_message=user_input,
                     summary_limit=SUMMARY_RETRIEVAL_LIMIT,
                     current_message_id=current_id,
+                    top_k=settings.memory_top_k,
+                    semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
                 )
 
                 messages_for_model = build_messages_for_model(

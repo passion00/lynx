@@ -56,11 +56,11 @@ class LynxDatabase(MemoryStore):
 
         self._enable_foreign_keys()
         try:
-            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 2:
                 with self.connection:
                     self.connection.execute("BEGIN IMMEDIATE")
                     self._create_tables()
-                    self.connection.execute("PRAGMA user_version=1")
+                    self.connection.execute("PRAGMA user_version=2")
         except sqlite3.Error:
             self.connection.close()
             raise
@@ -159,6 +159,18 @@ class LynxDatabase(MemoryStore):
         self._migrate_conversations_updated_at()
         self._migrate_conversations_title_source()
         self._migrate_memory()
+        self.connection.execute("""
+            CREATE TABLE IF NOT EXISTS fact_embeddings (
+                fact_id INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
+                provider TEXT NOT NULL, vector BLOB NOT NULL
+            )
+        """)
+        self.connection.execute("""
+            CREATE TRIGGER IF NOT EXISTS invalidate_embedding
+            AFTER UPDATE OF fact, category, is_active ON facts BEGIN
+                DELETE FROM fact_embeddings WHERE fact_id=old.id;
+            END
+        """)
 
         self.connection.execute(
             """
