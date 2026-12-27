@@ -17,6 +17,8 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - Pending English and Turkish corrections take precedence while extraction is preempted. Legacy competing values stay available for review, low confidence guesses stay inactive, and forgetting disables normalized duplicates. The expanded live check passed automatic titles, mid-stream cancellation and managed server recovery. All 150 tests pass.
 - Explicit file commands still work with selected attachments. File reads are bounded and create-only writes use directory handles to refuse changed symlinks. All 153 offline tests pass.
 - The context planner keeps smaller relevant evidence when a larger item cannot fit. The optional embedding service has bounded replies and cache recovery after a vector-width change. All 157 offline tests pass, and 2,000 synthetic budget checks respected the current message and response reserve.
-- Next – verify release benchmarks and migration, finish documentation and publish.
+- The local database migrated from schema 0 to 4 with every original row and column verified against its private snapshot. A second open made zero changes. The settings file is unchanged. Release benchmark medians for first visible text were 7.619 s, 12.812 s and 7.905 s for greeting, question and fact respectively.
+- All 157 tests passed on 20 consecutive runs. A new regression for interrupting Piper during synthesis brings the passing count to 158. A real voice produced a nonempty WAV without speaker playback.
+- Next – finish release documentation, independent verification and publication.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.

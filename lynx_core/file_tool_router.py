@@ -77,7 +77,7 @@ Rules:
 - If the user is asking a normal knowledge/conversation question, return use_tool=false.
 - If the user asks about local files, folders, code files, logs, documents, downloads, desktop, home folder, project folder, or filesystem contents, return use_tool=true.
 - Prefer the user's home directory "~" when they say "my files", "my computer", or "my PC" without a more specific path.
-- Prefer "~/lynx" when the user says "Lynx project" or "project files".
+- Prefer PROJECT_DIRECTORY when the user says "Lynx project" or "project files".
 - Prefer "~/Downloads" for downloads, "~/Documents" for documents, and "~/Desktop" for desktop.
 - Use "/" only when the user explicitly asks for the whole system, whole PC, or root filesystem.
 - For broad requests like "inspect my folder", start with list_directory. Do not recursively scan unless the user asks to search/find.
@@ -89,7 +89,7 @@ JSON formats:
 {"use_tool": true, "action": "read_file", "path": "~/example.txt", "reason": "short reason"}
 {"use_tool": true, "action": "list_directory", "path": "~/Documents", "reason": "short reason"}
 {"use_tool": true, "action": "search_file_names", "root": "~", "pattern": "invoice", "reason": "short reason"}
-{"use_tool": true, "action": "search_text_files", "root": "~/lynx", "query": "Qwen", "reason": "short reason"}
+{"use_tool": true, "action": "search_text_files", "root": PROJECT_DIRECTORY, "query": "Qwen", "reason": "short reason"}
 {"use_tool": true, "action": "write_playground_file", "relative_path": "notes/result.txt", "content": "text to write", "reason": "short reason"}
 """
 
@@ -296,7 +296,12 @@ def decide_file_tool(user_message: str) -> dict[str, Any] | None:
     )
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT.replace("~/lynx", str(PROJECT_ROOT))},
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT.replace(
+                "PROJECT_DIRECTORY", json.dumps(str(PROJECT_ROOT), ensure_ascii=False)
+            ),
+        },
         {
             "role": "user",
             "content": f"Examples:\n{examples_text}\n\nCurrent user message:\n{stripped}\n\nReturn JSON now:",

@@ -100,7 +100,7 @@ class LexicalBackend:
             if other and not (other & words):
                 return 0
         bigrams = set(itertools.pairwise(tokens))
-        phrase = sum(pair in bigrams for pair in zip(self.tokens, self.tokens[1:]))
+        phrase = sum(pair in bigrams for pair in itertools.pairwise(self.tokens))
         return (
             2 * len(common)
             + 3 * len(common & self.entities)

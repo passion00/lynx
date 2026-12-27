@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import importlib.util
 import queue
 import re
@@ -10,9 +9,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from pathlib import Path
-from typing import Callable, Protocol
 import wave
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import partial
+from itertools import chain
+from pathlib import Path
+from typing import Protocol
 
 from lynx_core.paths import DATA_DIR
 from lynx_core.text_normalization import normalize_display_text
@@ -154,6 +157,7 @@ class PiperSynthesizer:
         *,
         volume: float,
         length_scale: float,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.initialize()
         from piper.config import SynthesisConfig
@@ -162,12 +166,22 @@ class PiperSynthesizer:
             volume=volume,
             length_scale=length_scale,
         )
+        if cancelled and cancelled():
+            return
+        # Piper yields a chunk per sentence. Stop before requesting another
+        # sentence when the voice is stopped, superseded or shutting down.
+        chunks = iter(self._voice.synthesize(text, syn_config=synthesis_config))
+        first = next(chunks, None)
+        if first is None:
+            raise RuntimeError("Piper produced no audio")
         with wave.open(str(output_path), "wb") as wav_file:
-            self._voice.synthesize_wav(
-                text,
-                wav_file,
-                syn_config=synthesis_config,
-            )
+            wav_file.setnchannels(first.sample_channels)
+            wav_file.setsampwidth(first.sample_width)
+            wav_file.setframerate(first.sample_rate)
+            for chunk in chain((first,), chunks):
+                if cancelled and cancelled():
+                    return
+                wav_file.writeframes(chunk.audio_int16_bytes)
 
     def shutdown(self) -> None:
         self._voice = None
@@ -283,32 +297,40 @@ class TextToSpeechService:
             text,
             max_chars=self.max_speech_chars,
         )
-        if not speech_text or self._shutdown:
+        if not speech_text:
             return False
         with self._lock:
+            if self._shutdown:
+                return False
             self._generation += 1
             request = SpeechRequest(self._generation, speech_text)
-        self.audio_player.stop()
-        self._discard_queued_request()
-        self._queue.put_nowait(request)
-        self._ensure_worker()
+            self.audio_player.stop()
+            self._discard_queued_request()
+            self._queue.put_nowait(request)
+            self._ensure_worker()
         return True
 
     def stop(self) -> None:
         with self._lock:
+            if self._shutdown:
+                return
             self._generation += 1
-        self._discard_queued_request()
-        self.audio_player.stop()
+            self._discard_queued_request()
+            self.audio_player.stop()
 
     def shutdown(self) -> None:
-        if self._shutdown:
-            return
-        self._shutdown = True
-        self.stop()
-        self._queue.put_nowait(None)
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-        self.synthesizer.shutdown()
+        with self._lock:
+            if self._shutdown:
+                return
+            self._shutdown = True
+            self._discard_queued_request()
+            self._queue.put_nowait(None)
+            self.audio_player.stop()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        if thread is None:
+            self.synthesizer.shutdown()
 
     def _ensure_worker(self) -> None:
         if self._thread is None or not self._thread.is_alive():
@@ -330,6 +352,12 @@ class TextToSpeechService:
             return self._shutdown or generation != self._generation
 
     def _run(self) -> None:
+        try:
+            self._process_queue()
+        finally:
+            self.synthesizer.shutdown()
+
+    def _process_queue(self) -> None:
         while True:
             request = self._queue.get()
             if request is None:
@@ -344,17 +372,18 @@ class TextToSpeechService:
                     delete=False,
                 ) as temporary_audio:
                     audio_path = Path(temporary_audio.name)
-                self.synthesizer.synthesize(
+                cancelled = partial(self._is_cancelled, request.generation)
+                synthesize = self.synthesizer.synthesize
+                if isinstance(self.synthesizer, PiperSynthesizer):
+                    synthesize = partial(synthesize, cancelled=cancelled)
+                synthesize(
                     request.text,
                     audio_path,
                     volume=self.volume,
                     length_scale=self.length_scale,
                 )
-                if not self._is_cancelled(request.generation):
-                    self.audio_player.play(
-                        audio_path,
-                        lambda: self._is_cancelled(request.generation),
-                    )
+                if not cancelled():
+                    self.audio_player.play(audio_path, cancelled)
             except Exception as error:
                 if not self._is_cancelled(request.generation):
                     self._report_error(str(error))

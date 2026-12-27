@@ -141,6 +141,57 @@ See https://example.com/a/very/long/path.
 
 
 class TextToSpeechServiceTests(unittest.TestCase):
+    def test_shutdown_interrupts_piper_between_sentences_and_releases_after_cleanup(self) -> None:
+        voice = Mock()
+        chunk = Mock(
+            sample_rate=22050, sample_width=2, sample_channels=1, audio_int16_bytes=b"\x01\x00"
+        )
+        first = threading.Event()
+        release = threading.Event()
+        stopping = threading.Event()
+        sentences = []
+
+        def chunks(text, **kwargs):
+            sentences.append(1)
+            first.set()
+            release.wait(2)
+            yield chunk
+            sentences.append(2)
+            yield chunk
+
+        voice.synthesize.side_effect = chunks
+        synth = PiperSynthesizer("synthetic.onnx")
+        synth._voice = voice
+        player = FakePlayer()
+        player.stop = stopping.set
+        service = TextToSpeechService(
+            "synthetic.onnx", synthesizer=synth, audio_player=player
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(synth, "initialize"),
+            patch("tempfile.tempdir", directory),
+        ):
+            self.assertTrue(service.speak("First sentence. Second sentence."))
+            self.assertTrue(first.wait(2))
+            stopping.clear()
+            closing = threading.Thread(target=service.shutdown)
+            closing.start()
+            try:
+                self.assertTrue(stopping.wait(1))
+                self.assertIs(synth._voice, voice)
+                self.assertFalse(service.speak("Cannot start during shutdown."))
+                service.stop()
+            finally:
+                release.set()
+                closing.join(3)
+            self.assertFalse(closing.is_alive())
+            self.assertIsNone(synth._voice)
+            self.assertEqual(sentences, [1])
+            self.assertEqual(player.played, [])
+            self.assertFalse(list(Path(directory).glob("lynx-tts-*.wav")))
+        service.shutdown()
+
     def test_missing_voice_model_is_reported_without_loading_piper(self) -> None:
         synthesizer = PiperSynthesizer("/missing/voice.onnx")
         self.assertIn("voice model not found", synthesizer.availability_error())

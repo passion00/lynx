@@ -1483,8 +1483,7 @@ class LynxMainWindow(QMainWindow):
         if (
             not reasoning_delta
             or self.shutting_down
-            or self._cancel
-            and self._cancel.event.is_set()
+            or (self._cancel and self._cancel.event.is_set())
         ):
             return
         cursor = self.thinking_panel.textCursor()
@@ -1502,7 +1501,7 @@ class LynxMainWindow(QMainWindow):
         file_tool_title: str = "",
         generated_title: str = "",
     ) -> None:
-        if self.shutting_down or self._cancel and self._cancel.event.is_set():
+        if self.shutting_down or (self._cancel and self._cancel.event.is_set()):
             self.on_answer_error("Generation stopped.")
             return
         answer = normalize_display_text(answer)
