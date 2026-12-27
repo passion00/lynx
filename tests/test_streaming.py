@@ -206,6 +206,21 @@ class StreamingGuiTests(unittest.TestCase):
         self.assertEqual(self.window.thinking_panel.toPlainText(), "")
         self.tts.speak.assert_not_called()
 
+    def test_overflow_restores_unchanged_draft_and_attachments_without_inference(self):
+        draft = "İstanbul" * 5000
+        self.window.input_box.setText(draft)
+        self.assertEqual(self.window.input_box.text(), draft)
+        self.window.preview_context()
+        self.assertIn("Context:", self.window.context_label.text())
+        self.window.send_message()
+        self.wait(lambda: self.window.send_button.isEnabled())
+        self.assertIn("Context limit", self.window.chat_screen.toPlainText())
+        self.assertEqual(self.window.input_box.text(), draft)
+        self.assertEqual(self.db.recent_history(self.chat), [])
+        self.assertEqual(self.db.get_conversation_messages(self.chat)[0]["content"], draft)
+        self.assertEqual(self.request_count, 0)
+        self.tts.speak.assert_not_called()
+
     def test_immediate_sequential_turns_keep_one_reply_each(self):
         self.released.set()
         for _ in range(20):

@@ -1,55 +1,29 @@
 import atexit
 import sys
 
-import requests
-
 from lynx_core.active_memory import ActiveMemory
+from lynx_core.context_budget import ContextOverflow, TokenCounter, plan_context
+from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
 from lynx_core.database import LynxDatabase
 from lynx_core.memory_retriever import retrieve_relevant_context
-from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
-from lynx_core.settings import load_settings
-from lynx_core.semantic_memory import LocalEmbeddings
+from lynx_core.model_response import stream_chat_completion
 from lynx_core.model_server import (
-    CHAT_URL,
-    MODEL_NAME,
     start_llama_server,
     stop_llama_server,
 )
-
+from lynx_core.semantic_memory import LocalEmbeddings
+from lynx_core.settings import load_settings
 
 # ===== Lynx configuration =====
 
-SYSTEM_PROMPT = (
-    "You are Lynx, a local AI assistant. "
-    "Answer clearly, directly, and helpfully."
-)
+SYSTEM_PROMPT = "You are Lynx, a local AI assistant. Answer clearly, directly, and helpfully."
 
-TEMPERATURE = 0.4
-ACTIVE_MEMORY_MAX_MESSAGES = 30
 SUMMARY_RETRIEVAL_LIMIT = 30
 SHUTDOWN_SUMMARY_MAX_TOKENS = 250
 
 
 def ask_model(messages: list[dict[str, str]]) -> str:
-    """
-    Send chat messages to the local model server and return the answer.
-    """
-
-    payload = {
-        "model": MODEL_NAME,
-        "messages": messages,
-        "temperature": TEMPERATURE,
-    }
-
-    response = requests.post(CHAT_URL, json=payload, timeout=None)
-    response.raise_for_status()
-
-    data = response.json()
-
-    try:
-        return data["choices"][0]["message"]["content"]
-    except (KeyError, IndexError) as error:
-        raise RuntimeError(f"Unexpected model response format: {data}") from error
+    return stream_chat_completion(messages, load_settings()).content
 
 
 def read_user_input(prompt: str = "\nYou: ") -> str:
@@ -80,23 +54,13 @@ def build_messages_for_model(
     Active memory remains clean.
     """
 
-    messages_for_model = memory.get_messages()
-
-    if recalled_context:
-        memory_message = {
-            "role": "system",
-            "content": (
-                "Relevant memory retrieved from previous conversations:\n\n"
-                f"{recalled_context}\n\n"
-                "Use this memory only if it helps answer the user's current message. "
-                "Do not mention the retrieval process unless the user asks about it."
-            ),
-        }
-
-        # Insert after the main system prompt.
-        messages_for_model.insert(1, memory_message)
-
-    return messages_for_model
+    settings = load_settings()
+    return plan_context(
+        memory.get_messages(),
+        settings,
+        recalled_context=recalled_context,
+        counter=TokenCounter(settings),
+    ).messages
 
 
 def main() -> None:
@@ -114,7 +78,7 @@ def main() -> None:
 
         memory = ActiveMemory(
             system_prompt=SYSTEM_PROMPT,
-            max_messages=ACTIVE_MEMORY_MAX_MESSAGES,
+            max_messages=max(30, load_settings().context_size // 8),
         )
 
         db = LynxDatabase()
@@ -163,7 +127,9 @@ def main() -> None:
 
             if command == "status":
                 print(f"Active memory contains {memory.message_count()} messages.")
-                print(f"Shutdown summary transcript contains {len(session_messages_for_summary)} messages.")
+                print(
+                    f"Shutdown summary transcript contains {len(session_messages_for_summary)} messages."
+                )
                 print(f"Current conversation ID: {conversation_id}")
                 print(f"Database path: {db.db_path}")
                 continue
@@ -178,9 +144,7 @@ def main() -> None:
                 # 3. session transcript for shutdown summary
                 memory.add_user_message(user_input)
                 current_id = db.save_message(conversation_id, "user", user_input)
-                session_messages_for_summary.append(
-                    {"role": "user", "content": user_input}
-                )
+                session_messages_for_summary.append({"role": "user", "content": user_input})
 
                 settings = load_settings()
                 recalled_context = retrieve_relevant_context(
@@ -202,13 +166,16 @@ def main() -> None:
                 # Save assistant message in all three places.
                 memory.add_assistant_message(answer)
                 db.save_message(conversation_id, "assistant", answer)
-                session_messages_for_summary.append(
-                    {"role": "assistant", "content": answer}
-                )
+                session_messages_for_summary.append({"role": "assistant", "content": answer})
 
                 print(f"\nLynx: {answer}")
 
-            except requests.exceptions.ConnectionError:
+            except ContextOverflow as error:
+                db.exclude_from_recall(current_id)
+                memory.messages.pop()
+                session_messages_for_summary.pop()
+                print(f"Context limit. {error}")
+            except ConnectionError:
                 print("\nError: Could not connect to the Lynx model server.")
             except Exception as error:
                 print(f"\nError: {error}")

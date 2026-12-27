@@ -330,13 +330,37 @@ class LynxDatabase(MemoryStore):
                     raise ValueError("Reply does not belong to this conversation")
             return int(cursor.lastrowid)
 
-    def recent_history(self, conversation_id: int, limit: int = 30) -> list[dict]:
+    def recent_history(
+        self, conversation_id: int, limit: int = 30, *, byte_budget: int | None = None,
+    ) -> list[dict]:
+        """Read a bounded suffix without materializing a long transcript."""
         rows = self.connection.execute(
             """SELECT id, role, content FROM messages
                WHERE conversation_id=? AND recall_allowed=1 AND role IN ('user', 'assistant')
                ORDER BY id DESC LIMIT ?""", (conversation_id, limit),
-        ).fetchall()
-        return [dict(row) for row in reversed(rows)]
+        )
+        result = []
+        used = 0
+        for row in rows:
+            used += len(row["content"].encode("utf-8"))
+            if result and byte_budget and used > byte_budget:
+                break
+            result.append(dict(row))
+        return result[::-1]
+
+    def latest_summary(self, conversation_id: int) -> str:
+        row = self.connection.execute(
+            """SELECT summary FROM conversation_summaries
+               WHERE conversation_id=? AND recall_allowed=1 ORDER BY id DESC LIMIT 1""",
+            (conversation_id,),
+        ).fetchone()
+        return row["summary"] if row else ""
+
+    def exclude_from_recall(self, message_id: int) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE messages SET recall_allowed=0 WHERE id=?", (message_id,)
+            )
 
     def update_conversation_title(
         self,

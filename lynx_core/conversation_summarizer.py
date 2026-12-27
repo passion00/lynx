@@ -7,6 +7,7 @@ This module is called when the user types "kill".
 It requires the llama-server to still be running.
 """
 
+from lynx_core.context_budget import TokenCounter, conservative_tokens
 from lynx_core.model_response import complete_chat
 from lynx_core.settings import load_settings
 
@@ -106,6 +107,17 @@ Conversation:
         "max_tokens": max_summary_tokens,
     }
 
+    # Retain the newest complete tail when a long session exceeds the window.
+    limit = settings.context_size - max_summary_tokens
+    if conservative_tokens(payload["messages"]) > limit:
+        counter = TokenCounter(settings)
+        while counter.count(payload["messages"]) > limit:
+            if len(conversation_text) < 128:
+                return ""
+            conversation_text = conversation_text[len(conversation_text) // 2:]
+            payload["messages"][-1]["content"] = (
+                "Summarize this chat (earlier messages omitted).\n" + conversation_text
+            )
     return complete_chat(settings, payload, timeout=min(45, settings.request_timeout))
 
 

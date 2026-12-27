@@ -9,6 +9,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - Local embedding batches with cache invalidation, a Settings tab and lexical fallback tested with simulated services. All 94 offline tests pass.
 - Inference is serialized with durable per-turn work flags and bounded batches. Synthetic first-turn baseline medians were 59.949 s (greeting), 61.386 s (ordinary), and 68.780 s (fact). All 102 offline tests pass.
 - Streaming, cancellation, ephemeral reasoning and completed-only speech tested with loopback HTTP and offscreen Qt. All 111 tests passed on 20 consecutive runs after hardening thread cleanup.
-- Next – budgeting, memory management, search, diagnostics, release validation and publication.
+- Template-aware budgets cover messages, tools, files, memory and reserved output. Oversized requests retain the draft. All 119 tests pass.
+- Next – memory management, search, diagnostics, release validation and publication.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.
