@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -16,9 +16,10 @@ from lynx_core.settings import LynxSettings, load_settings, save_settings
 
 def response_for(vectors):
     response = Mock(status_code=200)
-    response.json.return_value = {
+    payload = {
         "data": [{"index": i, "embedding": v} for i, v in reversed(list(enumerate(vectors)))]
     }
+    response.iter_content.return_value = [json.dumps(payload).encode()]
     return response
 
 
@@ -47,7 +48,11 @@ class SemanticTests(unittest.TestCase):
             self.settings.embedding_endpoint = url
             self.assertEqual(self.backend.scores(self.db, "trekking"), {})
         self.post.assert_not_called()
-        for url in ("http://[::1]:4001", "http://127.0.0.1:8000/embed", "http://localhost:80"):
+        for url in (
+            "http://[::1]:4001",
+            "http://127.0.0.1:8000/embed",
+            "http://localhost:80",
+        ):
             validate_endpoint(url)
 
     def test_hybrid_result_cache_and_incremental_invalidation(self):
@@ -69,7 +74,9 @@ class SemanticTests(unittest.TestCase):
         )
         self.db.set_fact_active(first, False)
         self.db.forget_fact(second)
-        self.assertFalse(self.db.connection.execute("SELECT * FROM fact_embeddings").fetchall())
+        self.assertFalse(
+            self.db.connection.execute("SELECT * FROM fact_embeddings").fetchall()
+        )
 
     def test_wrong_entity_rejected_despite_high_similarity(self):
         cat = self.db.save_fact("My cat's name is Luna.")
@@ -92,7 +99,8 @@ class SemanticTests(unittest.TestCase):
             hits = ranked_memories(self.db, "stamps", semantic=self.backend)
             self.assertEqual([hit.id for hit in hits], [key])
         self.assertEqual(
-            self.db.connection.execute("SELECT count(*) FROM fact_embeddings").fetchone()[0], 0
+            self.db.connection.execute("SELECT count(*) FROM fact_embeddings").fetchone()[0],
+            0,
         )
 
     def test_batch_bound_and_change_of_model(self):
@@ -117,7 +125,34 @@ class SemanticTests(unittest.TestCase):
 
         self.post.side_effect = edit
         self.assertFalse(self.backend.scores(self.db, "apples"))
-        self.assertFalse(self.db.connection.execute("SELECT * FROM fact_embeddings").fetchall())
+        self.assertFalse(
+            self.db.connection.execute("SELECT * FROM fact_embeddings").fetchall()
+        )
+
+    def test_dimension_change_at_same_endpoint_rebuilds_wrong_width_vectors(self):
+        key = self.db.save_fact("I enjoy hiking.")
+        self.post.side_effect = [
+            response_for([[1, 0], [1, 0]]),
+            response_for([[1, 0, 0]]),
+            response_for([[1, 0, 0], [1, 0, 0]]),
+        ]
+        self.assertEqual(self.backend.scores(self.db, "trekking"), {key: 1.0})
+        self.assertEqual(self.backend.scores(self.db, "trekking"), {})
+        self.assertEqual(self.backend.scores(self.db, "trekking"), {key: 1.0})
+        self.assertEqual(len(self.post.call_args.kwargs["json"]["input"]), 2)
+
+    def test_oversized_embedding_response_is_closed_and_lexical_search_still_works(self):
+        key = self.db.save_fact("I grow basil.")
+        response = response_for([[1], [1]])
+        self.post.return_value = response
+        with patch("lynx_core.semantic_memory.MAX_RESPONSE_BYTES", 10):
+            self.assertEqual(
+                ranked_memories(self.db, "basil", semantic=self.backend)[0].id, key
+            )
+        response.close.assert_called_once()
+        self.assertFalse(
+            self.db.connection.execute("SELECT * FROM fact_embeddings").fetchall()
+        )
 
     def test_normalization_and_preserving_unknown_settings(self):
         path = self.path / "settings.json"

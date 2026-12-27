@@ -160,12 +160,12 @@ def plan_context(
 
     def candidate(prefix: int, with_summary: bool = False) -> ContextPlan:
         selected = priority[:prefix]
-        n_memories = sum(kind == "memory" for kind, _ in selected)
-        n_turns = len(selected) - n_memories
+        evidence = [memories[i] for kind, i in selected if kind == "memory"]
+        n_turns = len(selected) - len(evidence)
         history = [m for group in reversed(recent[:n_turns]) for m in group]
         extra = []
-        if n_memories:
-            extra.append(_data("Potentially relevant memory", "\n".join(memories[:n_memories])))
+        if evidence:
+            extra.append(_data("Potentially relevant memory", "\n".join(evidence)))
         if with_summary and summary:
             extra.append(_data("Earlier conversation summary", summary))
         messages = [*required[:-1], *extra, *history, required[-1]]
@@ -176,7 +176,7 @@ def plan_context(
             window,
             reserved,
             counter.estimated,
-            total - len(history) - n_memories,
+            total - len(history) - len(evidence),
         )
 
     full = candidate(len(priority))
@@ -195,16 +195,26 @@ def plan_context(
             "Shorten the request, reduce attachments or increase the context window."
         )
 
-    # Binary search complete turns. The common case takes only one count.
-    low, high, best = 0, len(priority), minimal
-    while high - low > 1:
-        mid = (low + high) // 2
-        plan = candidate(mid)
-        if plan.prompt_tokens <= limit:
-            low, best = mid, plan
-        else:
-            high = mid
-    if summary and low < len(priority):
+    def fit(low: int, high: int, best: ContextPlan) -> tuple[int, ContextPlan]:
+        while high - low > 1:
+            mid = (low + high) // 2
+            plan = candidate(mid)
+            if plan.prompt_tokens <= limit:
+                low, best = mid, plan
+            else:
+                high = mid
+        return low, best
+
+    # The common case takes only one count. On overflow, use at most two
+    # binary searches. A large memory should not crowd out a short exchange
+    # or vice versa. Keep history contiguous so replies retain their meaning.
+    low, best = fit(0, len(priority), minimal)
+    if priority[low][0] == "memory":
+        priority.pop(low)
+    else:
+        priority[low:] = [item for item in priority[low:] if item[0] == "memory"]
+    low, best = fit(low, len(priority) + 1, best)
+    if summary and sum(kind == "turn" for kind, _ in priority[:low]) < len(recent):
         summarized = candidate(low, with_summary=True)
         if summarized.prompt_tokens <= limit:
             best = summarized

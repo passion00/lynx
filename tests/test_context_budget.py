@@ -77,6 +77,42 @@ class BudgetTests(unittest.TestCase):
         self.assertGreater(small.omitted, 0)
         self.assertEqual(response_reserve(LynxSettings(context_size=512)), 128)
 
+    def test_oversized_memory_does_not_block_recent_turn_or_smaller_evidence(self):
+        active = [
+            self.active[0],
+            msg("user", "Recent question"),
+            msg("assistant", "Recent answer"),
+            self.active[1],
+        ]
+        plan = plan_context(
+            active,
+            self.settings,
+            recalled_context=("long" * 300) + "\nLuna",
+            summary="Unnecessary summary",
+        )
+        contents = " ".join(m["content"] for m in plan.messages)
+        for text in ("Luna", "Recent question", "Recent answer"):
+            self.assertIn(text, contents)
+        self.assertNotIn("long", contents)
+        self.assertNotIn("Unnecessary", contents)
+        self.assertEqual(plan.omitted, 1)
+
+    def test_oversized_last_exchange_allows_more_evidence_and_summary(self):
+        active = [
+            self.active[0],
+            msg("user", "Previous question"),
+            msg("assistant", "long" * 300),
+            self.active[1],
+        ]
+        plan = plan_context(
+            active, self.settings, recalled_context="Luna\nKitten", summary="Earlier context"
+        )
+        contents = " ".join(m["content"] for m in plan.messages)
+        self.assertNotIn("Previous question", contents)
+        self.assertIn("Luna\nKitten", contents)
+        self.assertIn("Earlier context", contents)
+        self.assertEqual(plan.omitted, 2)
+
     def test_explicit_failure_for_user_attachments_and_excessive_reserve(self):
         with self.assertRaisesRegex(ContextOverflow, "message"):
             plan_context([self.active[0], msg("user", "ü" * 1000)], self.settings)

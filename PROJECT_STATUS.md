@@ -16,6 +16,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - Both launchers report 0.2.0. Tools → Performance diagnostics shows numeric in-memory timings, context and generation counts. The synthetic benchmark checks request totals against the HTTP client. All 144 offline tests pass.
 - Pending English and Turkish corrections take precedence while extraction is preempted. Legacy competing values stay available for review, low confidence guesses stay inactive, and forgetting disables normalized duplicates. The expanded live check passed automatic titles, mid-stream cancellation and managed server recovery. All 150 tests pass.
 - Explicit file commands still work with selected attachments. File reads are bounded and create-only writes use directory handles to refuse changed symlinks. All 153 offline tests pass.
+- The context planner keeps smaller relevant evidence when a larger item cannot fit. The optional embedding service has bounded replies and cache recovery after a vector-width change. All 157 offline tests pass, and 2,000 synthetic budget checks respected the current message and response reserve.
 - Next – verify release benchmarks and migration, finish documentation and publish.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.
