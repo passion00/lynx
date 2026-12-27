@@ -11,6 +11,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - Streaming, cancellation, ephemeral reasoning and completed-only speech tested with loopback HTTP and offscreen Qt. All 111 tests passed on 20 consecutive runs after hardening thread cleanup.
 - Template-aware budgets cover messages, tools, files, memory and reserved output. Oversized requests retain the draft. All 119 tests pass.
 - Memory Manager and searchable sidebar are implemented. All 129 offline tests pass, including FTS5, fallback, Unicode navigation, source links and confirmed deletion. Synthetic offscreen screens reviewed.
-- Next – server recovery, privacy, diagnostics, release validation and publication.
+- One-slot offline server startup, bounded timeouts, safe reconnect, metadata-only logging and a portable launcher are in place. All 140 offline tests pass.
+- Next – diagnostics, release validation and publication.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.

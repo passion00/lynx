@@ -1,62 +1,53 @@
-"""
-model_server.py
-
-Start/stop control for Lynx's local llama.cpp server.
-
-This version reads persistent settings from lynx_core/settings.py so the GUI can
-change model name, context size, GPU layers, host, and port.
-"""
+"""Manage only the local llama.cpp process started by this application."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import http.client
+import logging
 import subprocess
+import threading
 import time
-from typing import TextIO
+from pathlib import Path
 
-import requests
+from lynx_core.model_http import CHAT_ROUTE, ModelError, check_cancelled, request_json
+from lynx_core.paths import PROJECT_ROOT
+from lynx_core.settings import LynxSettings, load_settings, validate_host
 
-from lynx_core.settings import LynxSettings, load_settings
-
-
-LLAMA_CPP_DIR = Path.home() / "lynx" / "llama.cpp"
+LOGGER = logging.getLogger(__name__)
+LLAMA_CPP_DIR = PROJECT_ROOT / "llama.cpp"
 LLAMA_SERVER_BIN = LLAMA_CPP_DIR / "build" / "bin" / "llama-server"
-LOG_PATH = Path.home() / "lynx" / "llama_server.log"
-
-# Legacy constants for old modules. New code should prefer get_chat_url() and
-# get_model_name() because these reflect current settings dynamically.
-_initial_settings = load_settings()
-HOST = _initial_settings.host
-PORT = _initial_settings.port
-SERVER_URL = f"http://{HOST}:{PORT}"
-CHAT_URL = f"{SERVER_URL}/v1/chat/completions"
-MODEL_NAME = _initial_settings.model_name
-
 server_process: subprocess.Popen | None = None
-server_log_file: TextIO | None = None
+_lifecycle = threading.RLock()
 
 
 def get_server_url(settings: LynxSettings | None = None) -> str:
     current = settings or load_settings()
-    return f"http://{current.host}:{current.port}"
+    validate_host(current.host)
+    host = f"[{current.host}]" if ":" in current.host else current.host
+    return f"http://{host}:{current.port}"
 
 
 def get_chat_url(settings: LynxSettings | None = None) -> str:
-    return f"{get_server_url(settings)}/v1/chat/completions"
+    return f"{get_server_url(settings)}{CHAT_ROUTE}"
 
 
 def get_model_name(settings: LynxSettings | None = None) -> str:
-    current = settings or load_settings()
-    return current.model_name
+    return (settings or load_settings()).model_name
 
 
 def build_server_command(settings: LynxSettings | None = None) -> list[str]:
     current = settings or load_settings()
-
+    validate_host(current.host)
+    model = current.model_name
+    local = model.lower().endswith(".gguf")
+    if local:
+        path = Path(model).expanduser()
+        model = str(path if path.is_absolute() else PROJECT_ROOT / path)
     return [
         str(LLAMA_SERVER_BIN),
-        "-hf",
-        current.model_name,
+        "-m" if local else "-hf",
+        model,
+        "--offline",
         "--host",
         current.host,
         "--port",
@@ -65,89 +56,78 @@ def build_server_command(settings: LynxSettings | None = None) -> list[str]:
         str(current.context_size),
         "-ngl",
         str(current.gpu_layers),
+        "-np",
+        "1",
+        "--cache-ram",
+        "128",
     ]
 
 
-def is_server_running(settings: LynxSettings | None = None) -> bool:
+def is_server_running(settings: LynxSettings | None = None, *, timeout: float = 1) -> bool:
     try:
-        response = requests.get(f"{get_server_url(settings)}/health", timeout=2)
-        return response.status_code < 500
-    except requests.RequestException:
+        result = request_json(settings or load_settings(), "/health", timeout=timeout)
+        return result.get("status") == "ok"
+    except (OSError, http.client.HTTPException, ModelError, ValueError):
         return False
 
 
-def start_llama_server() -> None:
-    """
-    Start llama-server if it is not already responding.
-
-    This waits until /health is reachable. If the process exits during startup,
-    it raises an error and points the user to ~/lynx/llama_server.log.
-    """
-
-    global server_process, server_log_file
-
-    settings = load_settings()
-
-    if is_server_running(settings):
-        return
-
-    if not LLAMA_SERVER_BIN.exists():
-        raise FileNotFoundError(f"llama-server binary not found: {LLAMA_SERVER_BIN}")
-
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    server_log_file = LOG_PATH.open("a", encoding="utf-8")
-    server_log_file.write("\n\n=== Starting Lynx llama-server ===\n")
-    server_log_file.write("Command: " + " ".join(build_server_command(settings)) + "\n")
-    server_log_file.flush()
-
-    server_process = subprocess.Popen(
-        build_server_command(settings),
-        cwd=str(LLAMA_CPP_DIR),
-        stdout=server_log_file,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-
-    last_notice = 0.0
-
-    while True:
-        if is_server_running(settings):
+def start_llama_server(settings: LynxSettings | None = None) -> None:
+    """Reuse a healthy loopback server. Clean up on early exit, cancellation or timeout."""
+    global server_process
+    current = settings or load_settings()
+    validate_host(current.host)
+    with _lifecycle:
+        check_cancelled()
+        if is_server_running(current):
             return
-
-        if server_process.poll() is not None:
-            raise RuntimeError(
-                "llama-server exited before becoming ready. "
-                f"Check the log: {LOG_PATH}"
-            )
-
-        now = time.monotonic()
-        if now - last_notice > 30:
-            print("Waiting for llama-server to become ready...")
-            last_notice = now
-
-        time.sleep(1)
+        if server_process is not None:
+            stop_llama_server()
+        if not LLAMA_SERVER_BIN.is_file():
+            raise FileNotFoundError("Build the local llama-server binary first")
+        # Server stderr can contain raw prompts and model paths. Keep only
+        # Lynx's own metadata-only lifecycle events.
+        server_process = subprocess.Popen(
+            build_server_command(current),
+            cwd=LLAMA_CPP_DIR,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        started = time.monotonic()
+        deadline = started + current.startup_timeout
+        try:
+            while True:
+                check_cancelled()
+                code = server_process.poll()
+                if code is not None:
+                    raise ModelError(f"llama-server exited during startup ({code})")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Local model startup timed out")
+                if is_server_running(current, timeout=min(1, remaining)):
+                    LOGGER.info("Local model ready in %.2f s", time.monotonic() - started)
+                    return
+                time.sleep(min(0.2, remaining))
+        except BaseException:
+            stop_llama_server()
+            raise
 
 
 def stop_llama_server() -> None:
-    """Stop llama-server if this Python process started it."""
-
-    global server_process, server_log_file
-
-    if server_process is not None and server_process.poll() is None:
-        server_process.terminate()
-        try:
-            server_process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server_process.kill()
-            server_process.wait(timeout=10)
-
-    server_process = None
-
-    if server_log_file is not None:
-        try:
-            server_log_file.write("\n=== Lynx llama-server stopped ===\n")
-            server_log_file.flush()
-            server_log_file.close()
-        except Exception:
-            pass
-        server_log_file = None
+    """Leave independently started servers alone. Reap the managed child."""
+    global server_process
+    with _lifecycle:
+        process = server_process
+        if process is None:
+            return
+        if process.poll() is None:
+            try:
+                process.terminate()
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            except ProcessLookupError:
+                process.wait(timeout=5)
+        server_process = None
+        LOGGER.info("Managed local model stopped")

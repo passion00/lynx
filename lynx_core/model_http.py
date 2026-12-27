@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 
-from lynx_core.settings import LynxSettings
+from lynx_core.settings import LynxSettings, validate_host
 
 CHAT_ROUTE = "/v1/chat/completions"
 
@@ -26,11 +26,17 @@ class ModelError(Exception):
 class Cancellation:
     """Interrupt even a blocked header read, without closing a file on the GUI thread."""
 
-    def __init__(self, on_request: Callable[[], None] | None = None):
+    def __init__(
+        self,
+        on_request: Callable[[], None] | None = None,
+        *,
+        recover: Callable[[], None] | None = None,
+    ):
         self.event = threading.Event()
         self._lock = threading.Lock()
         self._socket: socket.socket | None = None
         self.on_request = on_request
+        self.recover = recover
 
     def cancel(self) -> None:
         self.event.set()
@@ -76,6 +82,7 @@ def open_response(
     *,
     timeout: float | None = None,
 ) -> Iterator[http.client.HTTPResponse]:
+    validate_host(settings.host)
     cancel = _current.get() or Cancellation()
     cancel.check()
     timeout = timeout or settings.request_timeout
@@ -83,7 +90,18 @@ def open_response(
         settings.host, settings.port, timeout=min(3, timeout)
     )
     try:
-        connection.connect()
+        try:
+            connection.connect()
+        except ConnectionRefusedError:
+            # Recover once, and only before sending a byte. Never replay a tool
+            # action or an answer which may already have started streaming.
+            if route == "/health" or cancel.recover is None:
+                raise
+            cancel.check()
+            recover, cancel.recover = cancel.recover, None
+            recover()
+            cancel.check()
+            connection.connect()
         sock = connection.sock
         cancel.attach(sock)
         sock.settimeout(timeout)

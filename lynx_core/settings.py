@@ -9,6 +9,7 @@ most of them. Model-server settings require a server restart before they apply.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import tempfile
@@ -106,6 +107,11 @@ class LynxSettings:
             20_000,
             4000,
         )
+
+
+def validate_host(host: str) -> None:
+    if host.lower() != "localhost" and not ipaddress.ip_address(host).is_loopback:
+        raise ValueError("The local model requires a loopback address")
 
 
 def cls_default(field_name: str) -> Any:

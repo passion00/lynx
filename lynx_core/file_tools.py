@@ -6,7 +6,7 @@ Read-only filesystem inspection tools for Lynx.
 Safety design:
 - Lynx can list, read, and search files that the current Linux user can read.
 - Lynx does not edit files anywhere on the system.
-- The only write operation is creating a NEW file inside ~/lynx/playground.
+- The only write operation is creating a NEW file inside the project playground.
 - Existing playground files are not overwritten.
 - No shell commands are executed.
 """
@@ -521,7 +521,7 @@ def write_playground_file(
     permission_manager: PermissionManager | None = None,
 ) -> str:
     """
-    Create a new text file inside ~/lynx/playground only.
+    Create a new text file inside the project playground only.
     This refuses absolute paths, parent-directory escape, and overwriting.
     """
 

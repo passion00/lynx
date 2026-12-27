@@ -1,50 +1,44 @@
-# Python
+# Python, environment, editor and local configuration
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 .env
 .env.*
-
-# Lynx data
-data/
-*.db
-*.sqlite
-*.sqlite3
-
-# Logs
-*.log
-logs/
-
-# llama.cpp source/build/model cache
-llama.cpp/
-
-# OS/editor files
-.DS_Store
+.ruff_cache/
+.pytest_cache/
 *.swp
-*.bak
+.DS_Store
+settings.json
 
-# Lynx database and backups
+# Private data, logs, crash dumps and historical copies
 data/
-*.db
-*.sqlite
-*.sqlite3
-*.db-wal
-*.db-shm
-*.db-journal
-backups/
-
-# Lynx playground outputs
 playground/
+backups/
+*.backup*
+*.bak
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+*.log.*
+logs/
+*.jsonl
+core
+core.*
+profile*.txt
+*_profile.txt
+context_transfer*.txt
 
-# Local models, voices, and generated audio
+# Local server, model caches, voices and generated audio
+llama.cpp/
+models/
 voices/
 *.onnx
 *.onnx.json
 *.gguf
+*.safetensors
 *.wav
 lynx-tts-*
-
-# Private local context/profile transfers
-profile*.txt
-*_profile.txt
-context_transfer*.txt

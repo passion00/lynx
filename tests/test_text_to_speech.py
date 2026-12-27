@@ -172,9 +172,9 @@ class TextToSpeechServiceTests(unittest.TestCase):
             audio_player=player,
         )
         try:
-            service.speak("Orion’s Lynx—don’t break")
+            service.speak("Nova’s Lynx—don’t break")
             self.assertTrue(player.played_event.wait(timeout=2))
-            self.assertEqual(synthesizer.calls, ["Orion's Lynx-don't break"])
+            self.assertEqual(synthesizer.calls, ["Nova's Lynx-don't break"])
         finally:
             service.shutdown()
 
@@ -439,8 +439,8 @@ class GuiVoiceRoutingTests(unittest.TestCase):
     def test_gui_normalizes_new_answer_before_display_storage_and_tts(self) -> None:
         temporary, database, window, tts = self.make_window(voice_enabled=True)
         try:
-            window.on_answer_ready("Orion’s Lynx ð\x9f\x98\x8a")
-            expected = "Orion's Lynx 😊"
+            window.on_answer_ready("Nova’s Lynx ð\x9f\x98\x8a")
+            expected = "Nova's Lynx 😊"
             self.assertIn(expected, window.chat_screen.toPlainText())
             self.assertEqual(tts.spoken, [expected])
             stored = database.get_conversation_messages(

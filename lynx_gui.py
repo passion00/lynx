@@ -72,6 +72,7 @@ from lynx_core.settings import (
     load_settings,
     save_settings,
     server_restart_required,
+    validate_host,
 )
 from lynx_core.text_normalization import normalize_display_text
 from lynx_core.text_to_speech import TextToSpeechService, find_installed_voice_models
@@ -220,6 +221,17 @@ class ModelSettingsDialog(QDialog):
 
         self.host_input = QLineEdit(settings.host)
 
+        def timeout_box(value: int, low: int = 5, high: int = 600) -> QSpinBox:
+            box = QSpinBox()
+            box.setRange(low, high)
+            box.setValue(value)
+            box.setSuffix(" s")
+            return box
+
+        self.request_timeout_input = timeout_box(settings.request_timeout)
+        self.startup_timeout_input = timeout_box(settings.startup_timeout)
+        self.network_timeout_input = timeout_box(settings.network_timeout, 1, 60)
+
         self.port_input = QSpinBox()
         self.port_input.setRange(1, 65535)
         self.port_input.setValue(settings.port)
@@ -257,7 +269,7 @@ class ModelSettingsDialog(QDialog):
         self.embedding_endpoint_input.setEnabled(settings.semantic_enabled)
         self.embedding_model_input.setEnabled(settings.semantic_enabled)
 
-        form_layout.addRow("Model repo/tag:", self.model_name_input)
+        form_layout.addRow("Cached model or GGUF path", self.model_name_input)
         form_layout.addRow("Context size (-c):", self.context_size_input)
         form_layout.addRow("GPU layers (-ngl):", self.gpu_layers_input)
         form_layout.addRow("Temperature:", self.temperature_input)
@@ -267,8 +279,12 @@ class ModelSettingsDialog(QDialog):
         voice_layout.addRow("Voice volume:", self.tts_volume_input)
         voice_layout.addRow("Voice length scale:", self.tts_length_scale_input)
         voice_layout.addRow("Max speech characters:", self.tts_max_speech_chars_input)
-        form_layout.addRow("Host:", self.host_input)
-        form_layout.addRow("Port:", self.port_input)
+        server = tab("Server")
+        server.addRow("Loopback host", self.host_input)
+        server.addRow("Port", self.port_input)
+        server.addRow("Startup timeout", self.startup_timeout_input)
+        server.addRow("Model inactivity timeout", self.request_timeout_input)
+        server.addRow("Wikipedia timeout", self.network_timeout_input)
 
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -283,6 +299,16 @@ class ModelSettingsDialog(QDialog):
         self.setLayout(layout)
 
     def accept(self) -> None:
+        try:
+            validate_host(self.host_input.text().strip())
+        except ValueError:
+            QMessageBox.warning(
+                self, "Local model", "Set the loopback host to 127.0.0.1 or ::1."
+            )
+            return
+        if self.max_response_tokens_input.value() >= self.context_size_input.value():
+            QMessageBox.warning(self, "Context", "Leave some context space for the prompt.")
+            return
         if self.semantic_input.isChecked():
             try:
                 validate_endpoint(self.embedding_endpoint_input.text().strip())
@@ -310,6 +336,9 @@ class ModelSettingsDialog(QDialog):
             tts_max_speech_chars=self.tts_max_speech_chars_input.value(),
             host=self.host_input.text().strip(),
             port=self.port_input.value(),
+            request_timeout=self.request_timeout_input.value(),
+            startup_timeout=self.startup_timeout_input.value(),
+            network_timeout=self.network_timeout_input.value(),
         )
         settings.normalize()
         return settings
@@ -376,7 +405,9 @@ class SendMessageWorker(QObject):
         self.should_generate_title = should_generate_title
         self.scheduler = scheduler
         self.settings = settings or load_settings()
-        self.cancel = Cancellation()
+        self.cancel = Cancellation(
+            recover=(lambda: start_llama_server(self.settings)) if scheduler else None
+        )
 
     @Slot()
     def run(self) -> None:
@@ -677,6 +708,10 @@ class LynxMainWindow(QMainWindow):
         self.remove_attachment_button.clicked.connect(self.remove_selected_attachment)
         self.remove_attachment_button.setVisible(False)
 
+        self.retry_button = QPushButton("Retry server")
+        self.retry_button.clicked.connect(self.restart_server_in_background)
+        self.retry_button.hide()
+
         self.kill_button = QPushButton("Kill")
         self.kill_button.clicked.connect(self.kill_lynx)
 
@@ -708,6 +743,7 @@ class LynxMainWindow(QMainWindow):
         toolbar_layout.addWidget(self.memory_button)
         toolbar_layout.addWidget(self.voice_toggle_button)
         toolbar_layout.addWidget(self.stop_voice_button)
+        toolbar_layout.addWidget(self.retry_button)
         toolbar_layout.addWidget(self.kill_button)
         toolbar_layout.addStretch(1)
         self.auxiliary_toolbar_layout = toolbar_layout
@@ -778,7 +814,7 @@ class LynxMainWindow(QMainWindow):
             "list directory: /path/to/folder | ls: /path/to/folder | "
             "search files: pattern in /path/to/root | search text: query in /path/to/root | "
             "write playground: relative/path.txt <<< content. "
-            "File tools are read-only outside ~/lynx/playground. Playground writes create new files only and refuse overwrites."
+            "File tools are read-only outside the project playground. Playground writes create new files only and refuse overwrites."
         )
 
     def open_model_settings_dialog(self) -> None:
@@ -912,6 +948,8 @@ class LynxMainWindow(QMainWindow):
                 self._start_shutdown()
 
     def restart_server_in_background(self) -> None:
+        if self._cancel or self.shutting_down:
+            return
         self.set_input_enabled(False)
         self.status_label.setText("Restarting local server…")
         self._start_worker(
@@ -1241,6 +1279,7 @@ class LynxMainWindow(QMainWindow):
 
     def set_input_enabled(self, enabled: bool) -> None:
         self.input_box.setEnabled(enabled)
+        self.retry_button.setEnabled(enabled)
         self.browse_button.setEnabled(enabled)
         self.remove_attachment_button.setEnabled(enabled)
         self.send_button.setEnabled(enabled)
@@ -1268,6 +1307,7 @@ class LynxMainWindow(QMainWindow):
         if self.shutting_down:
             return
         self.scheduler.wake()
+        self.retry_button.hide()
         self.status_label.setText("Lynx model server is ready.")
         self.append_system_message("Lynx is ready.")
         self.set_input_enabled(True)
@@ -1277,6 +1317,7 @@ class LynxMainWindow(QMainWindow):
     def on_server_error(self, error: str) -> None:
         self._cancel = None
         if not self.shutting_down:
+            self.retry_button.show()
             self.status_label.setText("Model unavailable.")
             self.append_error_message(error)
             self.set_input_enabled(True)
@@ -1445,6 +1486,7 @@ class LynxMainWindow(QMainWindow):
                     self.on_tts_error(f"Voice output unavailable: {error}")
             if file_tool_title:
                 self.append_system_message(f"File tool used: {file_tool_title}.")
+        self.retry_button.hide()
         self.status_label.setText("Ready.")
         self.set_input_enabled(True)
         self.input_box.setFocus()
@@ -1469,6 +1511,8 @@ class LynxMainWindow(QMainWindow):
             if error.startswith("Generation stopped"):
                 self.append_system_message(error)
             else:
+                if not error.startswith("Context limit."):
+                    self.retry_button.show()
                 self.append_error_message(error)
             self.status_label.setText("Ready.")
             self.set_input_enabled(True)

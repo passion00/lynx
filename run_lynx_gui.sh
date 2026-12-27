@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
-cd /home/baver/lynx || exit 1
-source .venv/bin/activate
-exec python lynx_gui.py
+set -eu
+cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+exec .venv/bin/python lynx_gui.py "$@"

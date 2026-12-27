@@ -10,7 +10,7 @@ from safe Python functions in file_tools.py. No shell commands are executed.
 Security boundary remains in file_tools.py:
 - read/list/search only for normal readable files
 - /proc, /sys, /dev, /run blocked
-- writes only create new files inside ~/lynx/playground
+- writes only create new files inside the project playground
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ Available tools:
 
 5. write_playground_file
    Use only when the user asks Lynx to create, save, export, or write a file.
-   This tool can only create NEW files inside ~/lynx/playground. It cannot overwrite.
+   This tool can only create NEW files inside the project playground. It cannot overwrite.
    Required fields: relative_path, content
 
 Rules:
@@ -128,7 +128,7 @@ EXAMPLES = [
         {
             "use_tool": True,
             "action": "search_text_files",
-            "root": "~/lynx",
+            "root": str(PROJECT_ROOT),
             "query": "Qwen",
             "reason": "user asks to search inside project files",
         },

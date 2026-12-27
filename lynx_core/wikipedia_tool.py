@@ -13,9 +13,13 @@ from urllib.parse import quote
 
 import requests
 
+from lynx_core import __version__
+from lynx_core.model_http import check_cancelled
+from lynx_core.settings import load_settings
+
 
 USER_AGENT = (
-    "LynxLocalAssistant/0.1 "
+    f"LynxLocalAssistant/{__version__} "
     "(local personal AI assistant; contact: local-user)"
 )
 
@@ -49,11 +53,13 @@ def _search_title(query: str, language: str = "en") -> str | None:
         "srlimit": 1,
     }
 
+    check_cancelled()
+    timeout = load_settings().network_timeout
     response = requests.get(
         endpoint,
         params=params,
         headers=_headers(),
-        timeout=20,
+        timeout=(min(timeout, 3), timeout),
     )
     response.raise_for_status()
 
@@ -72,10 +78,12 @@ def _fetch_summary(title: str, language: str = "en") -> dict:
     encoded_title = quote(title.replace(" ", "_"), safe="")
     endpoint = f"https://{language}.wikipedia.org/api/rest_v1/page/summary/{encoded_title}"
 
+    check_cancelled()
+    timeout = load_settings().network_timeout
     response = requests.get(
         endpoint,
         headers=_headers(),
-        timeout=20,
+        timeout=(min(timeout, 3), timeout),
     )
     response.raise_for_status()
 

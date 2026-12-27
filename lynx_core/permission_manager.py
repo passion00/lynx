@@ -12,6 +12,8 @@ from pathlib import Path
 import threading
 import uuid
 
+from lynx_core.paths import DATA_DIR, PROJECT_ROOT
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,13 +51,10 @@ class PermissionManager:
         blocked_roots: tuple[Path, ...] | None = None,
     ) -> None:
         self.home_dir = (home_dir or Path.home()).resolve(strict=False)
-        self.playground_dir = (
-            playground_dir or self.home_dir / "lynx" / "playground"
-        ).resolve(strict=False)
-        self.audit_path = (
-            audit_path
-            or self.home_dir / "lynx" / "data" / "permission_audit.jsonl"
-        )
+        project = self.home_dir / "lynx" if home_dir is not None else PROJECT_ROOT
+        data = project / "data" if home_dir is not None else DATA_DIR
+        self.playground_dir = (playground_dir or project / "playground").resolve(strict=False)
+        self.audit_path = audit_path or data / "permission_audit.jsonl"
         self.blocked_roots = tuple(
             root.resolve(strict=False)
             for root in (
@@ -169,7 +168,7 @@ class PermissionManager:
             self._write_event(decision, event="decision")
             return replace(decision, audit_recorded=True)
         except OSError as error:
-            LOGGER.warning("Could not write Lynx permission audit event: %s", error)
+            LOGGER.warning("Could not write Lynx permission audit event (%s)", type(error).__name__)
             if kind is not PermissionKind.READ and allowed:
                 return replace(
                     decision,
@@ -191,7 +190,7 @@ class PermissionManager:
         try:
             self._write_event(decision, event="outcome", status=status, detail=detail)
         except OSError as error:
-            LOGGER.warning("Could not write Lynx permission outcome event: %s", error)
+            LOGGER.warning("Could not write Lynx permission outcome event (%s)", type(error).__name__)
 
     def _write_event(
         self,
@@ -207,9 +206,8 @@ class PermissionManager:
             "event": event,
             "permission": decision.kind.value,
             "operation": decision.operation,
-            "target": str(decision.resolved_target),
             "allowed": decision.allowed,
-            "reason": decision.reason,
+            "reason": decision.reason.split(":", 1)[0],
         }
         if status is not None:
             record["status"] = status

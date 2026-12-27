@@ -109,13 +109,12 @@ def main() -> None:
                     )
 
                     if summary:
-                        print("\nConversation summary saved:")
-                        print(summary)
+                        print("\nConversation summary saved.")
                     else:
                         print("No conversation content to summarize.")
 
                 except Exception as error:
-                    print(f"\nWarning: Could not summarize conversation: {error}")
+                    print(f"\nWarning: Could not summarize conversation ({type(error).__name__})")
 
                 print("Lynx controller stopped.")
                 break
@@ -178,7 +177,7 @@ def main() -> None:
             except ConnectionError:
                 print("\nError: Could not connect to the Lynx model server.")
             except Exception as error:
-                print(f"\nError: {error}")
+                print(f"\nError ({type(error).__name__})")
 
     finally:
         if db is not None and conversation_id is not None:

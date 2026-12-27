@@ -14,12 +14,13 @@ from pathlib import Path
 from typing import Callable, Protocol
 import wave
 
+from lynx_core.paths import DATA_DIR
 from lynx_core.text_normalization import normalize_display_text
 
 
 DEFAULT_MAX_SPEECH_CHARS = 4_000
 CODE_BLOCK_OMITTED = "Code block omitted."
-DEFAULT_VOICE_DIRECTORY = Path.home() / "lynx" / "data" / "voices"
+DEFAULT_VOICE_DIRECTORY = DATA_DIR / "voices"
 
 
 def find_installed_voice_models(

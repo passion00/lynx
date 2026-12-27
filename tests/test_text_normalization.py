@@ -14,7 +14,7 @@ class DisplayTextNormalizationTests(unittest.TestCase):
         self.assertEqual(normalize_display_text(text), text)
 
     def test_smart_apostrophes_and_quotes_become_compatible_ascii(self) -> None:
-        self.assertEqual(normalize_display_text("Orion’s Lynx"), "Orion's Lynx")
+        self.assertEqual(normalize_display_text("Nova’s Lynx"), "Nova's Lynx")
         self.assertEqual(normalize_display_text("‘quoted text’"), "'quoted text'")
         self.assertEqual(normalize_display_text("“quoted text”"), '"quoted text"')
         self.assertEqual(normalize_display_text("Lynxʼs"), "Lynx's")
