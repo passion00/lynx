@@ -158,10 +158,12 @@ _FILE_NOUN = re.compile(
 _FILE_VERB = re.compile(
     r"\b(read|show|browse|open|list|inspect|look|view|analy[zs]e|summari[zs]e|"
     r"check|explain|find|search|scan|save|export|write|create|contents?|inside|"
-    r"what(?:'s| is| are)? (?:files|in)|oku|ac|incele|goster|listele|ara|bul|"
+    r"what(?:'s| is| are)? (?:files|in|on|inside)|oku|ac|incele|goster|listele|ara|bul|"
     r"kaydet|olustur|yaz|ne var|ozetle)\b"
 )
-_FILE_PATH = re.compile(r"(?:^|\s)(?:~?/|\.\.?/)\S*|\b[\w-]+\.[a-z0-9]{1,10}\b")
+_LOCAL_PATH = re.compile(r"(?:^|[\s\"'])(?:~?/|\.\.?/)\S*")
+_FILE_NAME = re.compile(r"\b[\w-]+\.[a-z][a-z0-9]{0,9}\b")
+_ATTACHED = re.compile(r"\b(?:attached|attachments?|ekli|ekteki|yukledigim)\b")
 
 
 def likely_file_request(user_message: str) -> bool:
@@ -169,11 +171,11 @@ def likely_file_request(user_message: str) -> bool:
     text = fold(user_message.strip()).replace("’", "'")
     if not _FILE_VERB.search(text):
         return False
-    if _FILE_PATH.search(text):
+    if _LOCAL_PATH.search(text):
         return True
-    if text.startswith(("how do i ", "how can i ", "how to ", "what is a ")):
+    if text.startswith(("how do i ", "how can i ", "how to ", "what is a ", "what is an ")):
         return False
-    return bool(_FILE_NOUN.search(text))
+    return bool(_FILE_NOUN.search(text) or _FILE_NAME.search(text))
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -388,12 +390,12 @@ def run_autonomous_file_tool(
     user_message: str,
     *,
     permission_manager: PermissionManager | None = None,
+    has_attachments: bool = False,
 ) -> FileToolResult | None:
     """
     Run file tools autonomously.
 
-    Explicit command syntax is still honored first. If no explicit command is
-    detected, Lynx asks the local model whether a file tool should be used.
+    Explicit commands always work. Only route likely local file requests.
     """
 
     explicit_result = run_file_tool_from_message(
@@ -403,6 +405,12 @@ def run_autonomous_file_tool(
     if explicit_result is not None:
         return explicit_result
 
+    if (
+        has_attachments
+        and _ATTACHED.search(fold(user_message))
+        and not _LOCAL_PATH.search(user_message)
+    ):
+        return None
     if not likely_file_request(user_message):
         return None
     plan = decide_file_tool(user_message)

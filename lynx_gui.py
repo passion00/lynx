@@ -192,7 +192,11 @@ class ModelSettingsDialog(QDialog):
         self.max_response_tokens_input.setRange(0, 32768)
         self.max_response_tokens_input.setSingleStep(128)
         self.max_response_tokens_input.setValue(settings.max_response_tokens)
-        self.max_response_tokens_input.setSpecialValueText("Default / unlimited")
+        self.max_response_tokens_input.setSpecialValueText("Automatic")
+        self.max_response_tokens_input.setToolTip(
+            "Automatic reserves a quarter of the window, up to 2,048 tokens. "
+            "Generation may use all space left after the prompt."
+        )
 
         self.fact_extractor_tokens_input = QSpinBox()
         self.fact_extractor_tokens_input.setRange(32, 2048)
@@ -514,8 +518,10 @@ class SendMessageWorker(QObject):
                 )
             else:
                 wikipedia_context = "No Wikipedia article summary found."
-        elif not (self.attachment_paths and "attach" in self.user_message.casefold()):
-            tool = run_autonomous_file_tool(self.user_message)
+        else:
+            tool = run_autonomous_file_tool(
+                self.user_message, has_attachments=bool(self.attachment_paths)
+            )
         self.cancel.check()
         settings = self.settings
         recalled = ""

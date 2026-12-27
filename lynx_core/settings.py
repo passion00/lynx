@@ -36,7 +36,7 @@ class LynxSettings:
 
     # Chat completion settings
     temperature: float = 0.4
-    max_response_tokens: int = 0  # 0 means do not send max_tokens
+    max_response_tokens: int = 0  # Automatic, within the available context.
 
     # Internal helper model-call settings
     fact_extractor_max_tokens: int = 160

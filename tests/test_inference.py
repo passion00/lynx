@@ -166,6 +166,8 @@ class RoutingTests(unittest.TestCase):
                 "What is my cat called?",
                 "Tell me about your daily routine.",
                 "Can you explain rainbows?",
+                "Can you explain 3.14?",
+                "How do I read data.txt in Python?",
             ):
                 self.assertIsNone(run_autonomous_file_tool(prompt), prompt)
         route.assert_not_called()
@@ -177,6 +179,7 @@ class RoutingTests(unittest.TestCase):
             "Open my bashrc.",
             "Find files named lynx",
             "What's in my Downloads?",
+            "What’s on my desktop?",
             "Search my Lynx project for Qwen",
             "Masaüstündeki dosyaları listele",
             "Save a short note into playground",
@@ -215,3 +218,17 @@ class RoutingTests(unittest.TestCase):
                     run_autonomous_file_tool("Read note.txt", permission_manager=manager)
                 )
                 self.assertFalse((manager.playground_dir / "made.txt").exists())
+
+    def test_attached_file_needs_no_router_and_does_not_hide_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = PermissionManager(home_dir=root)
+            (root / "attached.txt").write_text("local content")
+            with patch("lynx_core.file_tool_router.decide_file_tool") as route:
+                for text in ("Read the attached file", "Ekteki dosyayı oku"):
+                    self.assertIsNone(run_autonomous_file_tool(text, has_attachments=True))
+                result = run_autonomous_file_tool(
+                    "read file: ~/attached.txt", has_attachments=True, permission_manager=manager
+                )
+                self.assertIn("local content", result.content)
+                route.assert_not_called()

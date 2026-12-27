@@ -13,9 +13,10 @@ Safety design:
 
 from __future__ import annotations
 
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
-import os
 
 from lynx_core.model_http import Cancelled, check_cancelled
 from lynx_core.permission_manager import (
@@ -107,6 +108,18 @@ def _safe_stat(path: Path):
         return None
 
 
+def _read_regular_file(path: Path, limit: int) -> bytes:
+    """Bound the actual read even if the file changes after the initial stat."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Only regular files are supported")
+        data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise OSError("File exceeds the size limit")
+        return data
+
+
 def read_text_file_content(
     path_text: str,
     *,
@@ -158,8 +171,8 @@ def read_text_file_content(
         )
 
     try:
-        data = path.read_bytes()
-    except Exception as error:
+        data = _read_regular_file(path, max_bytes)
+    except OSError as error:
         manager.record_outcome(decision, "failed", "read_failed")
         return TextFileReadResult(
             path=path,
@@ -252,6 +265,7 @@ def load_attachment_context(
     readable_results: list[TextFileReadResult] = []
 
     for file_path in file_paths:
+        check_cancelled()
         result = read_text_file_content(
             file_path,
             permission_manager=permission_manager,
@@ -473,8 +487,8 @@ def search_text_files(
                 continue
 
             try:
-                data = file_path.read_bytes()
-            except Exception:
+                data = _read_regular_file(file_path, MAX_TEXT_SEARCH_FILE_BYTES)
+            except OSError:
                 continue
 
             if b"\x00" in data[:4096]:
@@ -514,6 +528,34 @@ def search_text_files(
     ]), detail="completed")
 
 
+def _create_playground_file(root: Path, target: Path, content: str) -> None:
+    """Create relative to open directory handles. Never follow a replaced link."""
+    parts = target.relative_to(root).parts
+    if not parts or ".." in parts:
+        raise ValueError("Invalid playground filename")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open(root, flags)
+    try:
+        for part in parts[:-1]:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        check_cancelled()
+        fd = os.open(
+            parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=directory,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as output_file:
+            output_file.write(content)
+    finally:
+        os.close(directory)
+
+
 def write_playground_file(
     relative_path_text: str,
     content: str,
@@ -549,9 +591,7 @@ def write_playground_file(
         )
 
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("x", encoding="utf-8") as output_file:
-            output_file.write(content)
+        _create_playground_file(manager.playground_dir, target, content)
     except FileExistsError:
         return _finish(
             manager,
@@ -560,7 +600,7 @@ def write_playground_file(
             status="failed",
             detail="target_exists",
         )
-    except Exception as error:
+    except (OSError, ValueError) as error:
         return _finish(
             manager,
             decision,

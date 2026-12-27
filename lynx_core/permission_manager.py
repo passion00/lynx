@@ -53,7 +53,10 @@ class PermissionManager:
         self.home_dir = (home_dir or Path.home()).resolve(strict=False)
         project = self.home_dir / "lynx" if home_dir is not None else PROJECT_ROOT
         data = project / "data" if home_dir is not None else DATA_DIR
-        self.playground_dir = (playground_dir or project / "playground").resolve(strict=False)
+        # Keep the final component literal. A linked playground must not move
+        # the root of write authority somewhere else.
+        playground = playground_dir or project / "playground"
+        self.playground_dir = playground.parent.resolve(strict=False) / playground.name
         self.audit_path = audit_path or data / "permission_audit.jsonl"
         self.blocked_roots = tuple(
             root.resolve(strict=False)

@@ -216,6 +216,31 @@ class PermissionManagerTests(unittest.TestCase):
         self.assertIn("audit unavailable", write_result)
         self.assertFalse((self.playground / "denied.txt").exists())
 
+    def test_playground_root_cannot_be_redirected_before_initialization(self) -> None:
+        other = self.home / "other"
+        other.mkdir()
+        self.playground.parent.mkdir(parents=True, exist_ok=True)
+        self.playground.symlink_to(other, target_is_directory=True)
+        manager = PermissionManager(home_dir=self.home, playground_dir=self.playground)
+        write_playground_file("test.txt", "hello", permission_manager=manager)
+        self.assertFalse((other / "test.txt").exists())
+
+    def test_write_refuses_replaced_directory_after_permission_decision(self) -> None:
+        other = self.home / "other"
+        other.mkdir()
+        self.playground.mkdir(parents=True)
+        original = self.manager.check
+
+        def replace_after_check(*args):
+            decision = original(*args)
+            self.assertTrue(decision.allowed)
+            (self.playground / "notes").symlink_to(other, target_is_directory=True)
+            return decision
+
+        with patch.object(self.manager, "check", side_effect=replace_after_check):
+            write_playground_file("notes/new.txt", "hello", permission_manager=self.manager)
+        self.assertFalse((other / "new.txt").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
