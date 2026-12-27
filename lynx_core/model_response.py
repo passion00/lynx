@@ -1,78 +1,116 @@
-"""Parse and stream local llama.cpp chat responses."""
+"""Validate and incrementally parse local llama.cpp chat completions."""
 
 from __future__ import annotations
 
 import json
+import math
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Callable
+from time import monotonic
 
-import requests
-
-from lynx_core.model_http import CHAT_ROUTE, ModelError, request_json
+from lynx_core.model_http import (
+    CHAT_ROUTE,
+    Cancellation,
+    ModelError,
+    check_cancelled,
+    inference_scope,
+    open_response,
+    request_json,
+)
 from lynx_core.model_server import get_chat_url
 from lynx_core.settings import LynxSettings
 from lynx_core.text_normalization import normalize_display_text
-
-THINK_START = "<think>"
-THINK_END = "</think>"
 
 
 @dataclass(frozen=True)
 class ModelResponse:
     reasoning: str
     content: str
+    tokens_per_second: float | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+class DeltaBuffer:
+    """Emit the first chunk immediately, coalesce bursts before sending Qt signals."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self.emit = emit
+        self.parts: list[str] = []
+        self.last: float | None = None
+
+    def add(self, text: str) -> None:
+        self.parts.append(text)
+        if self.last is None or monotonic() - self.last >= 0.035:
+            self.flush()
+
+    def flush(self) -> None:
+        if self.parts:
+            self.emit("".join(self.parts))
+            self.parts.clear()
+            self.last = monotonic()
+
+
+class StreamingResponseParser:
+    """Scan only new text plus a possible partial delimiter, even on long streams."""
+
+    def __init__(self):
+        self._inside = False
+        self._pending = ""
+        self._reasoning: list[str] = []
+        self._content: list[str] = []
+
+    def feed(self, delta: dict) -> ModelResponse:
+        dedicated = delta.get("reasoning_content") or ""
+        content = delta.get("content") or ""
+        if not isinstance(dedicated, str) or not isinstance(content, str):
+            raise ModelError("Invalid content delta")
+        reasoning = [dedicated] if dedicated else []
+        visible = []
+        text = self._pending + content
+        self._pending = ""
+        offset = 0
+        while offset < len(text):
+            delimiter = "</think>" if self._inside else "<think>"
+            target = reasoning if self._inside else visible
+            match = re.compile(delimiter, re.IGNORECASE).search(text, offset)
+            if match:
+                target.append(text[offset : match.start()])
+                self._inside = not self._inside
+                offset = match.end()
+                continue
+            remainder = text[offset:]
+            # Hold back only suffixes which could become a think delimiter.
+            start = remainder.rfind("<", max(0, len(remainder) - len(delimiter) + 1))
+            if start >= 0 and delimiter.startswith(remainder[start:].lower()):
+                self._pending = remainder[start:]
+                remainder = remainder[:start]
+            target.append(remainder)
+            break
+        self._reasoning.extend(reasoning)
+        self._content.extend(visible)
+        return ModelResponse("".join(reasoning), "".join(visible))
+
+    def result(self, *, partial: bool = False) -> ModelResponse:
+        tail = "" if partial else self._pending
+        return ModelResponse(
+            "".join(self._reasoning) + (tail if self._inside else ""),
+            normalize_display_text("".join(self._content) + ("" if self._inside else tail)),
+        )
 
 
 def split_think_tags(text: str, *, partial: bool = False) -> ModelResponse:
-    """Separate actual think-tag content from final response text."""
-
-    remaining = str(text or "")
-    reasoning_parts: list[str] = []
-    content_parts: list[str] = []
-
-    while remaining:
-        start = remaining.find(THINK_START)
-        if start < 0:
-            if partial:
-                held = _partial_tag_suffix_length(remaining, THINK_START)
-                if held:
-                    content_parts.append(remaining[:-held])
-                    break
-            content_parts.append(remaining)
-            break
-
-        content_parts.append(remaining[:start])
-        reasoning_start = start + len(THINK_START)
-        end = remaining.find(THINK_END, reasoning_start)
-        if end < 0:
-            reasoning = remaining[reasoning_start:]
-            if partial:
-                held = _partial_tag_suffix_length(reasoning, THINK_END)
-                if held:
-                    reasoning = reasoning[:-held]
-            reasoning_parts.append(reasoning)
-            break
-        reasoning_parts.append(remaining[reasoning_start:end])
-        remaining = remaining[end + len(THINK_END) :]
-
-    return ModelResponse(
-        reasoning="".join(reasoning_parts),
-        content="".join(content_parts),
-    )
+    parser = StreamingResponseParser()
+    parser.feed({"content": text})
+    return parser.result(partial=partial)
 
 
 def parse_completed_message(message: dict) -> ModelResponse:
-    """Parse dedicated reasoning fields and think-tag fallback responses."""
-
-    dedicated_reasoning = str(message.get("reasoning_content") or "")
-    tagged = split_think_tags(str(message.get("content") or ""))
-    reasoning = dedicated_reasoning
-    if tagged.reasoning:
-        reasoning = reasoning + ("\n" if reasoning else "") + tagged.reasoning
-    return ModelResponse(
-        reasoning=reasoning,
-        content=normalize_display_text(tagged.content),
-    )
+    parser = StreamingResponseParser()
+    parser.feed(message)
+    return parser.result()
 
 
 def complete_chat(
@@ -82,7 +120,7 @@ def complete_chat(
     timeout: float | None = None,
     request_post: Callable | None = None,
 ) -> str:
-    """Validate helper replies and keep reasoning out of all persistent storage."""
+    """Keep reasoning out of helper output and all persistent storage."""
     if request_post:
         response = request_post(
             get_chat_url(settings), json=payload, timeout=timeout or settings.request_timeout
@@ -100,41 +138,18 @@ def complete_chat(
     return parse_completed_message(message).content.strip()
 
 
-class StreamingResponseParser:
-    """Accumulate streamed dedicated fields or split incremental think tags."""
-
-    def __init__(self):
-        self._dedicated_reasoning = ""
-        self._raw_content = ""
-        self._emitted_reasoning_length = 0
-        self._emitted_content_length = 0
-
-    def feed(self, delta: dict) -> ModelResponse:
-        dedicated_delta = str(delta.get("reasoning_content") or "")
-        content_delta = str(delta.get("content") or "")
-        self._dedicated_reasoning += dedicated_delta
-        self._raw_content += content_delta
-
-        tagged = split_think_tags(self._raw_content, partial=True)
-        reasoning = self._dedicated_reasoning
-        if tagged.reasoning:
-            reasoning = reasoning + ("\n" if reasoning else "") + tagged.reasoning
-
-        new_reasoning = reasoning[self._emitted_reasoning_length :]
-        new_content = tagged.content[self._emitted_content_length :]
-        self._emitted_reasoning_length = len(reasoning)
-        self._emitted_content_length = len(tagged.content)
-        return ModelResponse(reasoning=new_reasoning, content=new_content)
-
-    def result(self) -> ModelResponse:
-        tagged = split_think_tags(self._raw_content)
-        reasoning = self._dedicated_reasoning
-        if tagged.reasoning:
-            reasoning = reasoning + ("\n" if reasoning else "") + tagged.reasoning
-        return ModelResponse(
-            reasoning=reasoning,
-            content=normalize_display_text(tagged.content),
-        )
+@contextmanager
+def _stream_lines(settings: LynxSettings, payload: dict, post: Callable | None) -> Iterator:
+    if post:
+        with post(
+            get_chat_url(settings), json=payload, stream=True, timeout=settings.request_timeout
+        ) as response:
+            response.raise_for_status()
+            yield response.iter_lines()
+    else:
+        with open_response(settings, CHAT_ROUTE, payload) as response:
+            # HTTPResponse.readline handles both chunked and unchunked SSE.
+            yield iter(lambda: response.readline(1_048_577), b"")
 
 
 def stream_chat_completion(
@@ -144,52 +159,70 @@ def stream_chat_completion(
     on_reasoning_delta: Callable[[str], None] | None = None,
     on_content_delta: Callable[[str], None] | None = None,
     request_post: Callable | None = None,
+    cancel: Cancellation | None = None,
 ) -> ModelResponse:
-    """Stream one local llama.cpp response and route its actual output fields."""
-
     payload = {
         "model": settings.model_name,
         "messages": messages,
         "temperature": settings.temperature,
         "stream": True,
+        "stream_options": {"include_usage": True},
     }
     if settings.max_response_tokens > 0:
         payload["max_tokens"] = settings.max_response_tokens
-
-    post = request_post or requests.post
     parser = StreamingResponseParser()
-    with post(
-        get_chat_url(settings),
-        json=payload,
-        stream=True,
-        timeout=None,
-    ) as response:
-        response.raise_for_status()
-        for raw_line in response.iter_lines():
-            if isinstance(raw_line, bytes):
-                line = raw_line.decode("utf-8", errors="replace")
-            else:
-                line = str(raw_line)
-            if not line or not line.startswith("data: "):
+    done = False
+    speed = prompt = completion = None
+    total = 0
+    scope = inference_scope(cancel) if cancel else nullcontext()
+    with scope, _stream_lines(settings, payload, request_post) as lines:
+        for raw_line in lines:
+            check_cancelled()
+            total += len(raw_line)
+            if len(raw_line) > 1_048_576 or total > 64 * 1024 * 1024:
+                raise ModelError("Excessive model output")
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if not line.startswith("data:"):
                 continue
-            body = line[6:]
+            body = line[5:].strip()
             if body == "[DONE]":
+                done = True
                 break
             event = json.loads(body)
-            choices = event.get("choices") or []
-            if not choices:
+            if not isinstance(event, dict) or "error" in event:
+                raise ModelError("Invalid model event")
+            usage = event.get("usage") or {}
+            timings = event.get("timings") or {}
+            if isinstance(usage, dict):
+                if type(usage.get("prompt_tokens")) is int:
+                    prompt = usage["prompt_tokens"]
+                if type(usage.get("completion_tokens")) is int:
+                    completion = usage["completion_tokens"]
+            if isinstance(timings, dict):
+                value = timings.get("predicted_per_second")
+                if type(value) in (int, float) and value > 0 and math.isfinite(value):
+                    speed = float(value)
+            choices = event.get("choices")
+            if not choices and (usage or timings):
                 continue
-            parsed_delta = parser.feed(choices[0].get("delta") or {})
-            if parsed_delta.reasoning and on_reasoning_delta is not None:
-                on_reasoning_delta(parsed_delta.reasoning)
-            if parsed_delta.content and on_content_delta is not None:
-                on_content_delta(parsed_delta.content)
-    return parser.result()
-
-
-def _partial_tag_suffix_length(text: str, tag: str) -> int:
-    maximum = min(len(text), len(tag) - 1)
-    for length in range(maximum, 0, -1):
-        if text.endswith(tag[:length]):
-            return length
-    return 0
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ModelError("Missing model choice")
+            choice = choices[0]
+            delta = choice.get("delta", {})
+            if not isinstance(delta, dict):
+                raise ModelError("Invalid model delta")
+            parsed = parser.feed(delta)
+            if parsed.reasoning and on_reasoning_delta:
+                on_reasoning_delta(parsed.reasoning)
+            if parsed.content and on_content_delta:
+                on_content_delta(parsed.content)
+            reason = choice.get("finish_reason")
+            if reason and reason != "stop":
+                raise ModelError("Generation was cut short")
+            if reason == "stop":
+                done = True
+        check_cancelled()
+    result = parser.result()
+    if not done or not result.content.strip():
+        raise ModelError("Incomplete response")
+    return ModelResponse(result.reasoning, result.content, speed, prompt, completion)

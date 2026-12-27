@@ -6,8 +6,8 @@ import sys
 from contextlib import closing
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
+from PySide6.QtGui import QAction, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -46,7 +46,7 @@ from lynx_core.file_tools import load_attachment_context
 from lynx_core.inference import InferenceScheduler, may_contain_facts, trivial_message
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.model_http import Cancellation, Cancelled, inference_scope
-from lynx_core.model_response import ModelResponse, stream_chat_completion
+from lynx_core.model_response import DeltaBuffer, ModelResponse, stream_chat_completion
 from lynx_core.model_server import (
     start_llama_server,
     stop_llama_server,
@@ -93,6 +93,7 @@ def ask_model(
     messages: list[dict[str, str]],
     *,
     on_reasoning_delta=None,
+    on_content_delta=None,
     settings: LynxSettings | None = None,
 ) -> ModelResponse:
     """
@@ -103,6 +104,7 @@ def ask_model(
         messages,
         settings or load_settings(),
         on_reasoning_delta=on_reasoning_delta,
+        on_content_delta=on_content_delta,
     )
 
 
@@ -343,6 +345,7 @@ class StartServerWorker(QObject):
         self.restart = restart
         self.cancel = Cancellation()
 
+    @Slot()
     def run(self) -> None:
         try:
             with self.scheduler.foreground(self.cancel):
@@ -370,6 +373,7 @@ class SendMessageWorker(QObject):
     error = Signal(str)
     attachment_notice = Signal(str, bool)
     reasoning_update = Signal(str)
+    content_update = Signal(str)
 
     def __init__(
         self,
@@ -393,6 +397,7 @@ class SendMessageWorker(QObject):
         self.settings = settings or load_settings()
         self.cancel = Cancellation()
 
+    @Slot()
     def run(self) -> None:
         try:
             gate = (
@@ -406,11 +411,16 @@ class SendMessageWorker(QObject):
                 ) as db:
                     messages, tool = self._prepare(db)
                 self.cancel.check()
+                reasoning = DeltaBuffer(self.reasoning_update.emit)
+                content = DeltaBuffer(self.content_update.emit)
                 response = ask_model(
                     messages,
                     settings=self.settings,
-                    on_reasoning_delta=self.reasoning_update.emit,
+                    on_reasoning_delta=reasoning.add,
+                    on_content_delta=content.add,
                 )
+                reasoning.flush()
+                content.flush()
                 self.cancel.check()
                 answer = response if isinstance(response, str) else response.content
                 if not answer.strip():
@@ -503,6 +513,7 @@ class ShutdownWorker(QObject):
         self.tts = tts
         self.cancel = Cancellation()
 
+    @Slot()
     def run(self) -> None:
         try:
             self.scheduler.shutdown()
@@ -556,6 +567,9 @@ class LynxMainWindow(QMainWindow):
         self._turn: tuple[int, int, str] | None = None
         self._cancel: Cancellation | None = None
         self._completed_chats: set[int] = set()
+        self._stream_start: int | None = None
+        self._stream_end = 0
+        self._streamed: list[str] = []
         self._shutdown_started = False
         self._summarize_on_close = False
         self.shutting_down = False
@@ -607,6 +621,10 @@ class LynxMainWindow(QMainWindow):
         self.voice_toggle_button.setCheckable(True)
         self.voice_toggle_button.clicked.connect(self.toggle_voice)
 
+        self.stop_generation_button = QPushButton("Stop Generation")
+        self.stop_generation_button.setEnabled(False)
+        self.stop_generation_button.clicked.connect(self.stop_generation)
+
         self.stop_voice_button = QPushButton("Stop Voice")
         self.stop_voice_button.clicked.connect(self.stop_voice)
 
@@ -640,6 +658,7 @@ class LynxMainWindow(QMainWindow):
         conversation_widget.setLayout(conversation_layout)
 
         toolbar_layout = QVBoxLayout()
+        toolbar_layout.addWidget(self.stop_generation_button)
         toolbar_layout.addWidget(self.browse_button)
         toolbar_layout.addWidget(self.remove_attachment_button)
         toolbar_layout.addWidget(self.voice_toggle_button)
@@ -789,6 +808,7 @@ class LynxMainWindow(QMainWindow):
         self.voice_toggle_button.setText("Voice: Off")
         self.append_error_message(message)
 
+    @Slot(int)
     def _on_background_change(self, chat_id: int) -> None:
         if self.shutting_down:
             return
@@ -811,8 +831,13 @@ class LynxMainWindow(QMainWindow):
         thread.finished.connect(thread.deleteLater)
         thread.start()
 
+    @Slot()
     def _worker_stopped(self) -> None:
-        self._threads.pop(self.sender(), None)
+        thread = self.sender()
+        # finished() precedes deferred QObject destruction and native TLS cleanup.
+        # Keep the Python references alive until the worker really has exited.
+        thread.wait()
+        self._threads.pop(thread, None)
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
                 self.db.close()
@@ -868,7 +893,7 @@ class LynxMainWindow(QMainWindow):
         self.conversation_list.blockSignals(False)
 
     def start_new_conversation(self) -> None:
-        if self.shutting_down:
+        if self.shutting_down or self._turn:
             return
         conversation_id = self.db.start_conversation(title="New Conversation")
         self.load_conversation(conversation_id)
@@ -887,6 +912,8 @@ class LynxMainWindow(QMainWindow):
         *,
         clear_attachments: bool = True,
     ) -> None:
+        if self._turn or self.shutting_down:
+            return
         conversation = self.db.get_conversation(conversation_id)
         if conversation is None:
             self.append_error_message(
@@ -959,6 +986,7 @@ class LynxMainWindow(QMainWindow):
         self.selected_file_paths.clear()
         self.refresh_attachment_list()
 
+    @Slot(str, bool)
     def on_attachment_notice(self, message: str, is_error: bool) -> None:
         if is_error:
             self.append_error_message(f"Attachment: {message}")
@@ -987,6 +1015,7 @@ class LynxMainWindow(QMainWindow):
             StartServerWorker(self.scheduler), self.on_server_ready, self.on_server_error
         )
 
+    @Slot()
     def on_server_ready(self) -> None:
         self._cancel = None
         if self.shutting_down:
@@ -997,6 +1026,7 @@ class LynxMainWindow(QMainWindow):
         self.set_input_enabled(True)
         self.input_box.setFocus()
 
+    @Slot(str)
     def on_server_error(self, error: str) -> None:
         self._cancel = None
         if not self.shutting_down:
@@ -1041,12 +1071,67 @@ class LynxMainWindow(QMainWindow):
         )
         worker.attachment_notice.connect(self.on_attachment_notice)
         worker.reasoning_update.connect(self.on_reasoning_update)
+        worker.content_update.connect(self.on_content_update)
+        self.stop_generation_button.setEnabled(True)
         self._start_worker(worker, self.on_answer_ready, self.on_answer_error)
 
+    def stop_generation(self) -> None:
+        if self._cancel:
+            self.stop_generation_button.setEnabled(False)
+            self.status_label.setText("Stopping generation…")
+            self._cancel.cancel()
+
+    @Slot(str)
+    def on_content_update(self, text: str) -> None:
+        if (
+            not self._turn
+            or self._turn[0] != self.active_conversation_id
+            or self.shutting_down
+            or not text
+            or self._cancel.event.is_set()
+        ):
+            return
+        bar = self.chat_screen.verticalScrollBar()
+        follow = bar.maximum() - bar.value() < 8
+        if self._stream_start is None:
+            self.chat_screen.append("<b>Lynx:</b>")
+            cursor = QTextCursor(self.chat_screen.document())
+            cursor.movePosition(QTextCursor.MoveOperation.End)
+            cursor.insertText(" ", QTextCharFormat())
+            self._stream_start = self._stream_end = cursor.position()
+        cursor = QTextCursor(self.chat_screen.document())
+        cursor.setPosition(self._stream_end)
+        cursor.insertText(text, QTextCharFormat())
+        self._stream_end = cursor.position()
+        self._streamed.append(text)
+        if follow:
+            self.scroll_to_bottom()
+
+    def _finish_stream(self, answer: str | None = None) -> None:
+        if answer is not None:
+            if self._stream_start is None:
+                self.append_lynx_message(answer)
+            elif "".join(self._streamed) != answer:
+                # Normalize the completed Unicode string once. Replace only this
+                # span, leaving later tool notices and existing history untouched.
+                cursor = QTextCursor(self.chat_screen.document())
+                cursor.setPosition(self._stream_start)
+                cursor.setPosition(self._stream_end, QTextCursor.MoveMode.KeepAnchor)
+                cursor.insertText(answer, QTextCharFormat())
+        self._stream_start = None
+        self._streamed.clear()
+        self.stop_generation_button.setEnabled(False)
+
+    @Slot(str)
     def on_reasoning_update(self, reasoning_delta: str) -> None:
         """Append only model-emitted reasoning delivered through a Qt signal."""
 
-        if not reasoning_delta:
+        if (
+            not reasoning_delta
+            or self.shutting_down
+            or self._cancel
+            and self._cancel.event.is_set()
+        ):
             return
         cursor = self.thinking_panel.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
@@ -1055,6 +1140,7 @@ class LynxMainWindow(QMainWindow):
         scrollbar = self.thinking_panel.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
+    @Slot(str, int, str, str)
     def on_answer_ready(
         self,
         answer: str,
@@ -1092,7 +1178,7 @@ class LynxMainWindow(QMainWindow):
             self.clear_attachments()
             self.memory.add_assistant_message(answer)
             self.session_messages_for_summary.append({"role": "assistant", "content": answer})
-            self.append_lynx_message(answer)
+            self._finish_stream(answer)
             if self.voice_enabled and self.tts_service is not None:
                 try:
                     self.tts_service.speak(answer)
@@ -1105,12 +1191,19 @@ class LynxMainWindow(QMainWindow):
         self.input_box.setFocus()
         self.thinking_panel.clear()
 
+    @Slot(str)
     def on_answer_error(self, error: str) -> None:
+        if self._stream_start is not None:
+            error += " Partial text was not saved."
+        self._finish_stream()
         self._cancel = None
         self._turn = None
         self.thinking_panel.clear()
         if not self.shutting_down:
-            self.append_error_message(error)
+            if error.startswith("Generation stopped"):
+                self.append_system_message(error)
+            else:
+                self.append_error_message(error)
             self.status_label.setText("Ready.")
             self.set_input_enabled(True)
             self.input_box.setFocus()
@@ -1134,6 +1227,7 @@ class LynxMainWindow(QMainWindow):
         self._shutdown_started = True
         if self._summarize_on_close:
             self.status_label.setText("Summarizing the session…")
+            self.stop_generation_button.setEnabled(True)
         worker = ShutdownWorker(
             self.scheduler,
             self.active_conversation_id,
@@ -1142,6 +1236,7 @@ class LynxMainWindow(QMainWindow):
         )
         self._start_worker(worker, self.finish_shutdown, self.finish_shutdown)
 
+    @Slot()
     def finish_shutdown(self) -> None:
         self.status_label.setText("Closing Lynx…")
 
