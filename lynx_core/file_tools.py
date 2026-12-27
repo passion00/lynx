@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
+from lynx_core.model_http import Cancelled, check_cancelled
 from lynx_core.permission_manager import (
     PermissionDecision,
     PermissionKind,
@@ -141,7 +142,7 @@ def read_text_file_content(
         )
 
     stat_result = _safe_stat(path)
-    if stat_result is None:
+    if stat_result is None or not path.is_file():
         manager.record_outcome(decision, "failed", "stat_failed")
         return TextFileReadResult(path=path, error=f"Could not stat file: {path}")
 
@@ -377,6 +378,7 @@ def search_file_names(
     visited_dirs = 0
 
     for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+        check_cancelled()
         current_path = Path(current_root)
         visited_dirs += 1
         if visited_dirs > MAX_WALK_DIRS:
@@ -449,6 +451,7 @@ def search_text_files(
     scanned_files = 0
 
     for current_root, dirnames, filenames in os.walk(root, followlinks=False):
+        check_cancelled()
         current_path = Path(current_root)
         visited_dirs += 1
         if visited_dirs > MAX_WALK_DIRS:
@@ -461,8 +464,9 @@ def search_text_files(
         ]
 
         for filename in filenames:
+            check_cancelled()
             file_path = current_path / filename
-            if not manager.is_read_path_permitted(file_path):
+            if not manager.is_read_path_permitted(file_path) or not file_path.is_file():
                 continue
             stat_result = _safe_stat(file_path)
             if stat_result is None or stat_result.st_size > MAX_TEXT_SEARCH_FILE_BYTES:
@@ -655,6 +659,8 @@ def run_file_tool_from_message(
                 write_playground_file(filename, content.strip(), permission_manager=permission_manager),
             )
 
+    except Cancelled:
+        raise
     except Exception as error:
         return FileToolResult("File tool error", str(error), is_error=True)
 

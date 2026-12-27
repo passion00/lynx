@@ -29,6 +29,9 @@ class LynxSettings:
     gpu_layers: int = 0
     host: str = "127.0.0.1"
     port: int = 8081
+    request_timeout: int = 120
+    startup_timeout: int = 120
+    network_timeout: int = 10
 
     # Chat completion settings
     temperature: float = 0.4
@@ -70,6 +73,9 @@ class LynxSettings:
         self.context_size = clamp_int(self.context_size, 512, 131072, 4096)
         self.gpu_layers = clamp_int(self.gpu_layers, 0, 999, 0)
         self.port = clamp_int(self.port, 1, 65535, 8081)
+        self.request_timeout = clamp_int(self.request_timeout, 5, 600, 120)
+        self.startup_timeout = clamp_int(self.startup_timeout, 5, 600, 120)
+        self.network_timeout = clamp_int(self.network_timeout, 1, 60, 10)
 
         self.temperature = clamp_float(self.temperature, 0.0, 2.0, 0.4)
         self.max_response_tokens = clamp_int(self.max_response_tokens, 0, 32768, 0)

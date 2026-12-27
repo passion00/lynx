@@ -1,36 +1,17 @@
-"""
-lynx_gui.py
+"""Lynx desktop application. Keep slow work off the Qt event thread."""
 
-Minimal desktop GUI for Lynx.
-
-This file is intentionally separate from lynx.py.
-It provides a simple PySide6 desktop interface with:
-- scrolling message screen
-- input box
-- Send button
-- Kill button
-
-It uses existing lynx_core modules:
-- model_server.py
-- active_memory.py
-- database.py
-- memory_retriever.py
-- conversation_summarizer.py
-- wikipedia_tool.py
-- fact_extractor.py
-- file_tools.py
-"""
-
-from pathlib import Path
+import logging
+import sqlite3
 import sys
+from contextlib import closing
+from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Qt, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QTabWidget,
-    QMessageBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -42,46 +23,50 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMessageBox,
     QPushButton,
-    QComboBox,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from lynx_core.active_memory import ActiveMemory
-from lynx_core.database import LynxDatabase
+from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
 from lynx_core.conversation_titles import (
     fallback_conversation_title,
     generate_semantic_title,
 )
-from lynx_core.memory_retriever import retrieve_relevant_context
-from lynx_core.conversation_summarizer import summarize_and_store_current_conversation
+from lynx_core.database import LynxDatabase
 from lynx_core.fact_extractor import extract_and_store_facts
-from lynx_core.semantic_memory import LocalEmbeddings, validate_endpoint
-from lynx_core.settings import LynxSettings, load_settings, save_settings, server_restart_required
+from lynx_core.file_tool_router import run_autonomous_file_tool
+from lynx_core.file_tools import load_attachment_context
+from lynx_core.inference import InferenceScheduler, may_contain_facts, trivial_message
+from lynx_core.memory_retriever import retrieve_relevant_context
+from lynx_core.model_http import Cancellation, Cancelled, inference_scope
+from lynx_core.model_response import ModelResponse, stream_chat_completion
 from lynx_core.model_server import (
     start_llama_server,
     stop_llama_server,
 )
-from lynx_core.model_response import ModelResponse, stream_chat_completion
+from lynx_core.semantic_memory import LocalEmbeddings, validate_endpoint
+from lynx_core.settings import (
+    LynxSettings,
+    load_settings,
+    save_settings,
+    server_restart_required,
+)
+from lynx_core.text_normalization import normalize_display_text
+from lynx_core.text_to_speech import TextToSpeechService, find_installed_voice_models
 from lynx_core.wikipedia_tool import (
     extract_wikipedia_query,
     format_wikipedia_context,
     lookup_wikipedia_summary,
 )
-from lynx_core.file_tool_router import run_autonomous_file_tool
-from lynx_core.file_tools import load_attachment_context
-from lynx_core.text_to_speech import TextToSpeechService, find_installed_voice_models
-from lynx_core.text_normalization import normalize_display_text
 
-
-SYSTEM_PROMPT = (
-    "You are Lynx, a local AI assistant. "
-    "Answer clearly, directly, and helpfully."
-)
+SYSTEM_PROMPT = "You are Lynx, a local AI assistant. Answer clearly, directly, and helpfully."
 
 ATTACHMENT_MAX_FILES = 10
 ACTIVE_MEMORY_MAX_MESSAGES = 30
@@ -108,16 +93,15 @@ def ask_model(
     messages: list[dict[str, str]],
     *,
     on_reasoning_delta=None,
+    settings: LynxSettings | None = None,
 ) -> ModelResponse:
     """
     Send messages to the local llama.cpp server and return Lynx's answer.
     """
 
-    settings = load_settings()
-
     return stream_chat_completion(
         messages,
-        settings,
+        settings or load_settings(),
         on_reasoning_delta=on_reasoning_delta,
     )
 
@@ -305,8 +289,7 @@ class ModelSettingsDialog(QDialog):
         form_layout.addRow("Port:", self.port_input)
 
         self.buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Ok
-            | QDialogButtonBox.StandardButton.Cancel
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
@@ -350,55 +333,38 @@ class ModelSettingsDialog(QDialog):
         return settings
 
 
-class RestartServerWorker(QObject):
-    """Stops and starts llama-server after model/server settings change."""
-
-    finished = Signal()
-    error = Signal(str)
-
-    def run(self) -> None:
-        try:
-            stop_llama_server()
-            start_llama_server()
-            self.finished.emit()
-        except Exception as error:
-            self.error.emit(str(error))
-
-
 class StartServerWorker(QObject):
-    """
-    Starts llama-server in a background thread so the GUI does not freeze.
-    """
-
     finished = Signal()
     error = Signal(str)
 
+    def __init__(self, scheduler: InferenceScheduler, *, restart: bool = False):
+        super().__init__()
+        self.scheduler = scheduler
+        self.restart = restart
+        self.cancel = Cancellation()
+
     def run(self) -> None:
         try:
-            start_llama_server()
+            with self.scheduler.foreground(self.cancel):
+                if self.restart:
+                    stop_llama_server()
+                start_llama_server()
             self.finished.emit()
         except Exception as error:
-            self.error.emit(str(error))
+            self.error.emit(
+                f"Model startup failed ({type(error).__name__}). Check Settings and retry."
+            )
 
 
 class TtsEventBridge(QObject):
-    """Deliver background TTS failures safely to the Qt GUI thread."""
+    """Deliver background notifications safely to the Qt GUI thread."""
 
     error = Signal(str)
+    memory_changed = Signal(int)
 
 
 class SendMessageWorker(QObject):
-    """
-    Handles one user message in a background thread.
-
-    Order of operations:
-    1. Extract durable facts from the latest user message and save them.
-    2. Retrieve relevant memory, checking facts first.
-    3. Let the autonomous file-tool router decide whether filesystem inspection is needed.
-    4. Read selected attachments as temporary context.
-    5. Fetch Wikipedia context if explicitly requested.
-    6. Ask the model for the assistant response.
-    """
+    """One foreground turn. Title and extraction work starts after the GUI saves it."""
 
     finished = Signal(str, int, str, str)
     error = Signal(str)
@@ -413,6 +379,8 @@ class SendMessageWorker(QObject):
         current_message_id: int | None,
         attachment_paths: list[str] | None = None,
         should_generate_title: bool = False,
+        scheduler: InferenceScheduler | None = None,
+        settings: LynxSettings | None = None,
     ):
         super().__init__()
         self.user_message = user_message
@@ -421,152 +389,147 @@ class SendMessageWorker(QObject):
         self.current_message_id = current_message_id
         self.attachment_paths = list(attachment_paths or [])
         self.should_generate_title = should_generate_title
+        self.scheduler = scheduler
+        self.settings = settings or load_settings()
+        self.cancel = Cancellation()
 
     def run(self) -> None:
         try:
-            # Use a separate SQLite connection in this worker thread.
-            db = LynxDatabase()
-
-            extracted_facts = extract_and_store_facts(
-                db=db,
-                user_message=self.user_message,
-                conversation_id=self.conversation_id,
-                source_message_id=self.current_message_id,
+            gate = (
+                self.scheduler.foreground(self.cancel)
+                if self.scheduler
+                else inference_scope(self.cancel)
+            )
+            with gate:
+                with closing(
+                    LynxDatabase(self.scheduler.db_path if self.scheduler else None)
+                ) as db:
+                    messages, tool = self._prepare(db)
+                self.cancel.check()
+                response = ask_model(
+                    messages,
+                    settings=self.settings,
+                    on_reasoning_delta=self.reasoning_update.emit,
+                )
+                self.cancel.check()
+                answer = response if isinstance(response, str) else response.content
+                if not answer.strip():
+                    raise ValueError("Empty answer")
+                title = (
+                    fallback_conversation_title(self.active_messages)
+                    if self.should_generate_title
+                    else ""
+                )
+            self.finished.emit(answer, 0, tool, title)
+        except Cancelled:
+            self.error.emit("Generation stopped.")
+        except Exception as error:
+            self.error.emit(
+                f"Could not generate an answer ({type(error).__name__}). Please retry."
             )
 
-            file_context = ""
-            file_tool_title = ""
-            file_tool_result = run_autonomous_file_tool(self.user_message)
-            if file_tool_result is not None:
-                file_tool_title = file_tool_result.title
-                file_context = file_tool_result.content
-
-            attachment_result = load_attachment_context(self.attachment_paths)
-            for message in attachment_result.errors:
-                self.attachment_notice.emit(message, True)
-            for message in attachment_result.warnings:
-                self.attachment_notice.emit(message, False)
-
-            wikipedia_context = ""
-            wikipedia_query = extract_wikipedia_query(self.user_message)
-
-            if wikipedia_query:
-                wikipedia_result = lookup_wikipedia_summary(wikipedia_query)
-
-                if wikipedia_result is None:
-                    wikipedia_context = (
-                        f"No Wikipedia article summary was found for: {wikipedia_query}"
-                    )
-                else:
-                    wikipedia_context = format_wikipedia_context(wikipedia_result)
-
-                    db.save_web_source(
-                        source_type="wikipedia",
-                        title=wikipedia_result.title,
-                        url=wikipedia_result.url,
-                        query=wikipedia_result.query,
-                        summary=wikipedia_result.summary,
-                        conversation_id=self.conversation_id,
-                    )
-
-            settings = load_settings()
-            recalled_context = retrieve_relevant_context(
+    def _prepare(self, db: LynxDatabase) -> tuple[list[dict], str]:
+        history_ids: set[int] = set()
+        if self.scheduler:
+            # Re-read after preempting the previous extraction. A correction may
+            # have just made older parts of this visible transcript ineligible.
+            history = db.recent_history(self.conversation_id)
+            history_ids = {message["id"] for message in history}
+            self.active_messages = build_active_memory_from_history(history).get_messages()
+        attachments = load_attachment_context(self.attachment_paths)
+        for message in attachments.errors:
+            self.attachment_notice.emit(message, True)
+        for message in attachments.warnings:
+            self.attachment_notice.emit(message, False)
+        if attachments.errors:
+            raise ValueError("Attachment could not be included")
+        self.cancel.check()
+        wikipedia_context = ""
+        tool = None
+        query = extract_wikipedia_query(self.user_message)
+        if query:
+            result = lookup_wikipedia_summary(query)
+            if result:
+                wikipedia_context = format_wikipedia_context(result)
+                db.save_web_source(
+                    source_type="wikipedia",
+                    title=result.title,
+                    url=result.url,
+                    query=result.query,
+                    summary=result.summary,
+                    conversation_id=self.conversation_id,
+                )
+            else:
+                wikipedia_context = "No Wikipedia article summary found."
+        elif not (self.attachment_paths and "attach" in self.user_message.casefold()):
+            tool = run_autonomous_file_tool(self.user_message)
+        self.cancel.check()
+        settings = self.settings
+        recalled = ""
+        if not trivial_message(self.user_message):
+            recalled = retrieve_relevant_context(
                 db=db,
                 user_message=self.user_message,
                 summary_limit=30,
                 top_k=settings.memory_top_k,
                 semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
                 current_message_id=self.current_message_id,
+                exclude_message_ids=history_ids,
             )
-
-            db.close()
-
-            messages_for_model = build_messages_for_model(
-                active_messages=self.active_messages,
-                recalled_context=recalled_context,
-                wikipedia_context=wikipedia_context,
-                file_context=file_context,
-                attachment_context=attachment_result.context,
-            )
-
-            reasoning_buffer: list[str] = []
-
-            def handle_reasoning_delta(delta: str) -> None:
-                reasoning_buffer.append(delta)
-                buffered = "".join(reasoning_buffer)
-                if len(buffered) >= 32 or "\n" in buffered:
-                    reasoning_buffer.clear()
-                    self.reasoning_update.emit(buffered)
-
-            model_response = ask_model(
-                messages_for_model,
-                on_reasoning_delta=handle_reasoning_delta,
-            )
-            if reasoning_buffer:
-                self.reasoning_update.emit("".join(reasoning_buffer))
-
-            # Retain compatibility with tests/extensions that replace ask_model.
-            if isinstance(model_response, str):
-                answer = model_response
-            else:
-                answer = model_response.content
-            generated_title = ""
-            if self.should_generate_title:
-                title_messages = list(self.active_messages) + [
-                    {"role": "assistant", "content": answer}
-                ]
-                try:
-                    generated_title = generate_semantic_title(title_messages).title
-                except Exception:
-                    # Title generation is optional and must never discard an answer.
-                    generated_title = fallback_conversation_title(title_messages)
-            self.finished.emit(
-                answer,
-                len(extracted_facts),
-                file_tool_title,
-                generated_title,
-            )
-
-        except Exception as error:
-            self.error.emit(str(error))
+        return build_messages_for_model(
+            active_messages=self.active_messages,
+            recalled_context=recalled,
+            wikipedia_context=wikipedia_context,
+            file_context=tool.content if tool else "",
+            attachment_context=attachments.context,
+        ), tool.title if tool else ""
 
 
 class ShutdownWorker(QObject):
-    """
-    Summarizes the current session before shutdown.
-    """
-
-    finished = Signal(str)
+    finished = Signal()
     error = Signal(str)
 
     def __init__(
         self,
+        scheduler: InferenceScheduler,
         conversation_id: int,
-        session_messages_for_summary: list[dict[str, str]],
+        summarize: bool,
+        tts: TextToSpeechService | None,
     ):
         super().__init__()
+        self.scheduler = scheduler
         self.conversation_id = conversation_id
-        self.session_messages_for_summary = session_messages_for_summary
+        self.summarize = summarize
+        self.tts = tts
+        self.cancel = Cancellation()
 
     def run(self) -> None:
         try:
-            # Use a separate SQLite connection in this worker thread.
-            db = LynxDatabase()
-
-            summary = summarize_and_store_current_conversation(
-                db=db,
-                conversation_id=self.conversation_id,
-                active_messages=self.session_messages_for_summary,
-                max_summary_tokens=250,
-            )
-
-            db.end_conversation(self.conversation_id)
-            db.close()
-
-            self.finished.emit(summary)
-
+            self.scheduler.shutdown()
+            if self.tts:
+                self.tts.shutdown()
+            with closing(LynxDatabase(self.scheduler.db_path)) as db:
+                try:
+                    if self.summarize:
+                        with inference_scope(self.cancel):
+                            summarize_and_store_current_conversation(
+                                db=db,
+                                conversation_id=self.conversation_id,
+                                max_summary_tokens=250,
+                            )
+                finally:
+                    db.end_conversation(self.conversation_id)
+        except (Cancelled, OSError, ValueError):
+            pass
         except Exception as error:
-            self.error.emit(str(error))
+            logging.getLogger(__name__).warning(
+                "Shutdown summary failed (%s)", type(error).__name__
+            )
+        finally:
+            try:
+                stop_llama_server()
+            finally:
+                self.finished.emit()
 
 
 class LynxMainWindow(QMainWindow):
@@ -583,21 +546,30 @@ class LynxMainWindow(QMainWindow):
         if recent_conversations:
             self.active_conversation_id = int(recent_conversations[0]["id"])
         else:
-            self.active_conversation_id = self.db.start_conversation(
-                title="New Conversation"
-            )
+            self.active_conversation_id = self.db.start_conversation(title="New Conversation")
 
         self.memory = build_active_memory_from_history([])
         # This transcript is used only for shutdown summary.
         self.session_messages_for_summary: list[dict[str, str]] = []
 
-        self.worker_thread: QThread | None = None
-        self.worker: QObject | None = None
+        self._threads: dict[QThread, QObject] = {}
+        self._turn: tuple[int, int, str] | None = None
+        self._cancel: Cancellation | None = None
+        self._completed_chats: set[int] = set()
+        self._shutdown_started = False
+        self._summarize_on_close = False
         self.shutting_down = False
         self.selected_file_paths: list[str] = []
         self.voice_enabled = False
         self.tts_events = TtsEventBridge()
         self.tts_events.error.connect(self.on_tts_error)
+        self.tts_events.memory_changed.connect(self._on_background_change)
+        self.scheduler = InferenceScheduler(
+            self.db.db_path,
+            on_changed=self.tts_events.memory_changed.emit,
+            extract=extract_and_store_facts,
+            title=generate_semantic_title,
+        )
         self.tts_service: TextToSpeechService | None = None
 
         self.chat_screen = QTextEdit()
@@ -612,8 +584,7 @@ class LynxMainWindow(QMainWindow):
             "Actual model reasoning appears here when the model exposes it."
         )
         self.thinking_panel.setStyleSheet(
-            "QTextEdit { background: #20242b; color: #d9dde5; "
-            "border: 1px solid #555; }"
+            "QTextEdit { background: #20242b; color: #d9dde5; border: 1px solid #555; }"
         )
 
         self.new_chat_button = QPushButton("+ New Chat")
@@ -738,7 +709,7 @@ class LynxMainWindow(QMainWindow):
         )
 
     def open_model_settings_dialog(self) -> None:
-        if self.shutting_down:
+        if self.shutting_down or self._cancel:
             return
 
         old_settings = load_settings()
@@ -758,7 +729,9 @@ class LynxMainWindow(QMainWindow):
             )
             self.restart_server_in_background()
         else:
-            self.append_system_message("Settings saved. New chat settings will apply to the next answer.")
+            self.append_system_message(
+                "Settings saved. New chat settings will apply to the next answer."
+            )
 
     def configure_tts(
         self,
@@ -784,9 +757,7 @@ class LynxMainWindow(QMainWindow):
                     self.append_system_message(f"Voice unavailable: {error}.")
         self.voice_toggle_button.blockSignals(True)
         self.voice_toggle_button.setChecked(self.voice_enabled)
-        self.voice_toggle_button.setText(
-            "Voice: On" if self.voice_enabled else "Voice: Off"
-        )
+        self.voice_toggle_button.setText("Voice: On" if self.voice_enabled else "Voice: Off")
         self.voice_toggle_button.blockSignals(False)
 
     def toggle_voice(self, enabled: bool) -> None:
@@ -818,36 +789,45 @@ class LynxMainWindow(QMainWindow):
         self.voice_toggle_button.setText("Voice: Off")
         self.append_error_message(message)
 
+    def _on_background_change(self, chat_id: int) -> None:
+        if self.shutting_down:
+            return
+        self.refresh_conversation_sidebar()
+        if chat_id == self.active_conversation_id and not self._turn:
+            self.memory = build_active_memory_from_history(self.db.recent_history(chat_id))
+
+    def _start_worker(self, worker: QObject, success, error) -> None:
+        thread = QThread(self)
+        self._threads[thread] = worker
+        self._cancel = worker.cancel
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(success)
+        worker.error.connect(error)
+        worker.finished.connect(thread.quit)
+        worker.error.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._worker_stopped)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _worker_stopped(self) -> None:
+        self._threads.pop(self.sender(), None)
+        if self.shutting_down and not self._threads:
+            if self._shutdown_started:
+                self.db.close()
+                QApplication.quit()
+            else:
+                self._start_shutdown()
+
     def restart_server_in_background(self) -> None:
         self.set_input_enabled(False)
-        self.status_label.setText("Restarting Lynx model server...")
-
-        self.worker_thread = QThread()
-        self.worker = RestartServerWorker()
-        self.worker.moveToThread(self.worker_thread)
-
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self.on_server_restarted)
-        self.worker.error.connect(self.on_server_restart_error)
-
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker.error.connect(self.worker_thread.quit)
-
-        self.worker_thread.finished.connect(self.worker.deleteLater)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
-
-        self.worker_thread.start()
-
-    def on_server_restarted(self) -> None:
-        self.status_label.setText("Lynx model server restarted.")
-        self.append_system_message("Model server restarted with the saved settings.")
-        self.set_input_enabled(True)
-        self.input_box.setFocus()
-
-    def on_server_restart_error(self, error: str) -> None:
-        self.status_label.setText("Failed to restart Lynx model server.")
-        self.append_error_message(error)
-        self.set_input_enabled(False)
+        self.status_label.setText("Restarting local server…")
+        self._start_worker(
+            StartServerWorker(self.scheduler, restart=True),
+            self.on_server_ready,
+            self.on_server_error,
+        )
 
     def append_system_message(self, text: str) -> None:
         self.chat_screen.append(f"<b>System:</b> {self.escape_html(text)}")
@@ -858,9 +838,7 @@ class LynxMainWindow(QMainWindow):
         self.scroll_to_bottom()
 
     def append_lynx_message(self, text: str) -> None:
-        safe_text = self.escape_html(normalize_display_text(text)).replace(
-            "\n", "<br>"
-        )
+        safe_text = self.escape_html(normalize_display_text(text)).replace("\n", "<br>")
         self.chat_screen.append(f"<b>Lynx:</b> {safe_text}")
         self.scroll_to_bottom()
 
@@ -918,17 +896,14 @@ class LynxMainWindow(QMainWindow):
 
         messages = self.db.get_conversation_messages(conversation_id)
         visible_messages = [
-            message
-            for message in messages
-            if message.get("role") in {"user", "assistant"}
+            message for message in messages if message.get("role") in {"user", "assistant"}
         ]
 
         self.active_conversation_id = conversation_id
         recallable = [message for message in visible_messages if message["recall_allowed"]]
         self.memory = build_active_memory_from_history(recallable)
         self.session_messages_for_summary = [
-            {"role": message["role"], "content": message["content"]}
-            for message in recallable
+            {"role": message["role"], "content": message["content"]} for message in recallable
         ]
         self.chat_screen.clear()
         self.thinking_panel.clear()
@@ -952,9 +927,7 @@ class LynxMainWindow(QMainWindow):
             return
 
         available_slots = ATTACHMENT_MAX_FILES - len(self.selected_file_paths)
-        new_paths = [
-            path for path in file_paths if path not in self.selected_file_paths
-        ]
+        new_paths = [path for path in file_paths if path not in self.selected_file_paths]
         accepted_paths = new_paths[:available_slots]
         self.selected_file_paths.extend(accepted_paths)
         self.refresh_attachment_list()
@@ -1007,109 +980,68 @@ class LynxMainWindow(QMainWindow):
 
     @staticmethod
     def escape_html(text: str) -> str:
-        return (
-            text.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        )
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     def start_server_in_background(self) -> None:
-        self.worker_thread = QThread()
-        self.worker = StartServerWorker()
-        self.worker.moveToThread(self.worker_thread)
-
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self.on_server_ready)
-        self.worker.error.connect(self.on_server_error)
-
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker.error.connect(self.worker_thread.quit)
-
-        self.worker_thread.finished.connect(self.worker.deleteLater)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
-
-        self.worker_thread.start()
+        self._start_worker(
+            StartServerWorker(self.scheduler), self.on_server_ready, self.on_server_error
+        )
 
     def on_server_ready(self) -> None:
+        self._cancel = None
+        if self.shutting_down:
+            return
+        self.scheduler.wake()
         self.status_label.setText("Lynx model server is ready.")
         self.append_system_message("Lynx is ready.")
         self.set_input_enabled(True)
         self.input_box.setFocus()
 
     def on_server_error(self, error: str) -> None:
-        self.status_label.setText("Failed to start Lynx model server.")
-        self.append_error_message(error)
-        self.set_input_enabled(False)
+        self._cancel = None
+        if not self.shutting_down:
+            self.status_label.setText("Model unavailable.")
+            self.append_error_message(error)
+            self.set_input_enabled(True)
 
     def send_message(self) -> None:
-        if self.shutting_down:
+        if self.shutting_down or self._turn or self._cancel:
             return
-
-        user_message = self.input_box.text().strip()
-
-        if not user_message:
+        text = self.input_box.text().strip()
+        if not text:
             return
-
+        chat = self.active_conversation_id
+        try:
+            message_id = self.db.save_message(chat, "user", text)
+        except sqlite3.Error:
+            self.append_error_message("Could not store this message. Check database access.")
+            return
+        self._turn = (chat, message_id, text)
         self.thinking_panel.clear()
         self.input_box.clear()
         self.set_input_enabled(False)
-        self.status_label.setText("Lynx is extracting facts, checking tools, and thinking...")
-
-        self.append_user_message(user_message)
-
-        self.memory.add_user_message(user_message)
-        self.session_messages_for_summary.append(
-            {
-                "role": "user",
-                "content": user_message,
-            }
-        )
-
-        user_message_id: int | None = None
-
-        try:
-            user_message_id = self.db.save_message(
-                self.active_conversation_id,
-                "user",
-                user_message,
-            )
-        except Exception as error:
-            self.append_error_message(f"Could not save user message: {error}")
-
-        if user_message_id is not None:
-            self.refresh_conversation_sidebar()
-
-        active_messages = self.memory.get_messages()
-        conversation = self.db.get_conversation(self.active_conversation_id) or {}
-        should_generate_title = (
-            conversation.get("title") == "New Conversation"
-            and conversation.get("title_source", "automatic") != "manual"
-        )
-
-        self.worker_thread = QThread()
-        self.worker = SendMessageWorker(
-            user_message=user_message,
-            active_messages=active_messages,
-            conversation_id=self.active_conversation_id,
-            current_message_id=user_message_id,
+        self.status_label.setText("Generating…")
+        self.append_user_message(text)
+        self.memory.add_user_message(text)
+        self.session_messages_for_summary.append({"role": "user", "content": text})
+        self.refresh_conversation_sidebar()
+        conversation = self.db.get_conversation(chat) or {}
+        worker = SendMessageWorker(
+            user_message=text,
+            active_messages=self.memory.get_messages(),
+            conversation_id=chat,
+            current_message_id=message_id,
             attachment_paths=self.selected_file_paths,
-            should_generate_title=should_generate_title,
+            should_generate_title=(
+                conversation.get("title") == "New Conversation"
+                and conversation.get("title_source") != "manual"
+            ),
+            scheduler=self.scheduler,
+            settings=load_settings(),
         )
-        self.worker.moveToThread(self.worker_thread)
-
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self.on_answer_ready)
-        self.worker.error.connect(self.on_answer_error)
-        self.worker.attachment_notice.connect(self.on_attachment_notice)
-        self.worker.reasoning_update.connect(self.on_reasoning_update)
-
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker.error.connect(self.worker_thread.quit)
-
-        self.worker_thread.finished.connect(self.worker.deleteLater)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
-
-        self.worker_thread.start()
+        worker.attachment_notice.connect(self.on_attachment_notice)
+        worker.reasoning_update.connect(self.on_reasoning_update)
+        self._start_worker(worker, self.on_answer_ready, self.on_answer_error)
 
     def on_reasoning_update(self, reasoning_delta: str) -> None:
         """Append only model-emitted reasoning delivered through a Qt signal."""
@@ -1130,138 +1062,92 @@ class LynxMainWindow(QMainWindow):
         file_tool_title: str = "",
         generated_title: str = "",
     ) -> None:
+        if self.shutting_down or self._cancel and self._cancel.event.is_set():
+            self.on_answer_error("Generation stopped.")
+            return
         answer = normalize_display_text(answer)
-        self.clear_attachments()
-        self.memory.add_assistant_message(answer)
-        self.session_messages_for_summary.append(
-            {
-                "role": "assistant",
-                "content": answer,
-            }
+        chat, message_id, text = self._turn or (self.active_conversation_id, None, "")
+        self._turn = None
+        self._cancel = None
+        extract = bool(
+            message_id
+            and may_contain_facts(text)
+            and not file_tool_title
+            and not extract_wikipedia_query(text)
         )
-
-        assistant_message_saved = False
+        title = bool(message_id and generated_title and not trivial_message(text))
         try:
-            self.db.save_message(self.active_conversation_id, "assistant", answer)
-            assistant_message_saved = True
-        except Exception as error:
-            self.append_error_message(f"Could not save assistant message: {error}")
-
-        if assistant_message_saved and generated_title:
-            try:
-                self.db.update_conversation_title(
-                    self.active_conversation_id,
-                    generated_title,
-                    title_source="automatic",
-                )
-            except Exception as error:
-                self.append_error_message(
-                    f"Could not update conversation title: {error}"
-                )
-        self.refresh_conversation_sidebar()
-
-        self.append_lynx_message(answer)
-
-        if self.voice_enabled and self.tts_service is not None:
-            try:
-                self.tts_service.speak(answer)
-            except Exception as error:
-                self.on_tts_error(f"Voice output unavailable: {error}")
-
-        if facts_extracted_count > 0:
-            self.append_system_message(
-                f"Saved {facts_extracted_count} durable fact(s) to memory."
+            self.db.save_message(
+                chat, "assistant", answer, reply_to=message_id, extract=extract, title=title
             )
-
-        if file_tool_title:
-            self.append_system_message(f"File tool used: {file_tool_title}.")
-
+            self._completed_chats.add(chat)
+            if generated_title:
+                self.db.update_conversation_title(chat, generated_title)
+            if extract or title:
+                self.scheduler.wake()
+        except (sqlite3.Error, ValueError):
+            self.append_error_message("Could not save the assistant response.")
+        self.refresh_conversation_sidebar()
+        if chat == self.active_conversation_id:
+            self.clear_attachments()
+            self.memory.add_assistant_message(answer)
+            self.session_messages_for_summary.append({"role": "assistant", "content": answer})
+            self.append_lynx_message(answer)
+            if self.voice_enabled and self.tts_service is not None:
+                try:
+                    self.tts_service.speak(answer)
+                except Exception as error:
+                    self.on_tts_error(f"Voice output unavailable: {error}")
+            if file_tool_title:
+                self.append_system_message(f"File tool used: {file_tool_title}.")
         self.status_label.setText("Ready.")
         self.set_input_enabled(True)
         self.input_box.setFocus()
         self.thinking_panel.clear()
 
     def on_answer_error(self, error: str) -> None:
-        self.append_error_message(error)
+        self._cancel = None
+        self._turn = None
         self.thinking_panel.clear()
-        self.status_label.setText("Error.")
-        self.set_input_enabled(True)
-        self.input_box.setFocus()
+        if not self.shutting_down:
+            self.append_error_message(error)
+            self.status_label.setText("Ready.")
+            self.set_input_enabled(True)
+            self.input_box.setFocus()
 
     def kill_lynx(self) -> None:
         if self.shutting_down:
             return
-
         self.shutting_down = True
         self.set_input_enabled(False)
         self.kill_button.setEnabled(False)
-
-        self.status_label.setText("Summarizing current conversation before shutdown...")
-        self.append_system_message("Summarizing current conversation before shutdown...")
-
-        self.worker_thread = QThread()
-        self.worker = ShutdownWorker(
-            conversation_id=self.active_conversation_id,
-            session_messages_for_summary=self.session_messages_for_summary,
+        self.status_label.setText("Stopping workers…")
+        self._summarize_on_close = (
+            self._cancel is None and self.active_conversation_id in self._completed_chats
         )
-        self.worker.moveToThread(self.worker_thread)
+        if self._cancel:
+            self._cancel.cancel()
+        if not self._threads:
+            self._start_shutdown()
 
-        self.worker_thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self.on_shutdown_summary_ready)
-        self.worker.error.connect(self.on_shutdown_error)
-
-        self.worker.finished.connect(self.worker_thread.quit)
-        self.worker.error.connect(self.worker_thread.quit)
-
-        self.worker_thread.finished.connect(self.worker.deleteLater)
-        self.worker_thread.finished.connect(self.worker_thread.deleteLater)
-
-        self.worker_thread.start()
-
-    def on_shutdown_summary_ready(self, summary: str) -> None:
-        if summary:
-            self.append_system_message("Conversation summary saved.")
-            self.append_system_message(summary)
-        else:
-            self.append_system_message("Conversation summary step completed.")
-
-        self.finish_shutdown()
-
-    def on_shutdown_error(self, error: str) -> None:
-        self.append_error_message(f"Could not summarize conversation: {error}")
-        self.finish_shutdown()
+    def _start_shutdown(self) -> None:
+        self._shutdown_started = True
+        if self._summarize_on_close:
+            self.status_label.setText("Summarizing the session…")
+        worker = ShutdownWorker(
+            self.scheduler,
+            self.active_conversation_id,
+            self._summarize_on_close,
+            self.tts_service,
+        )
+        self._start_worker(worker, self.finish_shutdown, self.finish_shutdown)
 
     def finish_shutdown(self) -> None:
-        self.status_label.setText("Stopping Lynx model server...")
-
-        if self.tts_service is not None:
-            self.tts_service.shutdown()
-
-        try:
-            self.db.close()
-        except Exception:
-            pass
-
-        try:
-            stop_llama_server()
-        except Exception as error:
-            self.append_error_message(f"Could not stop model server cleanly: {error}")
-
-        QApplication.quit()
+        self.status_label.setText("Closing Lynx…")
 
     def closeEvent(self, event) -> None:
-        """
-        Prevent accidental window closing.
-
-        The user must use the Kill button so Lynx can summarize the session
-        and stop the model server cleanly.
-        """
-        if self.shutting_down:
-            event.accept()
-            return
-
         event.ignore()
-        self.append_system_message("Use the Kill button to close Lynx safely.")
+        self.kill_lynx()
 
 
 def main() -> None:

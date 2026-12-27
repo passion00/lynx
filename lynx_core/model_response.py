@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
+from dataclasses import dataclass
 from typing import Callable
 
 import requests
 
+from lynx_core.model_http import CHAT_ROUTE, ModelError, request_json
 from lynx_core.model_server import get_chat_url
 from lynx_core.settings import LynxSettings
 from lynx_core.text_normalization import normalize_display_text
-
 
 THINK_START = "<think>"
 THINK_END = "</think>"
@@ -53,7 +53,7 @@ def split_think_tags(text: str, *, partial: bool = False) -> ModelResponse:
             reasoning_parts.append(reasoning)
             break
         reasoning_parts.append(remaining[reasoning_start:end])
-        remaining = remaining[end + len(THINK_END):]
+        remaining = remaining[end + len(THINK_END) :]
 
     return ModelResponse(
         reasoning="".join(reasoning_parts),
@@ -73,6 +73,31 @@ def parse_completed_message(message: dict) -> ModelResponse:
         reasoning=reasoning,
         content=normalize_display_text(tagged.content),
     )
+
+
+def complete_chat(
+    settings: LynxSettings,
+    payload: dict,
+    *,
+    timeout: float | None = None,
+    request_post: Callable | None = None,
+) -> str:
+    """Validate helper replies and keep reasoning out of all persistent storage."""
+    if request_post:
+        response = request_post(
+            get_chat_url(settings), json=payload, timeout=timeout or settings.request_timeout
+        )
+        response.raise_for_status()
+        data = response.json()
+    else:
+        data = request_json(settings, CHAT_ROUTE, payload, timeout=timeout)
+    try:
+        message = data["choices"][0]["message"]
+        if not isinstance(message["content"], str):
+            raise ModelError("Missing model text")
+    except (TypeError, KeyError, IndexError) as error:
+        raise ModelError("Invalid chat response") from error
+    return parse_completed_message(message).content.strip()
 
 
 class StreamingResponseParser:
@@ -95,8 +120,8 @@ class StreamingResponseParser:
         if tagged.reasoning:
             reasoning = reasoning + ("\n" if reasoning else "") + tagged.reasoning
 
-        new_reasoning = reasoning[self._emitted_reasoning_length:]
-        new_content = tagged.content[self._emitted_content_length:]
+        new_reasoning = reasoning[self._emitted_reasoning_length :]
+        new_content = tagged.content[self._emitted_content_length :]
         self._emitted_reasoning_length = len(reasoning)
         self._emitted_content_length = len(tagged.content)
         return ModelResponse(reasoning=new_reasoning, content=new_content)

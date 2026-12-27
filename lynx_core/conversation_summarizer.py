@@ -7,9 +7,8 @@ This module is called when the user types "kill".
 It requires the llama-server to still be running.
 """
 
-import requests
-
-from lynx_core.model_server import CHAT_URL, MODEL_NAME
+from lynx_core.model_response import complete_chat
+from lynx_core.settings import load_settings
 
 
 SUMMARY_SYSTEM_PROMPT = """
@@ -90,8 +89,9 @@ Conversation:
 {conversation_text}
 """.strip()
 
+    settings = load_settings()
     payload = {
-        "model": MODEL_NAME,
+        "model": settings.model_name,
         "messages": [
             {
                 "role": "system",
@@ -106,15 +106,7 @@ Conversation:
         "max_tokens": max_summary_tokens,
     }
 
-    response = requests.post(CHAT_URL, json=payload, timeout=None)
-    response.raise_for_status()
-
-    data = response.json()
-
-    try:
-        return data["choices"][0]["message"]["content"].strip()
-    except (KeyError, IndexError) as error:
-        raise RuntimeError(f"Unexpected model response format: {data}") from error
+    return complete_chat(settings, payload, timeout=min(45, settings.request_timeout))
 
 
 def summarize_and_store_current_conversation(

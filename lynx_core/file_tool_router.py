@@ -16,11 +16,9 @@ Security boundary remains in file_tools.py:
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import logging
 import re
 from typing import Any
-
-import requests
 
 from lynx_core.file_tools import (
     FileToolResult,
@@ -31,12 +29,14 @@ from lynx_core.file_tools import (
     search_text_files,
     write_playground_file,
 )
-from lynx_core.model_server import get_chat_url
+from lynx_core.memory_text import fold
+from lynx_core.model_http import Cancelled, check_cancelled
+from lynx_core.model_response import complete_chat
+from lynx_core.paths import PROJECT_ROOT
 from lynx_core.permission_manager import PermissionManager
 from lynx_core.settings import load_settings
 
-
-LOG_PATH = Path.home() / "lynx" / "data" / "file_tool_router.log"
+LOGGER = logging.getLogger(__name__)
 
 VALID_ACTIONS = {
     "read_file",
@@ -97,23 +97,51 @@ JSON formats:
 EXAMPLES = [
     (
         "Can you look at my Documents folder and tell me what is there?",
-        {"use_tool": True, "action": "list_directory", "path": "~/Documents", "reason": "user asks to inspect a folder"},
+        {
+            "use_tool": True,
+            "action": "list_directory",
+            "path": "~/Documents",
+            "reason": "user asks to inspect a folder",
+        },
     ),
     (
         "Open my bashrc and explain it.",
-        {"use_tool": True, "action": "read_file", "path": "~/.bashrc", "reason": "user asks to read a specific file"},
+        {
+            "use_tool": True,
+            "action": "read_file",
+            "path": "~/.bashrc",
+            "reason": "user asks to read a specific file",
+        },
     ),
     (
         "Find files named lynx on my computer.",
-        {"use_tool": True, "action": "search_file_names", "root": "~", "pattern": "lynx", "reason": "user asks to find files by name"},
+        {
+            "use_tool": True,
+            "action": "search_file_names",
+            "root": "~",
+            "pattern": "lynx",
+            "reason": "user asks to find files by name",
+        },
     ),
     (
         "Search my Lynx project for Qwen.",
-        {"use_tool": True, "action": "search_text_files", "root": "~/lynx", "query": "Qwen", "reason": "user asks to search inside project files"},
+        {
+            "use_tool": True,
+            "action": "search_text_files",
+            "root": "~/lynx",
+            "query": "Qwen",
+            "reason": "user asks to search inside project files",
+        },
     ),
     (
         "Save a short hello note into playground as hello.txt",
-        {"use_tool": True, "action": "write_playground_file", "relative_path": "hello.txt", "content": "Hello from Lynx.\n", "reason": "user asks to create a playground file"},
+        {
+            "use_tool": True,
+            "action": "write_playground_file",
+            "relative_path": "hello.txt",
+            "content": "Hello from Lynx.\n",
+            "reason": "user asks to create a playground file",
+        },
     ),
     (
         "What is the capital of France?",
@@ -122,13 +150,30 @@ EXAMPLES = [
 ]
 
 
-def _log(message: str) -> None:
-    try:
-        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with LOG_PATH.open("a", encoding="utf-8") as file:
-            file.write(message.rstrip() + "\n")
-    except Exception:
-        pass
+_FILE_NOUN = re.compile(
+    r"\b(files?|folders?|director(?:y|ies)|filesystem|downloads?|documents?|desktop|"
+    r"playground|bashrc|logs?|my (?:computer|pc|home)|lynx project|dosya\w*|"
+    r"klasor\w*|dizin\w*|masaustu\w*|belgeler\w*|indirilenler\w*)\b"
+)
+_FILE_VERB = re.compile(
+    r"\b(read|show|browse|open|list|inspect|look|view|analy[zs]e|summari[zs]e|"
+    r"check|explain|find|search|scan|save|export|write|create|contents?|inside|"
+    r"what(?:'s| is| are)? (?:files|in)|oku|ac|incele|goster|listele|ara|bul|"
+    r"kaydet|olustur|yaz|ne var|ozetle)\b"
+)
+_FILE_PATH = re.compile(r"(?:^|\s)(?:~?/|\.\.?/)\S*|\b[\w-]+\.[a-z0-9]{1,10}\b")
+
+
+def likely_file_request(user_message: str) -> bool:
+    """Gate the expensive router. Explicit command parsing is independent of this."""
+    text = fold(user_message.strip()).replace("’", "'")
+    if not _FILE_VERB.search(text):
+        return False
+    if _FILE_PATH.search(text):
+        return True
+    if text.startswith(("how do i ", "how can i ", "how to ", "what is a ")):
+        return False
+    return bool(_FILE_NOUN.search(text))
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
@@ -173,7 +218,7 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
         elif char == "}":
             depth -= 1
             if depth == 0:
-                candidate = cleaned[start:index + 1]
+                candidate = cleaned[start : index + 1]
                 try:
                     data = json.loads(candidate)
                     return data if isinstance(data, dict) else None
@@ -184,7 +229,7 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 
 def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any] | None:
-    use_tool = bool(plan.get("use_tool", False))
+    use_tool = plan.get("use_tool") is True
     if not use_tool:
         return {"use_tool": False, "reason": str(plan.get("reason", "no tool needed"))}
 
@@ -249,8 +294,11 @@ def decide_file_tool(user_message: str) -> dict[str, Any] | None:
     )
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Examples:\n{examples_text}\n\nCurrent user message:\n{stripped}\n\nReturn JSON now:"},
+        {"role": "system", "content": SYSTEM_PROMPT.replace("~/lynx", str(PROJECT_ROOT))},
+        {
+            "role": "user",
+            "content": f"Examples:\n{examples_text}\n\nCurrent user message:\n{stripped}\n\nReturn JSON now:",
+        },
     ]
 
     payload = {
@@ -261,28 +309,14 @@ def decide_file_tool(user_message: str) -> dict[str, Any] | None:
     }
 
     try:
-        response = requests.post(get_chat_url(settings), json=payload, timeout=None)
-        response.raise_for_status()
-        raw = response.json()["choices"][0]["message"]["content"]
+        raw = complete_chat(settings, payload)
+        parsed = _extract_json_object(raw)
+        return _normalize_plan(parsed) if parsed is not None else None
+    except Cancelled:
+        raise
     except Exception as error:
-        _log(f"ROUTER ERROR: {error}")
+        LOGGER.warning("File routing failed (%s)", type(error).__name__)
         return None
-
-    _log("USER: " + stripped)
-    _log("RAW: " + raw[:2000].replace("\n", "\\n"))
-
-    parsed = _extract_json_object(raw)
-    if parsed is None:
-        _log("PARSE FAILED")
-        return None
-
-    normalized = _normalize_plan(parsed)
-    if normalized is None:
-        _log("NORMALIZE FAILED: " + repr(parsed))
-        return None
-
-    _log("PLAN: " + json.dumps(normalized, ensure_ascii=False))
-    return normalized
 
 
 def execute_file_tool_plan(
@@ -340,10 +374,14 @@ def execute_file_tool_plan(
                 ),
             )
 
+    except Cancelled:
+        raise
     except Exception as error:
         return FileToolResult("Autonomous file tool error", str(error), is_error=True)
 
-    return FileToolResult("Autonomous file tool error", f"Unknown action: {action}", is_error=True)
+    return FileToolResult(
+        "Autonomous file tool error", f"Unknown action: {action}", is_error=True
+    )
 
 
 def run_autonomous_file_tool(
@@ -365,8 +403,15 @@ def run_autonomous_file_tool(
     if explicit_result is not None:
         return explicit_result
 
+    if not likely_file_request(user_message):
+        return None
     plan = decide_file_tool(user_message)
+    check_cancelled()
     if plan is None or not plan.get("use_tool"):
         return None
 
+    if plan["action"] == "write_playground_file" and not re.search(
+        r"\b(save|write|create|export|kaydet|yaz|olustur)\b", fold(user_message)
+    ):
+        return None
     return execute_file_tool_plan(plan, permission_manager=permission_manager)

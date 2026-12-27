@@ -6,10 +6,10 @@ from dataclasses import dataclass
 import re
 from typing import Callable
 
-import requests
 
 from lynx_core.database import LynxDatabase, generate_conversation_title
-from lynx_core.model_server import get_chat_url
+from lynx_core.model_http import Cancelled
+from lynx_core.model_response import complete_chat
 from lynx_core.settings import LynxSettings, load_settings
 
 
@@ -163,7 +163,6 @@ def generate_semantic_title(
 
     try:
         current_settings = settings or load_settings()
-        post = request_post or requests.post
         payload = {
             "model": current_settings.model_name,
             "messages": [
@@ -177,17 +176,16 @@ def generate_semantic_title(
             "temperature": 0.2,
             "max_tokens": TITLE_MAX_TOKENS,
         }
-        response = post(
-            get_chat_url(current_settings),
-            json=payload,
-            timeout=TITLE_REQUEST_TIMEOUT_SECONDS,
+        raw_title = complete_chat(
+            current_settings, payload, request_post=request_post,
+            timeout=min(TITLE_REQUEST_TIMEOUT_SECONDS, current_settings.request_timeout),
         )
-        response.raise_for_status()
-        raw_title = response.json()["choices"][0]["message"]["content"]
         title = sanitize_title(raw_title)
         if title is None:
             return TitleGenerationResult(fallback, True)
         return TitleGenerationResult(title, False)
+    except Cancelled:
+        raise
     except Exception:
         return TitleGenerationResult(fallback, True)
 

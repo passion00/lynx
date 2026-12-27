@@ -1,0 +1,126 @@
+"""Bounded, cancellable HTTP for the local llama.cpp server. No proxy or redirects."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+
+from lynx_core.settings import LynxSettings
+
+CHAT_ROUTE = "/v1/chat/completions"
+
+
+class Cancelled(Exception):
+    """The user stopped the request or foreground work preempted it."""
+
+
+class ModelError(Exception):
+    """The server returned invalid or incomplete data."""
+
+
+class Cancellation:
+    """Interrupt even a blocked header read, without closing a file on the GUI thread."""
+
+    def __init__(self, on_request: Callable[[], None] | None = None):
+        self.event = threading.Event()
+        self._lock = threading.Lock()
+        self._socket: socket.socket | None = None
+        self.on_request = on_request
+
+    def cancel(self) -> None:
+        self.event.set()
+        with self._lock:
+            if self._socket is not None:
+                with suppress(OSError):
+                    self._socket.shutdown(socket.SHUT_RDWR)
+
+    def check(self) -> None:
+        if self.event.is_set():
+            raise Cancelled
+
+    def attach(self, sock: socket.socket | None) -> None:
+        with self._lock:
+            self._socket = sock
+        self.check()
+
+
+_current: ContextVar[Cancellation | None] = ContextVar("inference", default=None)
+
+
+@contextmanager
+def inference_scope(cancel: Cancellation) -> Iterator[None]:
+    marker = _current.set(cancel)
+    try:
+        cancel.check()
+        yield
+    finally:
+        _current.reset(marker)
+
+
+def check_cancelled() -> None:
+    cancel = _current.get()
+    if cancel:
+        cancel.check()
+
+
+@contextmanager
+def open_response(
+    settings: LynxSettings,
+    route: str,
+    payload: dict | None = None,
+    *,
+    timeout: float | None = None,
+) -> Iterator[http.client.HTTPResponse]:
+    cancel = _current.get() or Cancellation()
+    cancel.check()
+    timeout = timeout or settings.request_timeout
+    connection = http.client.HTTPConnection(
+        settings.host, settings.port, timeout=min(3, timeout)
+    )
+    try:
+        connection.connect()
+        sock = connection.sock
+        cancel.attach(sock)
+        sock.settimeout(timeout)
+        body = (
+            json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if payload is not None
+            else None
+        )
+        if route == CHAT_ROUTE and cancel.on_request is not None:
+            cancel.on_request()
+        connection.request(
+            "POST" if body is not None else "GET",
+            route,
+            body,
+            {"Content-Type": "application/json", "Connection": "close"},
+        )
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise ModelError(f"Local server returned HTTP {response.status}")
+            yield response
+    finally:
+        connection.close()
+        cancel.attach(None)
+
+
+def request_json(
+    settings: LynxSettings,
+    route: str,
+    payload: dict | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict:
+    with open_response(settings, route, payload, timeout=timeout) as response:
+        body = response.read(8_388_609)
+    if len(body) > 8_388_608:
+        raise ModelError("Local server response too large")
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ModelError("Invalid server response")
+    return value

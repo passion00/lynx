@@ -56,11 +56,11 @@ class LynxDatabase(MemoryStore):
 
         self._enable_foreign_keys()
         try:
-            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 2:
+            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 3:
                 with self.connection:
                     self.connection.execute("BEGIN IMMEDIATE")
                     self._create_tables()
-                    self.connection.execute("PRAGMA user_version=2")
+                    self.connection.execute("PRAGMA user_version=3")
         except sqlite3.Error:
             self.connection.close()
             raise
@@ -159,6 +159,18 @@ class LynxDatabase(MemoryStore):
         self._migrate_conversations_updated_at()
         self._migrate_conversations_title_source()
         self._migrate_memory()
+        message_columns = {
+            row["name"] for row in self.connection.execute("PRAGMA table_info(messages)")
+        }
+        for field in ("needs_facts", "needs_title"):
+            if field not in message_columns:
+                self.connection.execute(
+                    f"ALTER TABLE messages ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0"
+                )
+        self.connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pending ON messages(id)
+            WHERE needs_facts OR needs_title
+        """)
         self.connection.execute("""
             CREATE TABLE IF NOT EXISTS fact_embeddings (
                 fact_id INTEGER PRIMARY KEY REFERENCES facts(id) ON DELETE CASCADE,
@@ -291,29 +303,40 @@ class LynxDatabase(MemoryStore):
         )
         self.connection.commit()
 
-    def save_message(self, conversation_id: int, role: str, content: str) -> int:
+    def save_message(
+        self, conversation_id: int, role: str, content: str, *,
+        reply_to: int | None = None, extract: bool = False, title: bool = False,
+    ) -> int:
+        """Store a reply and its deferred work flags in the same transaction."""
         if role not in {"user", "assistant", "system"}:
-            raise ValueError(f"Invalid message role: {role}")
+            raise ValueError("Invalid message role")
+        with self.connection:
+            cursor = self.connection.execute(
+                """INSERT INTO messages (conversation_id, role, content, created_at)
+                   VALUES (?, ?, ?, ?)""",
+                (conversation_id, role, content, current_timestamp()),
+            )
+            self.connection.execute(
+                "UPDATE conversations SET updated_at=? WHERE id=?",
+                (current_activity_timestamp(), conversation_id),
+            )
+            if reply_to is not None:
+                marked = self.connection.execute(
+                    """UPDATE messages SET needs_facts=?, needs_title=?
+                       WHERE id=? AND conversation_id=? AND role='user' AND recall_allowed=1""",
+                    (int(extract), int(title), reply_to, conversation_id),
+                )
+                if not marked.rowcount:
+                    raise ValueError("Reply does not belong to this conversation")
+            return int(cursor.lastrowid)
 
-        message_timestamp = current_timestamp()
-        activity_timestamp = current_activity_timestamp()
-        cursor = self.connection.execute(
-            """
-            INSERT INTO messages (conversation_id, role, content, created_at)
-            VALUES (?, ?, ?, ?);
-            """,
-            (conversation_id, role, content, message_timestamp),
-        )
-        self.connection.execute(
-            """
-            UPDATE conversations
-            SET updated_at = ?
-            WHERE id = ?;
-            """,
-            (activity_timestamp, conversation_id),
-        )
-        self.connection.commit()
-        return int(cursor.lastrowid)
+    def recent_history(self, conversation_id: int, limit: int = 30) -> list[dict]:
+        rows = self.connection.execute(
+            """SELECT id, role, content FROM messages
+               WHERE conversation_id=? AND recall_allowed=1 AND role IN ('user', 'assistant')
+               ORDER BY id DESC LIMIT ?""", (conversation_id, limit),
+        ).fetchall()
+        return [dict(row) for row in reversed(rows)]
 
     def update_conversation_title(
         self,
