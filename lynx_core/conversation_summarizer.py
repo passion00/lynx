@@ -145,7 +145,7 @@ def summarize_and_store_current_conversation(
     if not messages:
         messages = [
             message
-            for message in db.get_conversation_messages(conversation_id)
+            for message in db.get_conversation_messages(conversation_id, for_recall=True)
             if message.get("role") in {"user", "assistant"}
             and message.get("content", "").strip()
         ]

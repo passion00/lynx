@@ -175,7 +175,7 @@ def main() -> None:
                 # 2. SQLite for permanent raw archive
                 # 3. session transcript for shutdown summary
                 memory.add_user_message(user_input)
-                db.save_message(conversation_id, "user", user_input)
+                current_id = db.save_message(conversation_id, "user", user_input)
                 session_messages_for_summary.append(
                     {"role": "user", "content": user_input}
                 )
@@ -184,6 +184,7 @@ def main() -> None:
                     db=db,
                     user_message=user_input,
                     summary_limit=SUMMARY_RETRIEVAL_LIMIT,
+                    current_message_id=current_id,
                 )
 
                 messages_for_model = build_messages_for_model(

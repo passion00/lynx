@@ -871,10 +871,11 @@ class LynxMainWindow(QMainWindow):
         ]
 
         self.active_conversation_id = conversation_id
-        self.memory = build_active_memory_from_history(visible_messages)
+        recallable = [message for message in visible_messages if message["recall_allowed"]]
+        self.memory = build_active_memory_from_history(recallable)
         self.session_messages_for_summary = [
             {"role": message["role"], "content": message["content"]}
-            for message in visible_messages
+            for message in recallable
         ]
         self.chat_screen.clear()
         self.thinking_panel.clear()

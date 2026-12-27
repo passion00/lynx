@@ -17,6 +17,9 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+from lynx_core.memory_store import MemoryStore
+from lynx_core.paths import DATA_DIR
+
 
 def current_timestamp() -> str:
     """Return current local timestamp as ISO-like text."""
@@ -40,10 +43,10 @@ def generate_conversation_title(user_message: str, max_length: int = 50) -> str:
     return normalized[: max_length - 3].rstrip() + "..."
 
 
-class LynxDatabase:
+class LynxDatabase(MemoryStore):
     def __init__(self, db_path: Path | None = None):
         if db_path is None:
-            db_path = Path.home() / "lynx" / "data" / "lynx.db"
+            db_path = DATA_DIR / "lynx.db"
 
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +55,15 @@ class LynxDatabase:
         self.connection.row_factory = sqlite3.Row
 
         self._enable_foreign_keys()
-        self._create_tables()
+        try:
+            if self.connection.execute("PRAGMA user_version").fetchone()[0] < 1:
+                with self.connection:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                    self._create_tables()
+                    self.connection.execute("PRAGMA user_version=1")
+        except sqlite3.Error:
+            self.connection.close()
+            raise
 
     def _enable_foreign_keys(self) -> None:
         self.connection.execute("PRAGMA foreign_keys = ON;")
@@ -147,6 +158,7 @@ class LynxDatabase:
 
         self._migrate_conversations_updated_at()
         self._migrate_conversations_title_source()
+        self._migrate_memory()
 
         self.connection.execute(
             """
@@ -203,19 +215,14 @@ class LynxDatabase:
             """
         )
 
-        self.connection.commit()
-
     def _migrate_conversations_updated_at(self) -> None:
         """Add and backfill updated_at without replacing existing conversation data."""
 
         columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(conversations);")
+            row["name"] for row in self.connection.execute("PRAGMA table_info(conversations);")
         }
         if "updated_at" not in columns:
-            self.connection.execute(
-                "ALTER TABLE conversations ADD COLUMN updated_at TEXT;"
-            )
+            self.connection.execute("ALTER TABLE conversations ADD COLUMN updated_at TEXT;")
 
         self.connection.execute(
             """
@@ -237,8 +244,7 @@ class LynxDatabase:
         """Add title provenance without changing existing conversation titles."""
 
         columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(conversations);")
+            row["name"] for row in self.connection.execute("PRAGMA table_info(conversations);")
         }
         if "title_source" not in columns:
             self.connection.execute(
@@ -362,84 +368,7 @@ class LynxDatabase:
         self.connection.commit()
         return int(cursor.lastrowid)
 
-    def save_fact(
-        self,
-        fact: str,
-        category: str | None = None,
-        source_conversation_id: int | None = None,
-        source_message_id: int | None = None,
-        confidence: float = 1.0,
-    ) -> int | None:
-        """
-        Save a durable fact.
-
-        Duplicate active facts are ignored using a case-insensitive exact match.
-        Returns the new row id, or None if the fact already exists.
-        """
-
-        clean_fact = " ".join((fact or "").split()).strip()
-        if not clean_fact:
-            return None
-
-        existing = self.connection.execute(
-            """
-            SELECT id
-            FROM facts
-            WHERE is_active = 1
-              AND lower(fact) = lower(?)
-            LIMIT 1;
-            """,
-            (clean_fact,),
-        ).fetchone()
-
-        if existing is not None:
-            return None
-
-        cursor = self.connection.execute(
-            """
-            INSERT INTO facts
-                (category, fact, source_conversation_id, source_message_id,
-                 created_at, updated_at, confidence, is_active)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1);
-            """,
-            (
-                category,
-                clean_fact,
-                source_conversation_id,
-                source_message_id,
-                current_timestamp(),
-                current_timestamp(),
-                confidence,
-            ),
-        )
-        self.connection.commit()
-        return int(cursor.lastrowid)
-
-    def list_active_facts(self, limit: int = 200) -> list[dict]:
-        """Return active facts from newest to oldest."""
-
-        cursor = self.connection.execute(
-            """
-            SELECT
-                id,
-                category,
-                fact,
-                source_conversation_id,
-                source_message_id,
-                created_at,
-                updated_at,
-                confidence,
-                is_active
-            FROM facts
-            WHERE is_active = 1
-            ORDER BY id DESC
-            LIMIT ?;
-            """,
-            (limit,),
-        )
-        return [dict(row) for row in cursor.fetchall()]
-
-    def list_recent_messages(self, limit: int = 500) -> list[dict]:
+    def list_recent_messages(self, limit: int = 500, *, for_recall: bool = False) -> list[dict]:
         """Return recent raw messages from newest to oldest."""
 
         cursor = self.connection.execute(
@@ -451,22 +380,25 @@ class LynxDatabase:
                 content,
                 created_at
             FROM messages
+            WHERE (?=0 OR recall_allowed=1)
             ORDER BY id DESC
             LIMIT ?;
             """,
-            (limit,),
+            (for_recall, limit),
         )
         return [dict(row) for row in cursor.fetchall()]
 
-    def get_conversation_messages(self, conversation_id: int) -> list[dict]:
+    def get_conversation_messages(
+        self, conversation_id: int, *, for_recall: bool = False
+    ) -> list[dict]:
         cursor = self.connection.execute(
             """
-            SELECT role, content, created_at
+            SELECT id, role, content, created_at, recall_allowed
             FROM messages
-            WHERE conversation_id = ?
+            WHERE conversation_id = ? AND (?=0 OR recall_allowed=1)
             ORDER BY id ASC;
             """,
-            (conversation_id,),
+            (conversation_id, for_recall),
         )
         return [dict(row) for row in cursor.fetchall()]
 
@@ -493,7 +425,7 @@ class LynxDatabase:
         )
         return [dict(row) for row in cursor.fetchall()]
 
-    def list_recent_summaries(self, limit: int = 30) -> list[dict]:
+    def list_recent_summaries(self, limit: int = 30, *, for_recall: bool = False) -> list[dict]:
         cursor = self.connection.execute(
             """
             SELECT
@@ -506,10 +438,11 @@ class LynxDatabase:
             FROM conversation_summaries
             JOIN conversations
                 ON conversations.id = conversation_summaries.conversation_id
+            WHERE (?=0 OR conversation_summaries.recall_allowed=1)
             ORDER BY conversation_summaries.id DESC
             LIMIT ?;
             """,
-            (limit,),
+            (for_recall, limit),
         )
         return [dict(row) for row in cursor.fetchall()]
 
