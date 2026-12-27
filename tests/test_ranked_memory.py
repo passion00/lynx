@@ -192,6 +192,34 @@ class RankedMemoryTests(unittest.TestCase):
         self.assertIn("tea", self.recall("tea"))
         self.assertFalse(self.db.list_facts("coffee")[0]["is_active"])
 
+    def test_correction_filters_bilingual_history_and_bare_values(self):
+        unrelated = self.db.save_message(self.chat, "user", "Let's read a book this weekend.")
+        for original, alias, value, correction in (
+            ("My cat is named Şirin.", "Kedimin ismi ne?", "SIRIN", "My cat is called Luna."),
+            ("My father's name is Alex.", "Babamın adı ne?", "Alex", "My dad is called Dan."),
+            ("My name is Mila.", "Adım ne?", "Mila", "My name is Ada."),
+            (
+                "My favorite color is blue.",
+                "En sevdiğim renk yeşil.",
+                "Blue",
+                "My favorite color is red.",
+            ),
+            ("I live in İzmir.", "Nerede yaşıyorum?", "IZMIR", "I live in Ankara."),
+        ):
+            with self.subTest(original=original):
+                question = self.db.save_message(self.chat, "user", alias)
+                answer = self.db.save_message(self.chat, "assistant", value)
+                self.db.save_fact(original)
+                self.db.save_fact(correction)
+                eligible = {
+                    row["id"]
+                    for row in self.db.get_conversation_messages(self.chat, for_recall=True)
+                }
+                self.assertNotIn(question, eligible)
+                self.assertNotIn(answer, eligible)
+                self.assertIn(unrelated, eligible)
+        self.assertEqual(len(self.db.get_conversation_messages(self.chat)), 11)
+
     def test_forget_blocks_cross_chat_paraphrases_and_keeps_transcripts(self):
         other = self.db.start_conversation("Unrelated")
         source = self.db.save_message(self.chat, "user", "I call my cat Luna.")

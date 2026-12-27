@@ -19,6 +19,7 @@ The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work
 - The context planner keeps smaller relevant evidence when a larger item cannot fit. The optional embedding service has bounded replies and cache recovery after a vector-width change. All 157 offline tests pass, and 2,000 synthetic budget checks respected the current message and response reserve.
 - The local database migrated from schema 0 to 4 with every original row and column verified against its private snapshot. A second open made zero changes. The settings file is unchanged. Release benchmark medians for first visible text were 7.619 s, 12.812 s and 7.905 s for greeting, question and fact respectively.
 - All 157 tests passed on 20 consecutive runs. A new regression for interrupting Piper during synthesis brings the passing count to 158. A real voice produced a nonempty WAV without speaker playback.
+- With 2,002 synthetic facts and 5,001 messages, removing repeated text normalization and filtering unlikely matches reduced the median time to apply a correction from 259.900 to 15.629 ms across nine operations. All 159 tests pass, including English and Turkish history exclusions.
 - Next – finish release documentation, independent verification and publication.
 
 No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.

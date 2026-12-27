@@ -7,6 +7,7 @@ from datetime import datetime
 
 from lynx_core.memory_text import (
     MIN_CONFIDENCE,
+    claim_cues,
     fact_key,
     fold,
     index_terms,
@@ -87,18 +88,23 @@ class MemoryStore:
         source = row["source_message_id"]
         terms = set(tokenize(row["fact"]))
         key = row["memory_key"]
+        # A short reply may contain only the old name or value.
+        values = (
+            terms - set(key.split(".")) - {"name", "favorite", "color", "live"}
+            if key
+            else set()
+        )
+        cues = claim_cues(key, values) if key else set()
 
         def matches(text: str) -> bool:
-            if key and fact_key(text) == key:
-                return True
+            if cues:
+                normalized = fold(text)
+                if not any(cue in normalized for cue in cues):
+                    return False
             words = set(tokenize(text))
-            if terms and terms <= words:
+            if (terms and terms <= words) or values & words:
                 return True
-            # A short reply may contain only the old name.
-            if key:
-                values = terms - set(key.split(".")) - {"name", "favorite", "color", "live"}
-                return bool(values & words)
-            return False
+            return bool(key and fact_key(text, words=words) == key)
 
         for table, column in (("messages", "content"), ("conversation_summaries", "summary")):
             stale = []

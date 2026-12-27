@@ -9,7 +9,10 @@ MIN_CONFIDENCE = 0.35
 
 
 def fold(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", text.casefold().replace("ı", "i"))
+    folded = text.casefold().replace("ı", "i")
+    if folded.isascii():
+        return folded
+    decomposed = unicodedata.normalize("NFKD", folded)
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
@@ -88,9 +91,10 @@ def tokenize(text: str) -> list[str]:
     return terms
 
 
-def fact_key(text: str) -> str | None:
+def fact_key(text: str, *, words: set[str] | None = None) -> str | None:
     """Group only likely single-valued claims, leaving general preferences plural."""
-    words = set(tokenize(text))
+    if words is None:
+        words = set(tokenize(text))
     entities = words & ENTITIES
     if "name" in words:
         if len(entities) == 1:
@@ -128,6 +132,25 @@ def asserted_claims(text: str) -> dict[str, str]:
         if key := fact_key(sentence):
             claims[key] = sentence
     return claims
+
+
+def claim_cues(key: str, values: set[str]) -> set[str]:
+    """Cheap substring prefilter for the history scan during a correction.
+
+    Every recognized claim has a literal subject (cat, father, etc.) or
+    attribute. Include all its surface forms and all old values. Unknown
+    keys bypass the filter, so new key types remain safe by default.
+    """
+    subject = key.partition(".")[0]
+    anchor = {
+        "identity.name": "name",
+        "identity.favorite_color": "color",
+        "identity.residence": "live",
+    }.get(key, subject if subject in ENTITIES else None)
+    if not anchor:
+        return set()
+    words = values | {anchor}
+    return words | {alias for alias, term in _ALIASES.items() if term in words}
 
 
 def same_claim(first: str, second: str) -> bool:
