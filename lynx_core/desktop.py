@@ -492,7 +492,14 @@ class SignalBars(QWidget):
         self.timer.timeout.connect(self._tick)
 
     def refresh(self) -> None:
-        if self.busy and self.isVisible() and not self.look.reduced_motion:
+        # A minimized window can still report its children as visible when
+        # a later worker status arrives.
+        if (
+            self.busy
+            and self.isVisible()
+            and not self.window().isMinimized()
+            and not self.look.reduced_motion
+        ):
             self.timer.start()
         else:
             self.timer.stop()

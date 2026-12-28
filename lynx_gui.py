@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QImage, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -825,6 +825,11 @@ class LynxMainWindow(QMainWindow):
                 self.show_home()
             return
         super().keyPressEvent(event)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.footer.bars.refresh()
 
     def _show_thinking(self) -> None:
         visible = not self.thinking_panel.document().isEmpty()
