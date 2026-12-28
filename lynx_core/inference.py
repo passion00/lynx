@@ -121,7 +121,8 @@ class InferenceScheduler:
                 self._worker.start()
             self._condition.notify_all()
 
-    def shutdown(self) -> None:
+    def request_shutdown(self) -> None:
+        """Stop accepting work and interrupt both owners without joining on the UI."""
         with self._condition:
             self._closed = True
             self._pending = False
@@ -129,6 +130,9 @@ class InferenceScheduler:
                 if token:
                     token.cancel()
             self._condition.notify_all()
+
+    def shutdown(self) -> None:
+        self.request_shutdown()
         if self._worker is not None:
             self._worker.join()
 

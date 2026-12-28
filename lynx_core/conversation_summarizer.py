@@ -3,11 +3,11 @@ conversation_summarizer.py
 
 Summarizes the current Lynx conversation before shutdown.
 
-This module is called when the user types "kill".
 It requires the llama-server to still be running.
 """
 
 from lynx_core.context_budget import TokenCounter, conservative_tokens
+from lynx_core.model_http import check_cancelled
 from lynx_core.model_response import complete_chat
 from lynx_core.settings import load_settings
 
@@ -162,6 +162,7 @@ def summarize_and_store_current_conversation(
         max_summary_tokens=max_summary_tokens,
     )
 
+    check_cancelled()
     if summary:
         db.save_conversation_summary(conversation_id, summary)
 

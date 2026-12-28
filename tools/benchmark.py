@@ -224,8 +224,8 @@ def managed_smoke(directory: Path, port: int) -> None:
             raise RuntimeError("Server did not recover")
         print("Server recovery and temporary attachment passed", flush=True)
     finally:
-        window.kill_lynx()
-        wait(lambda: window._shutdown_started and not window._threads)
+        window.request_shutdown()
+        wait(lambda: window._shutdown_complete)
         if model_server.server_process is not None:
             raise RuntimeError("Managed server was not reaped")
         print("Managed shutdown passed", flush=True)

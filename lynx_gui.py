@@ -91,6 +91,7 @@ SYSTEM_PROMPT = "You are Lynx, a local AI assistant. Answer clearly, directly, a
 
 ATTACHMENT_MAX_FILES = 10
 ACTIVE_MEMORY_MAX_MESSAGES = 30
+SUMMARY_DEADLINE_MS = 30_000
 
 
 def build_active_memory_from_history(messages: list[dict]) -> ActiveMemory:
@@ -567,6 +568,7 @@ class SendMessageWorker(QObject):
 class ShutdownWorker(QObject):
     finished = Signal()
     error = Signal(str)
+    summarizing = Signal(bool)
 
     def __init__(
         self,
@@ -587,10 +589,16 @@ class ShutdownWorker(QObject):
         try:
             self.scheduler.shutdown()
             if self.tts:
-                self.tts.shutdown()
+                try:
+                    self.tts.shutdown()
+                except Exception as error:
+                    logging.getLogger(__name__).warning(
+                        "Voice cleanup failed (%s)", type(error).__name__
+                    )
             with closing(LynxDatabase(self.scheduler.db_path)) as db:
                 try:
                     if self.summarize:
+                        self.summarizing.emit(True)
                         with inference_scope(self.cancel):
                             summarize_and_store_current_conversation(
                                 db=db,
@@ -598,6 +606,7 @@ class ShutdownWorker(QObject):
                                 max_summary_tokens=250,
                             )
                 finally:
+                    self.summarizing.emit(False)
                     db.end_conversation(self.conversation_id)
         except (Cancelled, OSError, ValueError):
             pass
@@ -642,7 +651,11 @@ class LynxMainWindow(QMainWindow):
         self._stream_end = 0
         self._streamed: list[str] = []
         self._shutdown_started = False
+        self._shutdown_complete = False
         self._summarize_on_close = False
+        self.summary_timer = QTimer(self)
+        self.summary_timer.setSingleShot(True)
+        self.summary_timer.timeout.connect(self.skip_summary)
         self.shutting_down = False
         self.selected_file_paths: list[str] = []
         self.voice_enabled = False
@@ -743,8 +756,15 @@ class LynxMainWindow(QMainWindow):
         self.retry_button.clicked.connect(self.restart_server_in_background)
         self.retry_button.hide()
 
-        self.kill_button = QPushButton("Kill")
-        self.kill_button.clicked.connect(self.kill_lynx)
+        self.exit_button = QPushButton("Exit")
+        self.exit_button.clicked.connect(self.request_shutdown)
+        self.exit_action = QAction("Exit", self)
+        self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
+        self.exit_action.triggered.connect(self.request_shutdown)
+        self.addAction(self.exit_action)
+        self.skip_summary_button = QPushButton("Skip summary")
+        self.skip_summary_button.clicked.connect(self.skip_summary)
+        self.skip_summary_button.hide()
 
         self.status_label = QLabel("Starting Lynx model server...")
 
@@ -775,7 +795,8 @@ class LynxMainWindow(QMainWindow):
         toolbar_layout.addWidget(self.voice_toggle_button)
         toolbar_layout.addWidget(self.stop_voice_button)
         toolbar_layout.addWidget(self.retry_button)
-        toolbar_layout.addWidget(self.kill_button)
+        toolbar_layout.addWidget(self.skip_summary_button)
+        toolbar_layout.addWidget(self.exit_button)
         toolbar_layout.addStretch(1)
         self.auxiliary_toolbar_layout = toolbar_layout
 
@@ -1001,6 +1022,7 @@ class LynxMainWindow(QMainWindow):
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
                 self.db.close()
+                self._shutdown_complete = True
                 QApplication.quit()
             else:
                 self._start_shutdown()
@@ -1348,7 +1370,6 @@ class LynxMainWindow(QMainWindow):
         self.delete_button.setEnabled(enabled)
         self.memory_action.setEnabled(enabled)
         self.memory_button.setEnabled(enabled)
-        self.kill_button.setEnabled(True)
 
     @staticmethod
     def escape_html(text: str) -> str:
@@ -1583,16 +1604,24 @@ class LynxMainWindow(QMainWindow):
             self.set_input_enabled(True)
             self.input_box.setFocus()
 
-    def kill_lynx(self) -> None:
+    @Slot()
+    def request_shutdown(self) -> None:
         if self.shutting_down:
             return
         self.shutting_down = True
+        self.context_timer.stop()
+        self.search_timer.stop()
         self.set_input_enabled(False)
-        self.kill_button.setEnabled(False)
+        self.exit_button.setEnabled(False)
+        self.stop_generation_button.setEnabled(False)
+        self.voice_toggle_button.setEnabled(False)
+        self.stop_voice_button.setEnabled(False)
+        self.menuBar().setEnabled(False)
         self.status_label.setText("Stopping workers…")
         self._summarize_on_close = (
             self._cancel is None and self.active_conversation_id in self._completed_chats
         )
+        self.scheduler.request_shutdown()
         if self._cancel:
             self._cancel.cancel()
         if not self._threads:
@@ -1600,24 +1629,45 @@ class LynxMainWindow(QMainWindow):
 
     def _start_shutdown(self) -> None:
         self._shutdown_started = True
-        if self._summarize_on_close:
-            self.status_label.setText("Summarizing the session…")
-            self.stop_generation_button.setEnabled(True)
+        self.status_label.setText("Stopping local services…")
         worker = ShutdownWorker(
             self.scheduler,
             self.active_conversation_id,
             self._summarize_on_close,
             self.tts_service,
         )
+        worker.summarizing.connect(self._summary_state)
         self._start_worker(worker, self.finish_shutdown, self.finish_shutdown)
+
+    @Slot(bool)
+    def _summary_state(self, active: bool) -> None:
+        self.skip_summary_button.setVisible(active)
+        if active:
+            self.status_label.setText("Summarizing the session…")
+            self.summary_timer.start(SUMMARY_DEADLINE_MS)
+        else:
+            self.summary_timer.stop()
+            self.status_label.setText("Closing Lynx…")
+
+    @Slot()
+    def skip_summary(self) -> None:
+        if self._shutdown_started and self._cancel:
+            self._cancel.cancel()
+            self._summary_state(False)
 
     @Slot()
     def finish_shutdown(self) -> None:
-        self.status_label.setText("Closing Lynx…")
+        self._cancel = None
+        self._summary_state(False)
 
     def closeEvent(self, event) -> None:
+        # Qt sends a final close event from QApplication.quit(). Only accept
+        # it once the last worker has exited and the database is closed.
+        if self._shutdown_complete:
+            event.accept()
+            return
         event.ignore()
-        self.kill_lynx()
+        self.request_shutdown()
 
 
 def main() -> None:

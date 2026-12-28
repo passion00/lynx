@@ -437,7 +437,7 @@ class GuiVoiceRoutingTests(unittest.TestCase):
             self.assertIn(window.browse_button, toolbar_widgets)
             self.assertIn(window.voice_toggle_button, toolbar_widgets)
             self.assertIn(window.stop_voice_button, toolbar_widgets)
-            self.assertIn(window.kill_button, toolbar_widgets)
+            self.assertIn(window.exit_button, toolbar_widgets)
         finally:
             window.deleteLater()
             database.close()

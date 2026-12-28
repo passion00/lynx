@@ -256,7 +256,7 @@ class StreamingGuiTests(unittest.TestCase):
     def test_close_cancels_turn_and_waits_for_threads(self):
         self.send()
         with patch("lynx_gui.QApplication.quit") as quit_app:
-            self.window.kill_lynx()
+            self.window.request_shutdown()
             self.wait(lambda: not self.window._threads, seconds=2)
             quit_app.assert_called_once()
         self.assertTrue(self.window.scheduler.idle)
