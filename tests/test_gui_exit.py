@@ -37,7 +37,7 @@ def _run_window(action: str) -> int:
 
     def start() -> None:
         starting.set()
-        while action == "startup":
+        while action in {"startup", "cleanup"}:
             check_cancelled()
             sleep(0.005)
 
@@ -113,6 +113,23 @@ def _run_window(action: str) -> int:
             stack.enter_context(patch("lynx_gui.SUMMARY_DEADLINE_MS", 350))
         window = lynx_gui.LynxMainWindow()
         close_db = window.db.close
+        if action == "cleanup":
+            # finished() is emitted before native cleanup. Simulate a finalizer
+            # waiting for an event queued *after* the GUI's finished handler.
+            startup_thread = next(iter(window._threads))
+            responded = threading.Event()
+            blocked = threading.Event()
+
+            def acknowledge() -> None:
+                if startup_thread in window._threads and not window._shutdown_started:
+                    responded.set()
+
+            def slow_cleanup() -> None:
+                QTimer.singleShot(0, window, acknowledge)
+                if not responded.wait(1.5):
+                    blocked.set()
+
+            startup_thread.finished.connect(slow_cleanup, Qt.ConnectionType.DirectConnection)
 
         def check_close() -> None:
             if window._threads or window._shutdown_complete or not window.scheduler.idle:
@@ -135,7 +152,7 @@ def _run_window(action: str) -> int:
                     if action == "skip":
                         window.skip_summary_button.click()
                 return
-            if action == "startup":
+            if action in {"startup", "cleanup"}:
                 if not starting.is_set():
                     return
             elif not sent:
@@ -206,6 +223,8 @@ def _run_window(action: str) -> int:
             return 5
         if action == "startup" and child.poll() is None:
             return 6
+        if action == "cleanup" and (blocked.is_set() or not responded.is_set()):
+            return 14
         if completed:
             summarize.assert_called_once()
             synth.synthesize.assert_called_once()
@@ -292,6 +311,9 @@ class GuiExitTests(unittest.TestCase):
 
     def test_cancel_startup_and_reap_only_owned_server(self) -> None:
         self.run_exit_check("startup")
+
+    def test_gui_remains_responsive_until_native_worker_cleanup_finishes(self) -> None:
+        self.run_exit_check("cleanup")
 
     def test_cancel_partial_stream_without_storing_or_speaking(self) -> None:
         self.run_exit_check("stream")

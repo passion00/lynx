@@ -368,6 +368,28 @@ class ModelSettingsDialog(QDialog):
         return settings
 
 
+class WorkerThread(QThread):
+    """Notify the GUI only once Qt and native thread cleanup are complete."""
+
+    joined = Signal(object)
+
+    def __init__(self, parent: QObject):
+        super().__init__(parent)
+        # This QThread object lives on the GUI thread. Keep the identity here
+        # so the GUI never queries sender() during concurrent Qt destruction.
+        self.finished.connect(self._check_exit, Qt.ConnectionType.QueuedConnection)
+
+    @Slot()
+    def _check_exit(self) -> None:
+        # finished() precedes deferred deletes and thread-local finalizers.
+        # They may need the event loop, so never block it with a joining wait.
+        if not self.wait(0):
+            QTimer.singleShot(5, self._check_exit)
+            return
+        self.deleteLater()
+        self.joined.emit(self)
+
+
 class StartServerWorker(QObject):
     finished = Signal()
     error = Signal(str)
@@ -1001,7 +1023,7 @@ class LynxMainWindow(QMainWindow):
             self.memory = build_active_memory_from_history(self.db.recent_history(chat_id))
 
     def _start_worker(self, worker: QObject, success, error) -> None:
-        thread = QThread(self)
+        thread = WorkerThread(self)
         self._threads[thread] = worker
         self._cancel = worker.cancel
         worker.moveToThread(thread)
@@ -1011,16 +1033,11 @@ class LynxMainWindow(QMainWindow):
         worker.finished.connect(thread.quit)
         worker.error.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(self._worker_stopped)
-        thread.finished.connect(thread.deleteLater)
+        thread.joined.connect(self._worker_stopped)
         thread.start()
 
-    @Slot()
-    def _worker_stopped(self) -> None:
-        thread = self.sender()
-        # finished() precedes deferred QObject destruction and native TLS cleanup.
-        # Keep the Python references alive until the worker really has exited.
-        thread.wait()
+    @Slot(object)
+    def _worker_stopped(self, thread: WorkerThread) -> None:
         self._threads.pop(thread, None)
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
