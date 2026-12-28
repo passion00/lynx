@@ -1491,7 +1491,14 @@ class LynxMainWindow(QMainWindow):
             self._stream_start, self._stream_end = self.chat_screen.append_message(
                 "assistant", "Lynx", ""
             )
-        self._stream_end = self.chat_screen.insert_reply(self._stream_end, self._stream_end, text)
+        # Qt treats CRLF as one paragraph only when both characters arrive
+        # together. Keep the raw chunks for comparison with the final reply.
+        split_crlf = (
+            bool(self._streamed) and self._streamed[-1].endswith("\r") and text.startswith("\n")
+        )
+        self._stream_end = self.chat_screen.insert_reply(
+            self._stream_end, self._stream_end, text[1:] if split_crlf else text
+        )
         self._streamed.append(text)
         if text.strip():
             self.diagnostics.visible()

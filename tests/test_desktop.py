@@ -28,6 +28,7 @@ class DesktopTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = LynxDatabase(root / "test.db")
         self.addCleanup(self.db.close)
+        self.enterContext(patch("lynx_core.appearance.DATA_DIR", root))
         self.settings = LynxSettings()
         self.enterContext(patch("lynx_core.settings.SETTINGS_PATH", root / "settings.json"))
         self.enterContext(patch("lynx_gui.load_settings", return_value=self.settings))
@@ -224,6 +225,27 @@ class DesktopTests(unittest.TestCase):
         cursor = win.chat_screen.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
         self.assertEqual(cursor.blockFormat().leftMargin(), win.chat_screen._gutter)
+
+    def test_split_crlf_preserves_streamed_text_and_search_offsets(self) -> None:
+        chat = self.db.start_conversation()
+        source = self.db.save_message(chat, "user", "Show two lines")
+        win = self.window()
+        win.home.resume.click()
+        win._turn = (chat, source, "Show two lines")
+        win._cancel = Cancellation()
+        chunks = ("First\r", "\n", "🐾 Şirin")
+        for chunk in chunks:
+            win.on_content_update(chunk)
+        text = win.chat_screen.toPlainText()
+        self.assertTrue(text.endswith("First\n🐾 Şirin"))
+        win.on_answer_ready("".join(chunks))
+        reply = self.db.get_conversation_messages(chat)[-1]["id"]
+        spans = win.message_spans.copy()
+        win.navigate_to_message(reply, "sirin")
+        self.assertEqual(win.chat_screen.textCursor().selectedText(), "Şirin")
+        win.load_conversation(chat)
+        self.assertEqual(win.chat_screen.toPlainText(), text)
+        self.assertEqual(win.message_spans, spans)
 
     def test_cache_geometry_context_and_busy_animation(self) -> None:
         win = self.window()

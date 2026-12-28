@@ -203,6 +203,7 @@ class TitleMessagingTests(unittest.TestCase):
             conversation_id = database.start_conversation()
             database.save_message(conversation_id, "user", "Plan an RTX workstation")
             with (
+                patch("lynx_core.appearance.DATA_DIR", database.db_path.parent),
                 patch("lynx_gui.LynxDatabase", return_value=database),
                 patch(
                     "lynx_gui.load_settings",

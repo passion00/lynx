@@ -28,6 +28,7 @@ class MemoryGuiTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.db = LynxDatabase(Path(folder.name) / "gui.db")
         self.addCleanup(self.db.close)
+        self.enterContext(patch("lynx_core.appearance.DATA_DIR", Path(folder.name)))
         self.chat = self.db.start_conversation("Pets")
         self.user = self.db.save_message(self.chat, "user", "🐈 My cat is named Luna.")
         self.db.save_message(self.chat, "assistant", "Luna is a lovely name.")

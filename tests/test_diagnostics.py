@@ -108,6 +108,7 @@ class GuiSchedulingTests(unittest.TestCase):
             current = db.start_conversation("New question")
             with patch("lynx_core.settings.SETTINGS_PATH", settings):
                 with (
+                    patch("lynx_core.appearance.DATA_DIR", root),
                     patch("lynx_gui.LynxDatabase", return_value=db),
                     patch.object(LynxMainWindow, "start_server_in_background"),
                 ):
@@ -177,6 +178,7 @@ class GuiSchedulingTests(unittest.TestCase):
             save_settings(LynxSettings(port=port), settings_path)
             with patch("lynx_core.settings.SETTINGS_PATH", settings_path):
                 with (
+                    patch("lynx_core.appearance.DATA_DIR", path),
                     patch("lynx_gui.LynxDatabase", return_value=db),
                     patch.object(LynxMainWindow, "start_server_in_background"),
                 ):

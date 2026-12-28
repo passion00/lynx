@@ -126,6 +126,7 @@ class StreamingGuiTests(unittest.TestCase):
         self.request_count = 0
         self.db = LynxDatabase(Path(temp.name) / "gui.db")
         self.addCleanup(self.db.close)
+        self.enterContext(patch("lynx_core.appearance.DATA_DIR", Path(temp.name)))
 
         def reply(handler, payload):
             if handler.path != "/v1/chat/completions":

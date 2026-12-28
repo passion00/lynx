@@ -184,6 +184,7 @@ class ConversationSidebarTests(unittest.TestCase):
             database.save_message(second_id, "user", "Second question")
 
             with (
+                patch("lynx_core.appearance.DATA_DIR", database.db_path.parent),
                 patch("lynx_gui.LynxDatabase", return_value=database),
                 patch(
                     "lynx_gui.load_settings",

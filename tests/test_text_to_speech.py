@@ -300,6 +300,7 @@ class GuiVoiceRoutingTests(unittest.TestCase):
         settings = LynxSettings(tts_enabled=voice_enabled)
         fake_tts = FakeGuiTtsService()
         with (
+            patch("lynx_core.appearance.DATA_DIR", database.db_path.parent),
             patch("lynx_gui.LynxDatabase", return_value=database),
             patch("lynx_gui.load_settings", return_value=settings),
             patch("lynx_gui.TextToSpeechService", return_value=fake_tts),

@@ -72,11 +72,15 @@ def _run_window(action: str) -> int:
             settings.port = stack.enter_context(server(respond))
         stack.callback(release.set)
         save_settings(settings)
-        if action == "background":
+        if action in {"background", "history"}:
             with closing(LynxDatabase()) as db:
                 chat = db.start_conversation()
                 user = db.save_message(chat, "user", "My cat is named Luna.")
-                db.save_message(chat, "assistant", "OK", reply_to=user, extract=True)
+                db.save_message(
+                    chat, "assistant", "OK", reply_to=user, extract=action == "background"
+                )
+                if action == "history":
+                    db.end_conversation(chat)
 
         # A real, harmless owned child. EOF also stops it if the parent timeout fires.
         if action == "startup":
@@ -102,7 +106,7 @@ def _run_window(action: str) -> int:
         summarize = stack.enter_context(
             patch(
                 "lynx_gui.summarize_and_store_current_conversation",
-                wraps=lynx_gui.summarize_and_store_current_conversation,
+                wraps=lynx_gui.summarize_and_store_current_conversation if completed else None,
             )
         )
         if action == "deadline":
@@ -151,6 +155,13 @@ def _run_window(action: str) -> int:
                     return
             if action in {"chat", "shortcut"}:
                 window.home.new.click()
+            if action == "history":
+                window.home.resume.click()
+                if len(window.message_spans) != 2:
+                    app.exit(13)
+                    return
+                window.chat.home.click()
+                window.show_diagnostics()
             if action == "skip":
                 window.chat.home.click()
             if not window.desktop.at_home and action != "shortcut":
@@ -158,6 +169,8 @@ def _run_window(action: str) -> int:
             closing_at = monotonic()
             if action == "close":
                 window.close()
+            elif action == "quit":
+                app.quit()
             elif action == "shortcut":
                 QTest.keyClick(window, Qt.Key.Key_Q, Qt.KeyboardModifier.ControlModifier)
             elif action == "alt":
@@ -262,6 +275,12 @@ class GuiExitTests(unittest.TestCase):
 
     def test_chat_panel_exit_after_idle_startup(self) -> None:
         self.run_exit_check("chat")
+
+    def test_idle_history_with_diagnostics_does_not_trigger_summary(self) -> None:
+        self.run_exit_check("history")
+
+    def test_application_quit_uses_same_cleanup(self) -> None:
+        self.run_exit_check("quit")
 
     def test_title_bar_close_exits_after_idle_startup(self) -> None:
         self.run_exit_check("close")
