@@ -173,6 +173,7 @@ class TitleMessagingTests(unittest.TestCase):
             conversation_id=1,
             current_message_id=1,
             should_generate_title=True,
+            settings=LynxSettings(),
         )
         finished_values = []
         worker.finished.connect(lambda *values: finished_values.append(values))

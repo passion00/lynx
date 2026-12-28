@@ -403,7 +403,22 @@ class LynxDatabase(MemoryStore):
     def delete_conversation(self, conversation_id: int) -> bool:
         """Remove the chat and summaries. Independent facts lose their source links."""
         with self.connection:
-            # Legacy databases did not always declare cascading foreign keys.
+            self.connection.execute("BEGIN IMMEDIATE")
+            if not self.get_conversation(conversation_id):
+                return False
+            # Early schemas may have the source columns without ON DELETE
+            # actions. Unlink them while the message IDs are still available.
+            self.connection.execute(
+                """UPDATE facts SET source_conversation_id=NULL, source_message_id=NULL
+                   WHERE source_conversation_id=? OR source_message_id IN (
+                       SELECT id FROM messages WHERE conversation_id=?
+                   )""",
+                (conversation_id, conversation_id),
+            )
+            self.connection.execute(
+                "UPDATE web_sources SET conversation_id=NULL WHERE conversation_id=?",
+                (conversation_id,),
+            )
             for table in ("messages", "conversation_summaries"):
                 self.connection.execute(
                     f"DELETE FROM {table} WHERE conversation_id=?", (conversation_id,)

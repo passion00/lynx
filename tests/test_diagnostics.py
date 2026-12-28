@@ -71,6 +71,75 @@ class GuiSchedulingTests(unittest.TestCase):
             sleep(0.003)
         self.fail("Timed out waiting for GUI or scheduler")
 
+    def test_cross_chat_question_sees_pending_correction_during_preemption(self):
+        extracting = threading.Event()
+        release = threading.Event()
+        prompts = []
+
+        def reply(handler, payload):
+            if handler.path == "/apply-template":
+                return handler.respond({"prompt": "formatted"})
+            if handler.path == "/tokenize":
+                return handler.respond({"tokens": [1] * 70})
+            if payload.get("stream"):
+                prompts.append(payload["messages"])
+                handler.stream()
+                handler.event(content="Luna")
+                handler.wfile.write(b"data: [DONE]\n\n")
+                return
+            if not extracting.is_set():
+                extracting.set()
+                release.wait(4)
+                return
+            handler.respond(
+                {"choices": [{"message": {"content": "FACT|family|My cat is called Luna."}}]}
+            )
+
+        with tempfile.TemporaryDirectory() as temp, server(reply) as port:
+            root = Path(temp)
+            settings = root / "settings.json"
+            save_settings(LynxSettings(port=port), settings)
+            db = LynxDatabase(root / "gui.db")
+            db.save_fact("My cat is named Sky.", "family")
+            db.save_fact("My father is called Alex.", "family")
+            previous = db.start_conversation("Previous")
+            source = db.save_message(previous, "user", "My cat is named Luna.")
+            db.save_message(previous, "assistant", "OK", reply_to=source, extract=True)
+            current = db.start_conversation("New question")
+            with patch("lynx_core.settings.SETTINGS_PATH", settings):
+                with (
+                    patch("lynx_gui.LynxDatabase", return_value=db),
+                    patch.object(LynxMainWindow, "start_server_in_background"),
+                ):
+                    window = LynxMainWindow()
+                try:
+                    window.on_server_ready()
+                    self.wait(extracting.is_set)
+                    self.assertEqual(window.active_conversation_id, current)
+                    question = "Kedimin adı ne?"
+                    window.input_box.setText(question)
+                    window.send_message()
+                    self.wait(
+                        lambda: window.send_button.isEnabled() and window.scheduler.idle
+                    )
+                    self.assertEqual(len(prompts), 1)
+                    prompt = "\n".join(m["content"] for m in prompts[0])
+                    self.assertEqual(prompt.count(question), 1)
+                    self.assertEqual(prompt.count("Luna"), 1)
+                    self.assertNotIn("Sky", prompt)
+                    self.assertNotIn("Alex", prompt)
+                    self.assertIn(f"message {source}", prompt)
+                    self.assertEqual(db.list_facts("Luna")[0]["source_message_id"], source)
+                    self.assertEqual(
+                        db.get_conversation_messages(current)[-1]["content"], "Luna"
+                    )
+                finally:
+                    release.set()
+                    self.wait(lambda: not window._threads)
+                    window.scheduler.shutdown()
+                    window.deleteLater()
+                    db.close()
+
     def test_new_foreground_preempts_real_http_and_background_writes_only_to_source(self):
         started = threading.Event()
         release = threading.Event()

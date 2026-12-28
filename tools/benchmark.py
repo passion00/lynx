@@ -190,11 +190,15 @@ def managed_smoke(directory: Path, port: int) -> None:
             flush=True,
         )
         window.db.save_fact("The user's father is named Alex.", "family")
-        window.load_conversation(window.db.start_conversation("Synthetic recall"))
-        answer = send("What is my cat's name?")
-        if "luna" not in answer.casefold() or "alex" in answer.casefold():
-            raise RuntimeError("Incorrect cross-conversation recall")
-        print("Ranked chat recall passed", flush=True)
+        for language, question in (
+            ("English", "What is my cat's name?"),
+            ("Turkish", "Kedimin adı ne?"),
+        ):
+            window.load_conversation(window.db.start_conversation(f"Synthetic {language}"))
+            answer = send(question)
+            if "luna" not in answer.casefold() or "alex" in answer.casefold():
+                raise RuntimeError(f"Incorrect {language} cross-conversation recall")
+            print(f"Ranked {language} chat recall passed", flush=True)
         interrupted = window.db.start_conversation("Synthetic cancellation")
         window.load_conversation(interrupted)
         window.input_box.setText("Count from 1 to 100, one number per line.")
