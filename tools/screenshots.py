@@ -28,7 +28,11 @@ def capture(folder: Path, width: int, height: int) -> None:
     app = QApplication([])
     app.setCursorFlashTime(0)
     save_settings(LynxSettings(user_name="Ada", context_size=8192, tts_enabled=True))
-    with closing(LynxDatabase()) as db:
+    # Use a fixed date for the fictional memories so captures are reproducible.
+    with (
+        closing(LynxDatabase()) as db,
+        patch("lynx_core.memory_store._now", return_value="2026-12-28T10:30:00.000000"),
+    ):
         for title, category, text in (
             ("Balcony garden", "project", "I grow mint and basil on the balcony."),
             ("Books", "preference", "I like reading science fiction."),
@@ -78,9 +82,11 @@ def capture(folder: Path, width: int, height: int) -> None:
             shot("chat", window)
             QTimer.singleShot(50, lambda: modal("appearance"))
             window.appearance_action.trigger()
+            window.activateWindow()
             window.chat.menu.click()
             window.conversation_search.setText("Miso")
-            window.refresh_conversation_sidebar()
+            # Let the normal search debounce and Qt's clear-button fade finish.
+            QTest.qWait(250)
             shot("search", window)
             QTimer.singleShot(50, lambda: modal("memory"))
             window.memory_button.click()
