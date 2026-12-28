@@ -11,7 +11,7 @@ from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QTextCursor
+from PySide6.QtGui import QAction, QImage, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -37,6 +37,8 @@ from PySide6.QtWidgets import (
 from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.appearance import Appearance
+from lynx_core.appearance_dialog import AppearanceDialog
+from lynx_core.cold_signal import typeface
 from lynx_core.context_budget import (
     ContextOverflow,
     ContextPlan,
@@ -128,15 +130,15 @@ def ask_model(
     )
 
 
-def search_label(hit: Match, query: str, width: int) -> QLabel:
+def search_label(hit: Match, query: str, viewport: QWidget) -> QLabel:
     """Show an escaped preview centered on the matched text."""
     text = hit.content
     start, end = find_span(text, query) or (0, 0)
-    label = QLabel()
+    label = QLabel(viewport)
     metrics = label.fontMetrics()
     left = max(0, start - 6)
     before = ("…" if left else "") + text[left:start]
-    width = max(100, width - 28)
+    width = max(100, viewport.width() - 32)
     highlight = metrics.elidedText(text[start:end], Qt.TextElideMode.ElideRight, width)
     if metrics.horizontalAdvance(before + highlight) > width:
         before = ""
@@ -166,6 +168,9 @@ class ModelSettingsDialog(QDialog):
 
     def __init__(self, settings: LynxSettings, parent=None):
         super().__init__(parent)
+        self._original = settings
+        if parent:
+            self.setFont(parent.font())
 
         self.setWindowTitle("Lynx Model Settings")
         self.setModal(True)
@@ -204,6 +209,10 @@ class ModelSettingsDialog(QDialog):
 
         self.tts_voice_model_input = QComboBox()
         self.tts_voice_model_input.setEditable(True)
+        self.tts_voice_model_input.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.tts_voice_model_input.setMinimumContentsLength(18)
         self.tts_voice_model_input.addItems(
             find_installed_voice_models(settings.tts_voice_model)
         )
@@ -326,11 +335,18 @@ class ModelSettingsDialog(QDialog):
         super().accept()
 
     def get_settings(self) -> LynxSettings:
-        settings = LynxSettings(
+        def exact(box: QDoubleSpinBox, original: float) -> float:
+            # A hand-edited value can have more precision than the spin box.
+            if box.textFromValue(original) == box.textFromValue(box.value()):
+                return original
+            return box.value()
+
+        settings = replace(
+            self._original,
             model_name=self.model_name_input.text().strip(),
             context_size=self.context_size_input.value(),
             gpu_layers=self.gpu_layers_input.value(),
-            temperature=self.temperature_input.value(),
+            temperature=exact(self.temperature_input, self._original.temperature),
             max_response_tokens=self.max_response_tokens_input.value(),
             fact_extractor_max_tokens=self.fact_extractor_tokens_input.value(),
             memory_top_k=self.memory_top_k_input.value(),
@@ -339,8 +355,8 @@ class ModelSettingsDialog(QDialog):
             embedding_model=self.embedding_model_input.text().strip(),
             tts_enabled=self.tts_enabled,
             tts_voice_model=self.tts_voice_model_input.currentText().strip(),
-            tts_volume=self.tts_volume_input.value(),
-            tts_length_scale=self.tts_length_scale_input.value(),
+            tts_volume=exact(self.tts_volume_input, self._original.tts_volume),
+            tts_length_scale=exact(self.tts_length_scale_input, self._original.tts_length_scale),
             tts_max_speech_chars=self.tts_max_speech_chars_input.value(),
             host=self.host_input.text().strip(),
             port=self.port_input.value(),
@@ -624,11 +640,11 @@ class LynxMainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle(f"Lynx {__version__}")
-        self.resize(900, 650)
+        self.setMinimumSize(720, 460)
+        self.resize(900, min(650, self.screen().availableGeometry().height() - 36))
 
         self.settings = load_settings()
         self.diagnostics = Diagnostics()
-        self.setMinimumSize(720, 510)
         self.db = LynxDatabase()
         self.active_conversation_id, self._can_resume = self.db.desktop_conversation()
 
@@ -670,7 +686,8 @@ class LynxMainWindow(QMainWindow):
         self.tts_service: TextToSpeechService | None = None
 
         self.message_spans: dict[int, tuple[int, int]] = {}
-        self.desktop = Desktop(Appearance())
+        self.desktop = Desktop(self.settings.appearance)
+        self.setFont(typeface(Appearance(), 15))
         self.setCentralWidget(self.desktop)
         self.home = self.desktop.home
         self.chat = self.desktop.chat
@@ -697,6 +714,8 @@ class LynxMainWindow(QMainWindow):
         self.chat.settings.clicked.connect(self.show_settings)
 
         self.settings_menu = QMenu(self)
+        self.appearance_action = self.settings_menu.addAction("Appearance…")
+        self.appearance_action.triggered.connect(self.open_appearance_dialog)
         self.model_action = self.settings_menu.addAction("Model settings…")
         self.model_action.triggered.connect(self.open_model_settings_dialog)
         self.settings_menu.addSeparator()
@@ -814,6 +833,7 @@ class LynxMainWindow(QMainWindow):
 
     def show_diagnostics(self) -> None:
         dialog = QDialog(self)
+        dialog.setFont(self.font())
         dialog.setWindowTitle("Performance diagnostics")
         layout = QVBoxLayout(dialog)
         values = QLabel()
@@ -846,17 +866,36 @@ class LynxMainWindow(QMainWindow):
             "File tools are read-only outside the project playground. Playground writes create new files only and refuse overwrites."
         )
 
+    def _preview_appearance(self, look: Appearance, image: QImage) -> None:
+        if look.accent != self.desktop.look.accent:
+            self.setStyleSheet(style_sheet(look))
+        self.desktop.configure(look, image)
+
+    def open_appearance_dialog(self) -> None:
+        if self.shutting_down:
+            return
+        original = self.desktop.look
+        image = self.desktop.art.image
+        dialog = AppearanceDialog(original, image, self)
+        dialog.preview_changed.connect(self._preview_appearance)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.settings = replace(self.settings, appearance=dialog.value())
+        else:
+            self._preview_appearance(original, image)
+        dialog.deleteLater()
+
     def open_model_settings_dialog(self) -> None:
         if self.shutting_down or self._turn:
             return
 
         old_settings = load_settings()
         dialog = ModelSettingsDialog(old_settings, self)
-
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-
-        new_settings = dialog.get_settings()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            new_settings = dialog.get_settings()
+        finally:
+            dialog.deleteLater()
         needs_restart = server_restart_required(old_settings, new_settings)
         try:
             save_settings(new_settings)
@@ -1002,7 +1041,7 @@ class LynxMainWindow(QMainWindow):
     def _append_role(self, role: str, text: str) -> tuple[int, int]:
         self._ensure_history()
         name = {
-            "user": getattr(self.settings, "user_name", "") or "You",
+            "user": self.settings.user_name or "You",
             "assistant": "Lynx",
             "system": "System",
             "error": "Error",
@@ -1045,7 +1084,7 @@ class LynxMainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.AccessibleTextRole, hit.title)
                 item.setData(Qt.ItemDataRole.UserRole, hit.conversation_id)
                 item.setData(Qt.ItemDataRole.UserRole + 1, hit.message_id)
-                label = search_label(hit, query, self.conversation_list.viewport().width())
+                label = search_label(hit, query, self.conversation_list.viewport())
                 item.setSizeHint(QSize(0, label.height()))
                 self.conversation_list.addItem(item)
                 self.conversation_list.setItemWidget(item, label)

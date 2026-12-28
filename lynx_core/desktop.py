@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QDir, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QFrame,
@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lynx_core.appearance import Appearance
+from lynx_core.appearance import ASSETS, Appearance
 from lynx_core.cold_signal import (
     CLEAR,
     ICE,
@@ -625,6 +625,7 @@ class StatusStrip(QWidget):
     def set_context(self, label: str, note: str, fraction: float) -> None:
         self.context.setText(label)
         self.context.setToolTip(note)
+        self.context.setAccessibleDescription(note)
         self.meter.setToolTip(note)
         self.meter.setAccessibleName(label)
         self.meter.fraction = fraction
@@ -656,7 +657,12 @@ class StatusStrip(QWidget):
                 right, (h - button.height()) // 2, button.width(), button.height()
             )
         elif self.home:
-            width = metrics.horizontalAdvance("NAVIGATESELECT") + round(204 * s)
+            width = (
+                metrics.horizontalAdvance("NAVIGATE")
+                + metrics.horizontalAdvance("SELECT")
+                + round(211 * round(34 * s) / 34)
+                + 4
+            )
             right -= width
             self.hints.setGeometry(right, round(h / 2 - 17 * s), width, round(34 * s))
         else:
@@ -712,9 +718,9 @@ class Desktop(QWidget):
         self.footer.arrange()
         self.update()
 
-    def configure(self, look: Appearance) -> None:
+    def configure(self, look: Appearance, decoded: QImage | None = None) -> None:
         self.look = self.footer.look = look
-        self.art.select(look.wallpaper_path())
+        self.art.select(look.wallpaper_path(), decoded)
         self._arrange()
         self.footer.bars.refresh()
         self.update()
@@ -740,6 +746,7 @@ class Desktop(QWidget):
 
 
 def style_sheet(look: Appearance) -> str:
+    QDir.setSearchPaths("lynxicons", [str(ASSETS)])
     return """
         QMainWindow, QDialog, QMessageBox, QWidget#history, QMenu {
             background: #071822; color: #EAF6FC;
@@ -766,6 +773,24 @@ def style_sheet(look: Appearance) -> str:
             color: #EAF6FC; border-radius: 4px;
         }
         QHeaderView::section { border-radius: 0; }
+        QFrame#accentLine { background-color: ACCENT; }
+        QSlider:horizontal { min-height: 22px; }
+        QSlider::groove:horizontal { height: 4px; background-color: #284957; }
+        QSlider::sub-page:horizontal { background-color: ACCENT; }
+        QSlider::handle:horizontal {
+            width: 12px; margin: -5px 0; background: #EAF6FC;
+            border: 1px solid ACCENT; border-radius: 6px;
+        }
+        QSlider::handle:horizontal:focus { background: ACCENT; border: 2px solid white; }
+        QComboBox::drop-down { border: none; width: 22px; }
+        QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button,
+        QDoubleSpinBox::down-button { border: none; width: 22px; }
+        QComboBox::down-arrow, QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+            image: url(lynxicons:chevron-down.svg); width: 11px; height: 7px;
+        }
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+            image: url(lynxicons:chevron-up.svg); width: 11px; height: 7px;
+        }
         QPushButton:hover, QTabBar::tab:hover { background: #174359; }
         QPushButton:disabled, QMenu::item:disabled, QLineEdit:disabled { color: #7B929F; }
         QTabBar::tab:selected, QPushButton:pressed, QPushButton:default, QMenu::item:selected {

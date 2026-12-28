@@ -34,6 +34,8 @@ CATEGORIES = ["general", "identity", "family", "preference", "project", "technic
 class FactEditor(QDialog):
     def __init__(self, row: dict | None = None, parent: QWidget | None = None):
         super().__init__(parent)
+        if parent:
+            self.setFont(parent.font())
         self.setWindowTitle("Edit memory" if row else "Add memory")
         self.resize(460, 220)
         self.category = QComboBox()
@@ -64,8 +66,12 @@ class FactEditor(QDialog):
 class MemoryManager(QDialog):
     def __init__(self, db: LynxDatabase, parent: QWidget | None = None):
         super().__init__(parent)
+        if parent:
+            self.setFont(parent.font())
         self.setWindowTitle("Memory Manager")
         self.resize(820, 510)
+        if parent:
+            self.resize(self.size().boundedTo(parent.size()))
         self.db = db
         self.source_target: tuple[int, int | None] | None = None
         self.rows: list[dict] = []

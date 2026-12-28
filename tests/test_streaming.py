@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase
@@ -211,6 +212,25 @@ class StreamingGuiTests(unittest.TestCase):
         window.load_conversation(other)
         window.home.resume.click()
         self.assertEqual(window.active_conversation_id, self.chat)
+
+        def restyle():
+            dialog = self.app.activeModalWidget()
+            try:
+                dialog.accent.setText("#FCB470")
+                dialog.size_slider.setValue(112)
+                dialog.apply.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        QTimer.singleShot(0, restyle)
+        window.appearance_action.trigger()
+        # The offscreen plugin has no window manager to reactivate the parent.
+        window.activateWindow()
+        self.wait(window.isActiveWindow)
+        self.assertEqual(window.settings.appearance.accent, "#FCB470")
+        self.assertIs(window.tts_service, self.tts)
+        self.tts.shutdown.assert_not_called()
         self.assertIs(original, window.chat_screen.document())
         self.assertFalse(token.event.is_set())
         self.assertEqual(window.selected_file_paths, ["one.txt"])

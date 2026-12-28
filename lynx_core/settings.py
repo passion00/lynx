@@ -13,10 +13,11 @@ import ipaddress
 import json
 import math
 import tempfile
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+from lynx_core.appearance import Appearance
 from lynx_core.paths import DATA_DIR
 
 SETTINGS_PATH = DATA_DIR / "settings.json"
@@ -54,6 +55,10 @@ class LynxSettings:
     tts_length_scale: float = 1.0
     tts_max_speech_chars: int = 4000
 
+    # Presentation only. Never infer a speaker label from private memory or the OS.
+    user_name: str = ""
+    appearance: Appearance = field(default_factory=Appearance)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -61,6 +66,7 @@ class LynxSettings:
     def from_dict(cls, data: dict[str, Any]) -> "LynxSettings":
         allowed = {field.name for field in fields(cls)}
         clean_data = {key: value for key, value in data.items() if key in allowed}
+        clean_data.setdefault("user_name", data.get("display_name", ""))
         settings = cls(**clean_data)
         settings.normalize()
         return settings
@@ -107,6 +113,9 @@ class LynxSettings:
             20_000,
             4000,
         )
+        name = self.user_name
+        self.user_name = name.strip()[:64] if isinstance(name, str) and name.isprintable() else ""
+        self.appearance = Appearance.from_value(self.appearance)
 
 
 def validate_host(host: str) -> None:
@@ -156,9 +165,19 @@ def load_settings(path: Path | None = None) -> LynxSettings:
 def save_settings(settings: LynxSettings, path: Path | None = None) -> None:
     """Replace atomically and preserve unrelated local configuration."""
     settings.normalize()
-    destination = path or SETTINGS_PATH
+    _save_fields(path or SETTINGS_PATH, settings.to_dict())
+
+
+def save_appearance(appearance: Appearance, path: Path | None = None) -> None:
+    """Update only desktop appearance, including when editing an older profile."""
+    _save_fields(path or SETTINGS_PATH, {"appearance": asdict(Appearance.from_value(appearance))})
+
+
+def _save_fields(destination: Path, updates: dict) -> None:
     values = _read_settings(destination)
-    values.update(settings.to_dict())
+    if isinstance(values.get("appearance"), dict) and "appearance" in updates:
+        updates["appearance"] = {**values["appearance"], **updates["appearance"]}
+    values.update(updates)
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=destination.parent, delete=False

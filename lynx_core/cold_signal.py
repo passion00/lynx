@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QRadialGradient,
 )
 
 from lynx_core.appearance import ASSETS, BUNDLED, Appearance
@@ -273,10 +274,13 @@ class Artwork:
         self._cache: dict[bool, QPixmap] = {}
         self._key = None
 
-    def select(self, path: Path) -> None:
-        if self.path != path:
+    def select(self, path: Path, decoded: QImage | None = None) -> None:
+        """Share a decoded image between the editor and desktop without copying pixels."""
+        if self.path != path or (
+            decoded is not None and decoded.cacheKey() != self.image.cacheKey()
+        ):
             self.path = path
-            self.image = load_artwork(path)
+            self.image = decoded if decoded is not None else load_artwork(path)
             self._cache.clear()
 
     def frame(self, size: QSize, ratio: float, look: Appearance, home: bool) -> QPixmap:
@@ -310,6 +314,12 @@ class Artwork:
             width = self.image.width() * height / self.image.height()
             target = min(w * (0.79 if home else 0.83), w - width * 0.135)
             left = max(w - width, target - width * (0.72 if bundled else 0.61))
+            if home:
+                # Let the sky show through beneath the fur, keeping the menu dark.
+                light = QRadialGradient(QPointF(target, h * 0.14), h * 0.75)
+                light.setColorAt(0, QColor(100, 133, 155, min(185, 3 * look.home_opacity)))
+                light.setColorAt(1, QColor(20, 47, 64, 0))
+                p.fillRect(area, light)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.setOpacity((look.home_opacity if home else look.chat_opacity) / 100)
             p.drawImage(QRectF(left, top, width, height), self.image)
@@ -318,14 +328,22 @@ class Artwork:
                 _shade(p, area, ((0, 255), (left / w, 255), (min(1, left / w + 0.24), 0)))
         _shade(p, area, ((0, 153), (0.25, 105 if home else 170), (0.66, 0)))
         if home:
-            shade = 255 if self.path == BUNDLED else 95
+            extra = max(0, look.home_opacity - 65)
+            if extra:
+                _shade(p, area, ((0, 3 * extra), (0.45, 3 * extra), (0.64, 0)))
+            shade = 255 if self.path == BUNDLED else 95 + 2 * extra
             _shade(
                 p,
                 area,
-                ((0, shade), (0.067, shade), (0.16, 0), (0.68, 0), (0.91, 155), (1, 228)),
+                ((0, shade), (0.067, shade), (0.135, 0), (0.68, 0), (0.91, 155), (1, 228)),
                 vertical=True,
             )
         else:
+            # Preserve legibility over snow or a bright custom image, even at
+            # the top of the slider. Only the wallpaper receives this wash.
+            opacity = look.chat_opacity
+            if opacity > 25:
+                p.fillRect(area, QColor(3, 14, 21, round(207 * (opacity - 25) / opacity)))
             _shade(
                 p,
                 area,
