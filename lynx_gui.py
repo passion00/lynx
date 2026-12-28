@@ -11,7 +11,7 @@ from pathlib import Path
 from time import monotonic
 
 from PySide6.QtCore import QObject, QSize, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QAction, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -21,25 +21,22 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
-    QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
-    QPushButton,
     QSpinBox,
-    QSplitter,
     QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
+from lynx_core.appearance import Appearance
 from lynx_core.context_budget import (
     ContextOverflow,
     ContextPlan,
@@ -58,6 +55,7 @@ from lynx_core.conversation_titles import (
     generate_semantic_title,
 )
 from lynx_core.database import LynxDatabase
+from lynx_core.desktop import Desktop, style_sheet
 from lynx_core.diagnostics import Diagnostics
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.file_tool_router import run_autonomous_file_tool
@@ -630,22 +628,22 @@ class LynxMainWindow(QMainWindow):
 
         self.settings = load_settings()
         self.diagnostics = Diagnostics()
-        self.create_menu_bar()
-
+        self.setMinimumSize(720, 510)
         self.db = LynxDatabase()
-        recent_conversations = self.db.list_recent_conversations()
-        if recent_conversations:
-            self.active_conversation_id = int(recent_conversations[0]["id"])
-        else:
-            self.active_conversation_id = self.db.start_conversation(title="New Conversation")
+        self.active_conversation_id, self._can_resume = self.db.desktop_conversation()
 
-        self.memory = build_active_memory_from_history([])
-        # This transcript is used only for shutdown summary.
-        self.session_messages_for_summary: list[dict[str, str]] = []
+        # Build only bounded context at launch. The first visit to Chat lays
+        # out the full transcript. Subsequent page changes keep it intact.
+        self._history_pending = self._can_resume
+        self.memory = build_active_memory_from_history(
+            self.db.recent_history(self.active_conversation_id)
+        )
+        self.session_messages_for_summary = self.memory.get_messages()[1:]
 
         self._threads: dict[QThread, QObject] = {}
         self._turn: tuple[int, int, str] | None = None
         self._cancel: Cancellation | None = None
+        self._restart_requested = False
         self._completed_chats: set[int] = set()
         self._stream_start: int | None = None
         self._stream_end = 0
@@ -672,28 +670,55 @@ class LynxMainWindow(QMainWindow):
         self.tts_service: TextToSpeechService | None = None
 
         self.message_spans: dict[int, tuple[int, int]] = {}
-        self.chat_screen = QTextEdit()
-        self.chat_screen.setReadOnly(True)
-        self.chat_screen.document().setDocumentMargin(10)
+        self.desktop = Desktop(Appearance())
+        self.setCentralWidget(self.desktop)
+        self.home = self.desktop.home
+        self.chat = self.desktop.chat
+        self.footer = self.desktop.footer
+        self.setStyleSheet(style_sheet(self.desktop.look))
+        self._connect_controls()
+        self.preview_context()
+        self.refresh_conversation_sidebar()
+        self.configure_tts(self.settings, show_unavailable=True)
+        self.footer.set_model(self.settings.model_name)
+        self.footer.set_status("Starting…", busy=True)
+        self.set_input_enabled(False)
+        self.show_home()
+        self.start_server_in_background()
 
-        self.thinking_label = QLabel("Thinking")
-        self.thinking_panel = QTextEdit()
-        self.thinking_panel.setReadOnly(True)
-        self.thinking_panel.setMinimumHeight(70)
-        self.thinking_panel.setMaximumHeight(105)
-        self.thinking_panel.setPlaceholderText(
-            "Actual model reasoning appears here when the model exposes it."
-        )
-        self.thinking_panel.setStyleSheet(
-            "QTextEdit { background: #20242b; color: #d9dde5; border: 1px solid #555; }"
-        )
+    def _connect_controls(self) -> None:
+        self.home.resume.clicked.connect(self.show_chat)
+        self.home.new.clicked.connect(self.start_new_conversation)
+        self.home.history.clicked.connect(self.show_history)
+        self.home.memory.clicked.connect(self.open_memory_manager)
+        self.home.settings.clicked.connect(self.show_settings)
+        self.home.exit.clicked.connect(self.request_shutdown)
+        self.chat.home.clicked.connect(self.show_home)
+        self.chat.settings.clicked.connect(self.show_settings)
 
-        self.new_chat_button = QPushButton("+ New Chat")
+        self.settings_menu = QMenu(self)
+        self.model_action = self.settings_menu.addAction("Model settings…")
+        self.model_action.triggered.connect(self.open_model_settings_dialog)
+        self.settings_menu.addSeparator()
+        self.memory_action = self.settings_menu.addAction("Memory Manager…")
+        self.memory_action.setShortcut("Ctrl+M")
+        self.memory_action.triggered.connect(self.open_memory_manager)
+        self.addAction(self.memory_action)
+        self.settings_menu.addAction("Performance diagnostics…", self.show_diagnostics)
+        self.settings_menu.addAction("Autonomous file tools", self.show_file_tool_help)
+        self.exit_action = QAction("Exit", self)
+        self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
+        self.exit_action.triggered.connect(self.request_shutdown)
+        self.addAction(self.exit_action)
+
+        self.chat_screen = self.chat.transcript
+        self.thinking_label = self.chat.thinking_label
+        self.thinking_panel = self.chat.thinking
+        self.thinking_panel.textChanged.connect(self._show_thinking)
+        panel = self.chat.history
+        self.new_chat_button = panel.new_chat
         self.new_chat_button.clicked.connect(self.start_new_conversation)
-
-        self.conversation_search = QLineEdit()
-        self.conversation_search.setPlaceholderText("Search titles and messages")
-        self.conversation_search.setClearButtonEnabled(True)
+        self.conversation_search = panel.search
         self.search_limit = 100
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
@@ -701,167 +726,91 @@ class LynxMainWindow(QMainWindow):
         self.search_timer.timeout.connect(self.refresh_conversation_sidebar)
         self.conversation_search.textChanged.connect(self._queue_search)
         self.conversation_search.returnPressed.connect(self.refresh_conversation_sidebar)
-        self.rename_button = QPushButton("Rename…")
+        self.rename_button = panel.rename
         self.rename_button.clicked.connect(self.rename_conversation)
-        self.delete_button = QPushButton("Delete…")
+        self.delete_button = panel.delete
         self.delete_button.clicked.connect(self.delete_conversation)
-        self.memory_button = QPushButton("Memory Manager")
+        self.memory_button = panel.memory
         self.memory_button.clicked.connect(self.open_memory_manager)
-        self.conversation_list = QListWidget()
-        self.conversation_list.setSpacing(2)
-        self.conversation_list.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-        )
+        self.conversation_list = panel.conversations
         self.conversation_list.itemClicked.connect(self.open_conversation_item)
         self.conversation_list.itemActivated.connect(self.open_conversation_item)
+        self.exit_button = panel.exit
+        self.exit_button.clicked.connect(self.request_shutdown)
 
-        self.context_label = QLabel()
-        self.context_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.context_label = self.footer.context
         self.context_timer = QTimer(self)
         self.context_timer.setSingleShot(True)
         self.context_timer.setInterval(120)
         self.context_timer.timeout.connect(self.preview_context)
-        self.input_box = QLineEdit()
-        self.input_box.setMaxLength(2_147_483_647)
+        composer = self.chat.composer
+        self.input_box = composer.input
         self.input_box.textChanged.connect(self._queue_preview)
-        self.input_box.setPlaceholderText("Type your message here...")
         self.input_box.returnPressed.connect(self.send_message)
-
-        self.send_button = QPushButton("Send")
+        self.send_button = composer.send
         self.send_button.clicked.connect(self.send_message)
-
-        self.browse_button = QPushButton("Browse")
+        self.browse_button = composer.attach
         self.browse_button.clicked.connect(self.browse_files)
-
-        self.voice_toggle_button = QPushButton("Voice: Off")
-        self.voice_toggle_button.setCheckable(True)
+        self.voice_toggle_button = self.chat.voice
         self.voice_toggle_button.clicked.connect(self.toggle_voice)
-
-        self.stop_generation_button = QPushButton("Stop Generation")
-        self.stop_generation_button.setEnabled(False)
+        self.stop_generation_button = composer.stop
         self.stop_generation_button.clicked.connect(self.stop_generation)
-
-        self.stop_voice_button = QPushButton("Stop Voice")
+        self.stop_voice_button = composer.stop_voice
         self.stop_voice_button.clicked.connect(self.stop_voice)
-
-        self.attachment_list = QListWidget()
-        self.attachment_list.setMaximumHeight(90)
-        self.attachment_list.setVisible(False)
-
-        self.remove_attachment_button = QPushButton("Remove selected")
+        self.attachment_list = self.chat.attachments
+        self.remove_attachment_button = self.chat.remove
         self.remove_attachment_button.clicked.connect(self.remove_selected_attachment)
-        self.remove_attachment_button.setVisible(False)
-
-        self.retry_button = QPushButton("Retry server")
+        self.retry_button = self.footer.retry
         self.retry_button.clicked.connect(self.restart_server_in_background)
-        self.retry_button.hide()
-
-        self.exit_button = QPushButton("Exit")
-        self.exit_button.clicked.connect(self.request_shutdown)
-        self.exit_action = QAction("Exit", self)
-        self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
-        self.exit_action.triggered.connect(self.request_shutdown)
-        self.addAction(self.exit_action)
-        self.skip_summary_button = QPushButton("Skip summary")
+        self.skip_summary_button = self.footer.skip
         self.skip_summary_button.clicked.connect(self.skip_summary)
-        self.skip_summary_button.hide()
+        self.status_label = self.footer.status
 
-        self.status_label = QLabel("Starting Lynx model server...")
+    def show_home(self) -> None:
+        if self.shutting_down:
+            return
+        self.desktop.stack.setCurrentWidget(self.home)
+        can_resume = bool(self._can_resume or self._turn or self.message_spans
+                          or self.input_box.text() or self.selected_file_paths)
+        self.home.resume.setEnabled(can_resume)
+        self.home.select(self.home.resume if can_resume else self.home.new)
 
-        input_layout = QHBoxLayout()
-        input_layout.addWidget(self.input_box)
-        input_layout.addWidget(self.send_button)
-        self.composer_layout = input_layout
+    def show_chat(self) -> None:
+        if self.shutting_down:
+            return
+        self.desktop.stack.setCurrentWidget(self.chat)
+        self._ensure_history()
+        if self._turn:
+            self.stop_generation_button.setFocus()
+        elif self.chat.menu.isChecked():
+            self.conversation_search.setFocus()
+        else:
+            self.input_box.setFocus()
 
-        conversation_layout = QVBoxLayout()
-        conversation_layout.addWidget(self.thinking_label)
-        conversation_layout.addWidget(self.thinking_panel)
-        conversation_layout.addWidget(self.chat_screen)
-        conversation_layout.addWidget(self.attachment_list)
-        conversation_layout.addLayout(input_layout)
-        status_layout = QHBoxLayout()
-        status_layout.addWidget(self.status_label, 1)
-        status_layout.addWidget(self.context_label)
-        conversation_layout.addLayout(status_layout)
+    def show_history(self) -> None:
+        self.show_chat()
+        self.chat.menu.setChecked(True)
 
-        conversation_widget = QWidget()
-        conversation_widget.setLayout(conversation_layout)
+    def show_settings(self) -> None:
+        button = self.home.settings if self.desktop.at_home else self.chat.settings
+        self.settings_menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
 
-        toolbar_layout = QVBoxLayout()
-        toolbar_layout.addWidget(self.stop_generation_button)
-        toolbar_layout.addWidget(self.browse_button)
-        toolbar_layout.addWidget(self.remove_attachment_button)
-        toolbar_layout.addWidget(self.memory_button)
-        toolbar_layout.addWidget(self.voice_toggle_button)
-        toolbar_layout.addWidget(self.stop_voice_button)
-        toolbar_layout.addWidget(self.retry_button)
-        toolbar_layout.addWidget(self.skip_summary_button)
-        toolbar_layout.addWidget(self.exit_button)
-        toolbar_layout.addStretch(1)
-        self.auxiliary_toolbar_layout = toolbar_layout
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and not self.shutting_down:
+            if self.desktop.at_home:
+                if self.home.resume.isEnabled():
+                    self.show_chat()
+            elif self.chat.menu.isChecked():
+                self.chat.menu.setChecked(False)
+            else:
+                self.show_home()
+            return
+        super().keyPressEvent(event)
 
-        toolbar_widget = QWidget()
-        toolbar_widget.setLayout(toolbar_layout)
-        toolbar_widget.setMinimumWidth(120)
-        toolbar_widget.setMaximumWidth(170)
-
-        central_layout = QHBoxLayout()
-        central_layout.setContentsMargins(0, 0, 0, 0)
-        central_layout.addWidget(conversation_widget, 1)
-        central_layout.addWidget(toolbar_widget)
-
-        central_widget = QWidget()
-        central_widget.setLayout(central_layout)
-
-        sidebar_layout = QVBoxLayout()
-        sidebar_layout.addWidget(self.new_chat_button)
-        sidebar_layout.addWidget(self.conversation_search)
-        sidebar_layout.addWidget(self.conversation_list)
-        actions = QHBoxLayout()
-        actions.addWidget(self.rename_button)
-        actions.addWidget(self.delete_button)
-        sidebar_layout.addLayout(actions)
-
-        sidebar_widget = QWidget()
-        sidebar_widget.setLayout(sidebar_layout)
-        sidebar_widget.setMinimumWidth(190)
-        sidebar_widget.setMaximumWidth(320)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(sidebar_widget)
-        splitter.addWidget(central_widget)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([220, 680])
-        self.setCentralWidget(splitter)
-
-        self.load_conversation(self.active_conversation_id, clear_attachments=False)
-        self.refresh_conversation_sidebar()
-        self.configure_tts(self.settings, show_unavailable=True)
-
-        self.set_input_enabled(False)
-        self.append_system_message("Starting Lynx model server. This may take a while...")
-
-        self.start_server_in_background()
-
-    def create_menu_bar(self) -> None:
-        settings_menu = self.menuBar().addMenu("Settings")
-
-        model_settings_action = QAction("Model settings...", self)
-        model_settings_action.triggered.connect(self.open_model_settings_dialog)
-        settings_menu.addAction(model_settings_action)
-
-        tools_menu = self.menuBar().addMenu("Tools")
-        self.memory_action = QAction("Memory Manager…", self)
-        self.memory_action.setShortcut("Ctrl+M")
-        self.memory_action.triggered.connect(self.open_memory_manager)
-        tools_menu.addAction(self.memory_action)
-        diagnostics = QAction("Performance diagnostics…", self)
-        diagnostics.triggered.connect(self.show_diagnostics)
-        tools_menu.addAction(diagnostics)
-        file_help_action = QAction("Autonomous file tools", self)
-        file_help_action.triggered.connect(self.show_file_tool_help)
-        tools_menu.addAction(file_help_action)
+    def _show_thinking(self) -> None:
+        visible = not self.thinking_panel.document().isEmpty()
+        self.thinking_label.setVisible(visible)
+        self.thinking_panel.setVisible(visible)
 
     def show_diagnostics(self) -> None:
         dialog = QDialog(self)
@@ -888,6 +837,7 @@ class LynxMainWindow(QMainWindow):
         dialog.show()
 
     def show_file_tool_help(self) -> None:
+        self.show_chat()
         self.append_system_message(
             "Autonomous file tools: read file: /path/to/file | inspect file: /path/to/file | "
             "list directory: /path/to/folder | ls: /path/to/folder | "
@@ -897,7 +847,7 @@ class LynxMainWindow(QMainWindow):
         )
 
     def open_model_settings_dialog(self) -> None:
-        if self.shutting_down or self._cancel:
+        if self.shutting_down or self._turn:
             return
 
         old_settings = load_settings()
@@ -916,18 +866,21 @@ class LynxMainWindow(QMainWindow):
             )
             return
         self.settings = new_settings
+        self.footer.set_model(new_settings.model_name)
         self.preview_context()
-        self.configure_tts(new_settings, show_unavailable=new_settings.tts_enabled)
+        if any(
+            getattr(old_settings, key) != value
+            for key, value in new_settings.to_dict().items() if key.startswith("tts_")
+        ):
+            self.configure_tts(new_settings, show_unavailable=new_settings.tts_enabled)
 
         if needs_restart:
-            self.append_system_message(
-                "Settings saved. Restarting model server so the new model/server settings apply."
-            )
-            self.restart_server_in_background()
-        else:
-            self.append_system_message(
-                "Settings saved. New chat settings will apply to the next answer."
-            )
+            if self._cancel:
+                # Let the current startup release the scheduler and owned child first.
+                self._restart_requested = True
+                self._cancel.cancel()
+            else:
+                self.restart_server_in_background()
 
     def configure_tts(
         self,
@@ -953,7 +906,7 @@ class LynxMainWindow(QMainWindow):
                     self.append_system_message(f"Voice unavailable: {error}.")
         self.voice_toggle_button.blockSignals(True)
         self.voice_toggle_button.setChecked(self.voice_enabled)
-        self.voice_toggle_button.setText("Voice: On" if self.voice_enabled else "Voice: Off")
+        self._update_voice_button()
         self.voice_toggle_button.blockSignals(False)
 
     def toggle_voice(self, enabled: bool) -> None:
@@ -963,14 +916,14 @@ class LynxMainWindow(QMainWindow):
             error = self.tts_service.availability_error()
             if error:
                 self.voice_toggle_button.setChecked(False)
-                self.voice_toggle_button.setText("Voice: Off")
                 self.voice_enabled = False
+                self._update_voice_button()
                 self.append_error_message(f"Voice unavailable: {error}.")
                 return
         else:
             self.tts_service.stop()
         self.voice_enabled = enabled
-        self.voice_toggle_button.setText("Voice: On" if enabled else "Voice: Off")
+        self._update_voice_button()
         settings = load_settings()
         settings.tts_enabled = enabled
         try:
@@ -979,6 +932,12 @@ class LynxMainWindow(QMainWindow):
         except (OSError, ValueError):
             self.append_error_message("The voice toggle applies to this session only.")
 
+    def _update_voice_button(self) -> None:
+        name = "Voice on" if self.voice_enabled else "Voice off"
+        self.voice_toggle_button.setAccessibleName(name)
+        self.voice_toggle_button.setToolTip(name + " · Toggle Piper speech")
+        self.stop_voice_button.setVisible(self.voice_enabled)
+
     def stop_voice(self) -> None:
         if self.tts_service is not None:
             self.tts_service.stop()
@@ -986,7 +945,7 @@ class LynxMainWindow(QMainWindow):
     def on_tts_error(self, message: str) -> None:
         self.voice_enabled = False
         self.voice_toggle_button.setChecked(False)
-        self.voice_toggle_button.setText("Voice: Off")
+        self._update_voice_button()
         self.append_error_message(message)
 
     @Slot(int)
@@ -1030,48 +989,50 @@ class LynxMainWindow(QMainWindow):
     def restart_server_in_background(self) -> None:
         if self._cancel or self.shutting_down:
             return
+        self._restart_requested = False
+        self.retry_button.hide()
         self.set_input_enabled(False)
-        self.status_label.setText("Restarting local server…")
+        self.footer.set_status("Restarting…", busy=True)
         self._start_worker(
             StartServerWorker(self.scheduler, restart=True),
             self.on_server_ready,
             self.on_server_error,
         )
 
-    def append_system_message(self, text: str) -> None:
-        self.chat_screen.append(f"<b>System:</b> {self.escape_html(text)}")
-        self.scroll_to_bottom()
-
     def _append_role(self, role: str, text: str) -> tuple[int, int]:
-        cursor = QTextCursor(self.chat_screen.document())
-        cursor.movePosition(QTextCursor.MoveOperation.End)
-        if cursor.position():
-            block = QTextBlockFormat()
-            block.setTopMargin(8)
-            cursor.insertBlock(block)
-        cursor.insertHtml(f"<b>{role}:</b>")
-        cursor.insertText(" ", QTextCharFormat())
-        start = cursor.position()
-        cursor.insertText(text, QTextCharFormat())
+        self._ensure_history()
+        name = {
+            "user": getattr(self.settings, "user_name", "") or "You",
+            "assistant": "Lynx",
+            "system": "System",
+            "error": "Error",
+        }[role]
+        span = self.chat_screen.append_message(role, name, text)
         if self.chat_screen.updatesEnabled():
             self.scroll_to_bottom()
-        return start, cursor.position()
+        return span
 
     def append_user_message(self, text: str) -> tuple[int, int]:
-        return self._append_role("You", text)
+        return self._append_role("user", text)
 
     def append_lynx_message(self, text: str) -> tuple[int, int]:
-        return self._append_role("Lynx", normalize_display_text(text))
+        return self._append_role("assistant", normalize_display_text(text))
+
+    def append_system_message(self, text: str) -> None:
+        self._append_role("system", text)
 
     def append_error_message(self, text: str) -> None:
-        self.chat_screen.append(f"<b>Error:</b> {self.escape_html(text)}")
-        self.scroll_to_bottom()
+        self._append_role("error", text)
 
     def _queue_search(self) -> None:
+        if self.shutting_down:
+            return
         self.search_limit = 100
         self.search_timer.start()
 
     def refresh_conversation_sidebar(self) -> None:
+        if self.shutting_down:
+            return
         self.search_timer.stop()
         query = self.conversation_search.text().strip()
         self.conversation_list.blockSignals(True)
@@ -1112,10 +1073,16 @@ class LynxMainWindow(QMainWindow):
         if self.shutting_down or self._turn:
             return
         self.conversation_search.clear()
-        self.load_conversation(self.db.start_conversation())
+        chat, _ = self.db.desktop_conversation(new=True)
+        if chat != self.active_conversation_id:
+            self.load_conversation(chat)
+        self.chat.menu.setChecked(False)
+        self.show_chat()
         self.refresh_conversation_sidebar()
 
     def open_conversation_item(self, item: QListWidgetItem) -> None:
+        if self._turn or self.shutting_down:
+            return
         chat = item.data(Qt.ItemDataRole.UserRole)
         if chat is None:
             self.search_limit += 100
@@ -1123,11 +1090,13 @@ class LynxMainWindow(QMainWindow):
             return
         if chat != self.active_conversation_id:
             self.load_conversation(chat)
+        self.show_chat()
         message_id = item.data(Qt.ItemDataRole.UserRole + 1)
         if message_id:
             self.navigate_to_message(message_id, self.conversation_search.text().strip())
 
     def navigate_to_message(self, message_id: int, query: str = "") -> None:
+        self._ensure_history()
         if message_id not in self.message_spans:
             return
         start, end = self.message_spans[message_id]
@@ -1192,8 +1161,8 @@ class LynxMainWindow(QMainWindow):
         self._completed_chats.discard(chat)
         if self.active_conversation_id == chat:
             self.stop_voice()
-            recent = self.db.list_recent_conversations(limit=1)
-            self.load_conversation(recent[0]["id"] if recent else self.db.start_conversation())
+            next_chat, self._can_resume = self.db.desktop_conversation()
+            self.load_conversation(next_chat)
         self.conversation_search.clear()
         self.refresh_conversation_sidebar()
 
@@ -1205,6 +1174,7 @@ class LynxMainWindow(QMainWindow):
         dialog.exec()
         self.tts_events.memory_changed.disconnect(dialog.refresh)
         if dialog.source_target:
+            self.show_chat()
             chat, message = dialog.source_target
             self.conversation_search.clear()
             if self.active_conversation_id != chat:
@@ -1218,6 +1188,11 @@ class LynxMainWindow(QMainWindow):
         self.session_messages_for_summary = self.memory.get_messages()[1:]
         self.preview_context()
         dialog.deleteLater()
+
+    def _ensure_history(self) -> None:
+        if self._history_pending:
+            self._history_pending = False
+            self.load_conversation(self.active_conversation_id, clear_attachments=False)
 
     def load_conversation(
         self,
@@ -1234,6 +1209,7 @@ class LynxMainWindow(QMainWindow):
             )
             return
 
+        self._history_pending = False
         messages = self.db.get_conversation_messages(conversation_id)
         visible_messages = [
             message for message in messages if message.get("role") in {"user", "assistant"}
@@ -1248,11 +1224,12 @@ class LynxMainWindow(QMainWindow):
         self.message_spans.clear()
         self.chat_screen.clear()
         self.thinking_panel.clear()
-        self.input_box.clear()
         if clear_attachments:
+            self.input_box.clear()
             self.clear_attachments()
 
         self.chat_screen.setUpdatesEnabled(False)
+        self.chat_screen.document().setLayoutEnabled(False)
         try:
             for message in visible_messages:
                 append = (
@@ -1262,6 +1239,7 @@ class LynxMainWindow(QMainWindow):
                 )
                 self.message_spans[message["id"]] = append(message["content"])
         finally:
+            self.chat_screen.document().setLayoutEnabled(True)
             self.chat_screen.setUpdatesEnabled(True)
         self.scroll_to_bottom()
         self.preview_context()
@@ -1296,13 +1274,11 @@ class LynxMainWindow(QMainWindow):
         omitted: int,
     ) -> None:
         prefix = "≈" if estimated else ""
-        self.context_label.setText(
-            f"Context: {prefix}{used:,} / {window:,} tokens ({100 * used / window:.1f}%)"
-        )
-        note = f"{reserve:,} tokens reserved for the reply. {omitted} older items omitted."
+        note = (f"{100 * used / window:.1f}% of context. {reserve:,} tokens reserved for the "
+                f"reply. {omitted} older items omitted.")
         if estimated:
             note += " Conservative estimate. Tool results and attachments are counted on Send."
-        self.context_label.setToolTip(note)
+        self.footer.set_context(f"CONTEXT   {prefix}{used:,} / {window:,}", note, used / window)
 
     def browse_files(self) -> None:
         file_paths, _ = QFileDialog.getOpenFileNames(
@@ -1358,22 +1334,23 @@ class LynxMainWindow(QMainWindow):
         scrollbar.setValue(scrollbar.maximum())
 
     def set_input_enabled(self, enabled: bool) -> None:
-        self.input_box.setEnabled(enabled)
+        # A loading model only gates Send. A live turn owns its chat and attachments.
+        editable = not self._turn and not self.shutting_down
+        for control in (
+            self.input_box, self.browse_button, self.remove_attachment_button,
+            self.new_chat_button, self.home.new, self.conversation_list,
+            self.conversation_search, self.rename_button, self.delete_button,
+            self.memory_action, self.memory_button, self.home.memory, self.model_action,
+        ):
+            control.setEnabled(editable)
         self.retry_button.setEnabled(enabled)
-        self.browse_button.setEnabled(enabled)
-        self.remove_attachment_button.setEnabled(enabled)
         self.send_button.setEnabled(enabled)
-        self.new_chat_button.setEnabled(enabled)
-        self.conversation_list.setEnabled(enabled)
-        self.conversation_search.setEnabled(enabled)
-        self.rename_button.setEnabled(enabled)
-        self.delete_button.setEnabled(enabled)
-        self.memory_action.setEnabled(enabled)
-        self.memory_button.setEnabled(enabled)
+        self.send_button.setVisible(not self._turn)
+        self.stop_generation_button.setVisible(bool(self._turn))
 
-    @staticmethod
-    def escape_html(text: str) -> str:
-        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    def _focus_draft(self) -> None:
+        if not self.desktop.at_home and not self.chat.menu.isChecked():
+            self.input_box.setFocus()
 
     def start_server_in_background(self) -> None:
         self._start_worker(
@@ -1385,19 +1362,24 @@ class LynxMainWindow(QMainWindow):
         self._cancel = None
         if self.shutting_down:
             return
+        if self._restart_requested:
+            self.restart_server_in_background()
+            return
         self.scheduler.wake()
         self.retry_button.hide()
-        self.status_label.setText("Lynx model server is ready.")
-        self.append_system_message("Lynx is ready.")
+        self.footer.set_status("Ready")
         self.set_input_enabled(True)
-        self.input_box.setFocus()
+        self._focus_draft()
 
     @Slot(str)
     def on_server_error(self, error: str) -> None:
         self._cancel = None
+        if self._restart_requested:
+            self.restart_server_in_background()
+            return
         if not self.shutting_down:
             self.retry_button.show()
-            self.status_label.setText("Model unavailable.")
+            self.footer.set_status("Model unavailable")
             self.append_error_message(error)
             self.set_input_enabled(True)
 
@@ -1407,6 +1389,7 @@ class LynxMainWindow(QMainWindow):
         text = self.input_box.text()
         if not text.strip():
             return
+        self._ensure_history()
         self.diagnostics.begin()
         chat = self.active_conversation_id
         try:
@@ -1420,7 +1403,7 @@ class LynxMainWindow(QMainWindow):
         self.thinking_panel.clear()
         self.input_box.clear()
         self.set_input_enabled(False)
-        self.status_label.setText("Generating…")
+        self.footer.set_status("Generating…", busy=True)
         self.message_spans[message_id] = self.append_user_message(text)
         self.memory.add_user_message(text)
         self.session_messages_for_summary.append({"role": "user", "content": text})
@@ -1448,9 +1431,9 @@ class LynxMainWindow(QMainWindow):
         self._start_worker(worker, self.on_answer_ready, self.on_answer_error)
 
     def stop_generation(self) -> None:
-        if self._cancel:
+        if self._cancel and self._turn and not self.shutting_down:
             self.stop_generation_button.setEnabled(False)
-            self.status_label.setText("Stopping generation…")
+            self.footer.set_status("Stopping generation…", busy=True)
             self._cancel.cancel()
 
     @Slot(str)
@@ -1466,36 +1449,31 @@ class LynxMainWindow(QMainWindow):
         bar = self.chat_screen.verticalScrollBar()
         follow = bar.maximum() - bar.value() < 8
         if self._stream_start is None:
-            self.chat_screen.append("<b>Lynx:</b>")
-            cursor = QTextCursor(self.chat_screen.document())
-            cursor.movePosition(QTextCursor.MoveOperation.End)
-            cursor.insertText(" ", QTextCharFormat())
-            self._stream_start = self._stream_end = cursor.position()
-        cursor = QTextCursor(self.chat_screen.document())
-        cursor.setPosition(self._stream_end)
-        cursor.insertText(text, QTextCharFormat())
-        self._stream_end = cursor.position()
+            self._stream_start, self._stream_end = self.chat_screen.append_message(
+                "assistant", "Lynx", ""
+            )
+        self._stream_end = self.chat_screen.insert_reply(self._stream_end, self._stream_end, text)
         self._streamed.append(text)
         if text.strip():
             self.diagnostics.visible()
         if follow:
             self.scroll_to_bottom()
 
-    def _finish_stream(self, answer: str | None = None) -> None:
+    def _finish_stream(self, answer: str | None = None) -> tuple[int, int] | None:
+        span = None
         if answer is not None:
             if self._stream_start is None:
-                self.append_lynx_message(answer)
-            elif "".join(self._streamed) != answer:
-                # Normalize the completed Unicode string once. Replace only this
-                # span, leaving later tool notices and existing history untouched.
-                cursor = QTextCursor(self.chat_screen.document())
-                cursor.setPosition(self._stream_start)
-                cursor.setPosition(self._stream_end, QTextCursor.MoveMode.KeepAnchor)
-                cursor.insertText(answer, QTextCharFormat())
-                self._stream_end = cursor.position()
+                span = self.append_lynx_message(answer)
+            else:
+                if "".join(self._streamed) != answer:
+                    self._stream_end = self.chat_screen.insert_reply(
+                        self._stream_start, self._stream_end, answer
+                    )
+                span = self._stream_start, self._stream_end
         self._stream_start = None
         self._streamed.clear()
         self.stop_generation_button.setEnabled(False)
+        return span
 
     @Slot(str)
     def on_reasoning_update(self, reasoning_delta: str) -> None:
@@ -1525,6 +1503,7 @@ class LynxMainWindow(QMainWindow):
         if self.shutting_down or (self._cancel and self._cancel.event.is_set()):
             self.on_answer_error("Generation stopped.")
             return
+        self._ensure_history()
         answer = normalize_display_text(answer)
         chat, message_id, text = self._turn or (self.active_conversation_id, None, "")
         self._turn = None
@@ -1553,16 +1532,10 @@ class LynxMainWindow(QMainWindow):
             self.clear_attachments()
             self.memory.add_assistant_message(answer)
             self.session_messages_for_summary.append({"role": "assistant", "content": answer})
-            before = self._stream_start
-            self._finish_stream(answer)
+            span = self._finish_stream(answer)
             self.diagnostics.visible()
-            if reply_id:
-                end = (
-                    self._stream_end
-                    if before is not None
-                    else self.chat_screen.document().characterCount() - 1
-                )
-                self.message_spans[reply_id] = (end - len(answer.encode("utf-16-le")) // 2, end)
+            if reply_id and span:
+                self.message_spans[reply_id] = span
             if self.voice_enabled and self.tts_service is not None:
                 try:
                     self.tts_service.speak(answer)
@@ -1572,9 +1545,9 @@ class LynxMainWindow(QMainWindow):
                 self.append_system_message(f"File tool used: {file_tool_title}.")
         self.diagnostics.finish()
         self.retry_button.hide()
-        self.status_label.setText("Ready.")
+        self.footer.set_status("Ready")
         self.set_input_enabled(True)
-        self.input_box.setFocus()
+        self._focus_draft()
         self.thinking_panel.clear()
 
     @Slot(str)
@@ -1600,9 +1573,9 @@ class LynxMainWindow(QMainWindow):
                 if not error.startswith("Context limit."):
                     self.retry_button.show()
                 self.append_error_message(error)
-            self.status_label.setText("Ready.")
+            self.footer.set_status("Ready" if self.retry_button.isHidden() else "Request failed")
             self.set_input_enabled(True)
-            self.input_box.setFocus()
+            self._focus_draft()
 
     @Slot()
     def request_shutdown(self) -> None:
@@ -1616,8 +1589,9 @@ class LynxMainWindow(QMainWindow):
         self.stop_generation_button.setEnabled(False)
         self.voice_toggle_button.setEnabled(False)
         self.stop_voice_button.setEnabled(False)
-        self.menuBar().setEnabled(False)
-        self.status_label.setText("Stopping workers…")
+        self.desktop.stack.setEnabled(False)
+        self.retry_button.hide()
+        self.footer.set_status("Stopping workers…", busy=True)
         self._summarize_on_close = (
             self._cancel is None and self.active_conversation_id in self._completed_chats
         )
@@ -1629,7 +1603,7 @@ class LynxMainWindow(QMainWindow):
 
     def _start_shutdown(self) -> None:
         self._shutdown_started = True
-        self.status_label.setText("Stopping local services…")
+        self.footer.set_status("Stopping local services…", busy=True)
         worker = ShutdownWorker(
             self.scheduler,
             self.active_conversation_id,
@@ -1643,11 +1617,11 @@ class LynxMainWindow(QMainWindow):
     def _summary_state(self, active: bool) -> None:
         self.skip_summary_button.setVisible(active)
         if active:
-            self.status_label.setText("Summarizing the session…")
+            self.footer.set_status("Summarizing the session…", busy=True)
             self.summary_timer.start(SUMMARY_DEADLINE_MS)
         else:
             self.summary_timer.stop()
-            self.status_label.setText("Closing Lynx…")
+            self.footer.set_status("Closing Lynx…", busy=True)
 
     @Slot()
     def skip_summary(self) -> None:

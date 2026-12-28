@@ -424,21 +424,23 @@ class GuiVoiceRoutingTests(unittest.TestCase):
             database.close()
             temporary.cleanup()
 
-    def test_composer_and_right_toolbar_layout(self) -> None:
-        temporary, database, window, _ = self.make_window(voice_enabled=False)
+    def test_composer_and_header_actions(self) -> None:
+        temporary, database, window, tts = self.make_window(voice_enabled=True)
         try:
-            self.assertEqual(window.composer_layout.count(), 2)
-            self.assertIs(window.composer_layout.itemAt(0).widget(), window.input_box)
-            self.assertIs(window.composer_layout.itemAt(1).widget(), window.send_button)
-            toolbar_widgets = [
-                window.auxiliary_toolbar_layout.itemAt(index).widget()
-                for index in range(window.auxiliary_toolbar_layout.count())
-            ]
-            self.assertIn(window.browse_button, toolbar_widgets)
-            self.assertIn(window.voice_toggle_button, toolbar_widgets)
-            self.assertIn(window.stop_voice_button, toolbar_widgets)
-            self.assertIn(window.exit_button, toolbar_widgets)
+            window.show()
+            window.home.resume.click()
+            for control in (window.input_box, window.browse_button, window.send_button,
+                            window.stop_voice_button, window.voice_toggle_button):
+                self.assertTrue(control.isVisible())
+                self.assertTrue(control.accessibleName())
+            window.stop_voice_button.click()
+            self.assertEqual(tts.stop_calls, 1)
+            self.assertFalse(window.shutting_down)
+            window.chat.menu.click()
+            self.assertTrue(window.exit_button.isVisible())
+            self.assertEqual(window.exit_button.text(), "Exit")
         finally:
+            window.hide()
             window.deleteLater()
             database.close()
             temporary.cleanup()

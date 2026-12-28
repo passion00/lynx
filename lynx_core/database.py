@@ -307,6 +307,24 @@ class LynxDatabase(MemoryStore):
         )
         self.connection.commit()
 
+    def desktop_conversation(self, *, new: bool = False) -> tuple[int, bool]:
+        """Resume the latest usable chat or reuse an untouched desktop placeholder."""
+        empty = None
+        rows = self.connection.execute(
+            """SELECT id, title, title_source,
+                      EXISTS(SELECT 1 FROM messages WHERE conversation_id=c.id) AS used
+               FROM conversations c ORDER BY updated_at DESC, id DESC"""
+        )
+        for row in rows:
+            if row["used"] or row["title"] != "New Conversation" or row["title_source"] == "manual":
+                if not new:
+                    return row["id"], True
+            elif empty is None:
+                empty = row["id"]
+                if new:
+                    break
+        return empty or self.start_conversation(), False
+
     def save_message(
         self,
         conversation_id: int,

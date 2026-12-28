@@ -156,6 +156,7 @@ class StreamingGuiTests(unittest.TestCase):
         self.chat = self.window.active_conversation_id
         self.window.on_server_ready()
         self.window.show()
+        self.window.home.new.click()
         self.addCleanup(self.close_window)
 
     def close_window(self):
@@ -171,12 +172,10 @@ class StreamingGuiTests(unittest.TestCase):
     def send(self):
         self.window.input_box.setText("Merhaba!")
         self.window.send_message()
-        self.wait(
-            lambda: (
-                "Merha" in self.window.chat_screen.toPlainText().split("Lynx:")[-1]
-                and "Lynx:" in self.window.chat_screen.toPlainText()
-            )
-        )
+        self.wait(lambda: self.window._stream_start is not None)
+        self.assertIn("LYNX\nMerha", self.window.chat_screen.toPlainText())
+        self.assertTrue(self.window.stop_generation_button.isVisible())
+        self.assertFalse(self.window.send_button.isVisible())
         self.assertTrue(self.window.stop_generation_button.isEnabled())
         self.assertEqual(self.window.thinking_panel.toPlainText(), "temporary")
         self.assertEqual(len(self.db.get_conversation_messages(self.chat)), 1)
@@ -195,6 +194,46 @@ class StreamingGuiTests(unittest.TestCase):
         self.tts.speak.assert_called_once_with(answer)
         self.assertFalse(self.window.stop_generation_button.isEnabled())
         self.assertEqual(self.request_count, 1)
+
+    def test_home_preserves_live_turn_and_cannot_redirect_reply(self):
+        other = self.db.start_conversation("Other chat")
+        self.send()
+        window = self.window
+        window.selected_file_paths = ["one.txt"]
+        window.refresh_attachment_list()
+        original = window.chat_screen.document()
+        token = window._cancel
+        window.chat.home.click()
+        self.assertTrue(window.desktop.at_home)
+        self.assertTrue(window.home.resume.hasFocus())
+        self.assertFalse(window.home.new.isEnabled())
+        window.home.new.click()
+        window.load_conversation(other)
+        window.home.resume.click()
+        self.assertEqual(window.active_conversation_id, self.chat)
+        self.assertIs(original, window.chat_screen.document())
+        self.assertFalse(token.event.is_set())
+        self.assertEqual(window.selected_file_paths, ["one.txt"])
+        self.assertEqual(window.thinking_panel.toPlainText(), "temporary")
+        self.assertIn("LYNX\nMerha", window.chat_screen.toPlainText())
+        self.assertTrue(window.stop_generation_button.isVisible())
+        window.chat.home.click()
+        self.released.set()
+        self.wait(lambda: window.send_button.isEnabled())
+        self.assertTrue(window.desktop.at_home)
+        self.assertTrue(window.home.resume.hasFocus())
+        self.assertEqual(self.db.get_conversation_messages(other), [])
+        self.assertEqual(len(self.db.get_conversation_messages(self.chat)), 2)
+        self.assertEqual(self.request_count, 1)
+        self.tts.speak.assert_called_once()
+        window.home.resume.click()
+        self.assertEqual(window.selected_file_paths, [])
+        self.assertFalse(window.thinking_panel.isVisible())
+        text = window.chat_screen.toPlainText()
+        positions = window.message_spans.copy()
+        window.load_conversation(self.chat)
+        self.assertEqual(window.message_spans, positions)
+        self.assertEqual(window.chat_screen.toPlainText(), text)
 
     def test_stop_cancels_stalled_stream_and_preserves_attachments(self):
         self.send()
@@ -231,7 +270,7 @@ class StreamingGuiTests(unittest.TestCase):
         self.window.input_box.setText(draft)
         self.assertEqual(self.window.input_box.text(), draft)
         self.window.preview_context()
-        self.assertIn("Context:", self.window.context_label.text())
+        self.assertIn("CONTEXT", self.window.context_label.text())
         self.window.send_message()
         self.wait(lambda: self.window.send_button.isEnabled())
         self.assertIn("Context limit", self.window.chat_screen.toPlainText())

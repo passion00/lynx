@@ -53,12 +53,15 @@ def run_turn(gui, app, db_path: Path, prompt: str) -> dict:
         window = gui.LynxMainWindow()
         window.on_server_ready()
         window.show()
+        if hasattr(window, "show_chat"):
+            window.show_chat()
         app.processEvents()
 
         def observe_screen():
             nonlocal first
             text = window.chat_screen.toPlainText()
-            if first is None and text.partition("Lynx:")[2].strip():
+            speaker = "LYNX\n" if hasattr(window, "show_chat") else "Lynx:"
+            if first is None and text.partition(speaker)[2].strip():
                 first = monotonic()
 
         window.chat_screen.textChanged.connect(observe_screen)
@@ -168,6 +171,7 @@ def managed_smoke(directory: Path, port: int) -> None:
 
     try:
         window.show()
+        window.show_chat()
         wait(lambda: window.send_button.isEnabled() and not window._threads)
         if not model_server.is_server_running():
             raise RuntimeError(

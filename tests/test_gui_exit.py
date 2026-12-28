@@ -33,7 +33,7 @@ def _run_window(action: str) -> int:
     pending = threading.Event()
     playing = threading.Event()
     release = threading.Event()
-    completed = action in {"summary", "skip", "deadline", "failure", "piper"}
+    completed = action in {"skip", "deadline", "failure", "piper"}
 
     def start() -> None:
         starting.set()
@@ -108,7 +108,14 @@ def _run_window(action: str) -> int:
         if action == "deadline":
             stack.enter_context(patch("lynx_gui.SUMMARY_DEADLINE_MS", 350))
         window = lynx_gui.LynxMainWindow()
-        window.db.close = Mock(wraps=window.db.close)
+        close_db = window.db.close
+
+        def check_close() -> None:
+            if window._threads or window._shutdown_complete or not window.scheduler.idle:
+                raise AssertionError("Cleanup was marked complete too early")
+            close_db()
+
+        window.db.close = Mock(side_effect=check_close)
         window.scheduler.shutdown = Mock(wraps=window.scheduler.shutdown)
         window.show()
         window.activateWindow()
@@ -127,13 +134,14 @@ def _run_window(action: str) -> int:
             if action == "startup":
                 if not starting.is_set():
                     return
-            elif not sent and (window._threads or not window.send_button.isEnabled()):
-                return
-            elif action == "background" and not pending.is_set():
-                return
-            elif completed or action == "stream":
+            elif not sent:
+                ready = pending.is_set() if action == "background" else window.scheduler.idle
+                if window._threads or not window.send_button.isEnabled() or not ready:
+                    return
+            if completed or action == "stream":
                 if not sent:
                     sent = True
+                    window.home.new.click()
                     window.input_box.setText("Hello!")
                     window.send_button.click()
                     return
@@ -141,6 +149,12 @@ def _run_window(action: str) -> int:
                     return
                 if action == "stream" and "incomplete" not in window.chat_screen.toPlainText():
                     return
+            if action in {"chat", "shortcut"}:
+                window.home.new.click()
+            if action == "skip":
+                window.chat.home.click()
+            if not window.desktop.at_home and action != "shortcut":
+                window.chat.menu.click()
             closing_at = monotonic()
             if action == "close":
                 window.close()
@@ -149,7 +163,11 @@ def _run_window(action: str) -> int:
             elif action == "alt":
                 QTest.keyClick(window, Qt.Key.Key_F4, Qt.KeyboardModifier.AltModifier)
             else:
-                window.exit_button.click()
+                button = window.home.exit if window.desktop.at_home else window.exit_button
+                if not button.isVisible():
+                    app.exit(12)
+                    return
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
             # A repeated close during cleanup must leave the window alive.
             if not window.shutting_down or window.close() or not window.isVisible():
                 app.exit(2)
@@ -161,7 +179,7 @@ def _run_window(action: str) -> int:
         timer.stop()
         if result:
             return result
-        print(f"{monotonic() - closing_at:.6f}", flush=True)
+        print(closing_at, monotonic(), flush=True)
         stop_server.assert_called_once()
         window.db.close.assert_called_once()
         window.scheduler.shutdown.assert_called_once()
@@ -187,19 +205,24 @@ def _run_window(action: str) -> int:
             chat = window.active_conversation_id
             if not db.get_conversation(chat)["ended_at"]:
                 return 8
-            if bool(db.latest_summary(chat)) != (action in {"summary", "piper"}):
+            if bool(db.latest_summary(chat)) != (action == "piper"):
                 return 9
-            if action == "stream":
-                if [m["role"] for m in db.get_conversation_messages(chat)] != ["user"]:
-                    return 10
-            if action == "background":
-                if not db.connection.execute("SELECT 1 FROM messages WHERE needs_facts").fetchone():
-                    return 11
+            if action == "stream" and [
+                m["role"] for m in db.get_conversation_messages(chat)
+            ] != ["user"]:
+                return 10
+            if (
+                action == "background"
+                and not db.connection.execute(
+                    "SELECT 1 FROM messages WHERE needs_facts"
+                ).fetchone()
+            ):
+                return 11
         return 0
 
 
 class GuiExitTests(unittest.TestCase):
-    def run_exit_check(self, action: str) -> float:
+    def run_exit_check(self, action: str) -> tuple[float, float]:
         with tempfile.TemporaryDirectory() as folder:
             env = {
                 **os.environ,
@@ -211,22 +234,34 @@ class GuiExitTests(unittest.TestCase):
             }
             try:
                 result = subprocess.run(
-                    [sys.executable, "-m", "tests.test_gui_exit", action],
+                    [
+                        sys.executable,
+                        "-c",
+                        "from tests.test_gui_exit import _run_window; "
+                        "import sys; sys.exit(_run_window(sys.argv[1]))",
+                        action,
+                    ],
+                    check=False,
                     cwd=Path(__file__).resolve().parents[1],
                     env=env,
                     capture_output=True,
                     text=True,
                     timeout=12,
                 )
+                exited = monotonic()
             except subprocess.TimeoutExpired:
                 self.fail(f"Lynx did not exit after {action}")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertNotIn("QThread: Destroyed", result.stderr)
-            return float(result.stdout.strip())
+            clicked, returned = map(float, result.stdout.split())
+            return returned - clicked, exited - clicked
 
     def test_exit_after_idle_startup(self) -> None:
         self.run_exit_check("exit")
+
+    def test_chat_panel_exit_after_idle_startup(self) -> None:
+        self.run_exit_check("chat")
 
     def test_title_bar_close_exits_after_idle_startup(self) -> None:
         self.run_exit_check("close")
@@ -255,4 +290,4 @@ class GuiExitTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    sys.exit(_run_window(sys.argv[1]))
+    unittest.main()
