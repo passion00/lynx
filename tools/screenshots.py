@@ -1,0 +1,124 @@
+"""Capture a synthetic desktop using the bundled wallpaper and no local services."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def capture(folder: Path, width: int, height: int) -> None:
+    # The caller sets the profile before Qt or any Lynx module is imported.
+    sys.path.insert(0, str(ROOT))
+    from PySide6.QtCore import QTimer
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    from lynx_core.appearance import BUNDLED
+    from lynx_core.database import LynxDatabase
+    from lynx_core.settings import LynxSettings, save_settings
+    from lynx_gui import LynxMainWindow
+
+    app = QApplication([])
+    app.setCursorFlashTime(0)
+    save_settings(LynxSettings(user_name="Ada", context_size=8192, tts_enabled=True))
+    with closing(LynxDatabase()) as db:
+        for title, category, text in (
+            ("Balcony garden", "project", "I grow mint and basil on the balcony."),
+            ("Books", "preference", "I like reading science fiction."),
+            ("Our new cat", "family", "My cat is named Milo."),
+            ("A small correction", "family", "My cat is named Miso."),
+            ("A sunny spot", "family", "Miso naps on the windowsill in the afternoon."),
+        ):
+            chat = db.start_conversation(title)
+            message = db.save_message(chat, "user", text)
+            db.save_fact(text, category, chat, message)
+
+        chat = db.start_conversation("Miso’s favorite spot")
+        for role, text in (
+            ("user", "Where does Miso like to sleep?"),
+            ("assistant", "Miso likes to nap on the windowsill in the afternoon sun."),
+            ("user", "Could you say that in Turkish?"),
+            ("assistant", "Miso öğleden sonra güneşli pencere kenarında uyumayı seviyor."),
+        ):
+            db.save_message(chat, role, text)
+
+    errors: list[Exception] = []
+
+    def shot(name: str, widget: QWidget) -> None:
+        QTest.qWait(75)
+        if not widget.isVisible() or not widget.grab().save(str(folder / f"{name}.png")):
+            raise RuntimeError(f"Could not capture {name}")
+
+    def modal(name: str) -> None:
+        dialog = app.activeModalWidget()
+        try:
+            shot(name, dialog)
+        except Exception as error:
+            errors.append(error)
+        finally:
+            if dialog:
+                dialog.close()
+
+    def run() -> None:
+        if window._threads or not window.scheduler.idle:
+            QTimer.singleShot(25, run)
+            return
+        try:
+            if window.desktop.art.path != BUNDLED or window.desktop.art.image.isNull():
+                raise RuntimeError("Expected the bundled desktop image")
+            shot("home", window)
+            window.home.resume.click()
+            shot("chat", window)
+            QTimer.singleShot(50, lambda: modal("appearance"))
+            window.appearance_action.trigger()
+            window.chat.menu.click()
+            window.conversation_search.setText("Miso")
+            window.refresh_conversation_sidebar()
+            shot("search", window)
+            QTimer.singleShot(50, lambda: modal("memory"))
+            window.memory_button.click()
+        except Exception as error:
+            errors.append(error)
+        finally:
+            window.request_shutdown()
+
+    with patch("lynx_gui.start_llama_server"), patch("lynx_gui.TextToSpeechService") as piper:
+        piper.return_value.availability_error.return_value = None
+        window = LynxMainWindow()
+        window.resize(width, height)
+        window.show()
+        QTimer.singleShot(25, run)
+        result = app.exec()
+        if errors:
+            raise errors[0]
+        if result or not window._shutdown_complete:
+            raise RuntimeError("Desktop did not shut down cleanly")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path, help="New folder for five public PNGs")
+    parser.add_argument("--width", type=int, default=1366)
+    parser.add_argument("--height", type=int, default=768)
+    options = parser.parse_args()
+    options.output.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as home:
+        os.environ.update(
+            HOME=home,
+            XDG_CONFIG_HOME=str(Path(home) / "config"),
+            XDG_CACHE_HOME=str(Path(home) / "cache"),
+            LYNX_DATA_DIR=str(Path(home) / "data"),
+            QT_QPA_PLATFORM="offscreen",
+        )
+        capture(options.output, options.width, options.height)
+
+
+if __name__ == "__main__":
+    main()

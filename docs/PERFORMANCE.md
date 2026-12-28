@@ -1,6 +1,38 @@
 # Performance and reproducibility
 
-## Measured desktop latency
+## Desktop shutdown and rendering in 0.2.1
+
+On Debian 13 with Python 3.13.5 and PySide6 6.11.1, the idle exit regression against 0.2.0 (`4d5e572`) hit its external 12-second timeout. With the fix, all 20 offscreen child processes across two sets of ten exited with code zero. Each used a fresh profile, synthetic services, the real Qt event loop and the Home **Exit** button. The child verified cleanup and the parent waited for process exit. Time starts at the click, after startup and scheduler idle.
+
+| Measurement | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| Click to return from `app.exec()` | 7.9 ms | 9.2 ms | 16.6 ms |
+| Click to observed process exit | 67.7 ms | 83.9 ms | 103.9 ms |
+
+Click-to-process-exit samples in milliseconds, in run order, were 87.1, 103.9, 87.7, 85.8, 84.6, 92.6, 88.7, 90.1, 91.1, 91.4, then 70.2, 67.7, 69.8, 83.1, 68.5, 68.4, 69.5, 69.1, 70.1 and 82.7.
+
+A separate idle run with a cached Qwen3 4B Q4_K_M, 8,192 context tokens, zero GPU layers and llama.cpp `7c082bc41` took 178.0 ms to return from Qt and 252.2 ms to exit. The owned server was reaped. A stalled loopback summary with the normal 30-second cancellation timer returned from Qt after 29.9 seconds. The regular suite shortens the timer to 350 ms for that case. The deadline bounds optional inference, with service teardown and process exit measured separately.
+
+To repeat the idle check from the project root, use the project environment. Each child sets its own temporary HOME, Qt configuration and `LYNX_DATA_DIR`. The two numbers on each line are milliseconds to Qt return and process exit.
+
+```bash
+.venv/bin/python - <<'PY'
+from tests.test_gui_exit import GuiExitTests
+for _ in range(10):
+    event_loop, process = GuiExitTests().run_exit_check("exit")
+    print(round(event_loop * 1000, 1), round(process * 1000, 1))
+PY
+```
+
+### Long conversations
+
+Home reads a bounded recent history. The first visit to Chat builds the full selectable document. Further visits reuse it. Reply chunks update the current answer with a text cursor. Speaker symbols are painted for visible blocks. The renderer caches the decoded image and one scaled background per page at the current device pixel ratio. Status bars animate only while visible and busy, unless reduced motion is on.
+
+In one offscreen stress check, a 900×650 window opened a synthetic archive of 2,000 alternating messages with emoji, Turkish text and literal markup. Home appeared after 175 ms. After pagination, 50 short reply insertions took a median 1.24 ms each and ten page changes took a median 3.63 ms each. These times include processing pending Qt events. They exclude model inference and the physical display.
+
+Ten successive resizes took a median 16.36 ms each. For more than 350 document blocks, wrapping waits for 100 ms of quiet. Final layout in this example took about 0.47 s including the wait. The same block stayed at the center of the viewport. Loading and rewrapping a large transcript can still cause a visible pause.
+
+## Measured desktop latency in 0.2.0
 
 These are **medians of three live, synthetic first turns per scenario and version**, in seconds. The baseline was `c1f62d9`. The 0.2.0 measurements used `a12e02f`. Each of the 18 turns used a fresh SQLite database. A local GGUF was already available. No model was downloaded.
 
@@ -50,7 +82,7 @@ It copies the inference settings into a temporary profile, chooses a free local 
 
 ## Reading the diagnostics
 
-Open **Tools → Performance diagnostics**. Measurements stay in memory and exclude prompts, tokens as text, file paths and answers.
+Open **Settings → Performance diagnostics**. Measurements stay in memory and exclude prompts, tokens as text, file paths and answers.
 
 - **First visible text** runs from Send to the first nonblank assistant content inserted into the conversation. The final reply is used if the server supplies a single chunk.
 - **Total response time** runs from Send through saving and displaying the completed reply. The harness observes the Send control becoming available. **Idle** additionally waits for deferred work.

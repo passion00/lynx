@@ -1,6 +1,6 @@
 # Memory architecture
 
-Lynx 0.2.0 separates the visible transcript, the context sent on one turn and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
+Lynx 0.2.1 separates the visible transcript, the context sent on one turn and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
 
 ## Life of a turn
 
@@ -8,7 +8,13 @@ Lynx 0.2.0 separates the visible transcript, the context sent on one turn and du
 2. `memory_retriever.py` collects ranked evidence. The current message and facts derived from it are excluded. Messages already in the active history are excluded from historical fallback.
 3. `context_budget.py` adds clearly delimited, untrusted evidence to a temporary prompt. Files and tool results are separate from stored messages. Only completed visible replies are saved. Temporary thinking content stays out of storage and Piper.
 4. The reply transaction marks eligible user rows with `needs_facts` and `needs_title`. A single background worker reads batches of at most eight ID pairs by default. The SQLite flags survive cancellation, a full batch or restart. One retry is allowed for failed extraction on a later wake.
-5. Each extracted fact is checked against the source row and its recall eligibility before insertion. A deleted source cannot receive a late result. Manual titles win over deferred generation. On normal exit, Lynx can summarize the active chat's eligible transcript. Summarization can be stopped.
+5. Each extracted fact is checked against the source row and its recall eligibility before insertion. A deleted source cannot receive a late result. Manual titles win over deferred generation.
+
+### Closing a desktop session
+
+Home and Chat share a single active conversation. Opening either page or reviewing a previous transcript does not count as a completed turn. At exit, the desktop requests a summary of eligible text only if the active conversation received a saved reply in this run and there is no active request. **Skip summary** interrupts the loopback request, as does the 30-second summary deadline. A cancellation check precedes summary storage. The worker ends the conversation even when the optional summary fails.
+
+Stopping background inference leaves unfinished work flagged on the original rows. Each worker uses a separate SQLite connection. The GUI closes its connection after all workers are finished. See the [desktop guide](COLD_SIGNAL.md#closing-lynx).
 
 ## Retrieval and corrections
 
@@ -42,6 +48,8 @@ Title and transcript search uses a contentless SQLite FTS5 trigram index maintai
 
 ## Backup and migration
 
+Version 0.2.1 uses the same schema 4 as 0.2.0. Appearance preferences live in the profile’s JSON settings. The following upgrade procedure applies to older databases.
+
 Close running clients first. This command creates a private, consistent snapshot in the active profile using SQLite's backup API.
 
 ```bash
@@ -69,4 +77,4 @@ PY
 
 `LynxDatabase` upgrades earlier schemas in a transaction to `PRAGMA user_version = 4`. It adds missing columns, indexes original facts, preserves original IDs and content and defaults pre-existing chat text to recallable. FTS setup is a separate, repeatable operation. New connections enable foreign keys and reuse the schema.
 
-For recovery, close all clients and preserve the current database and any matching journal, WAL and SHM files together in a separate directory. Copy the verified snapshot to the profile as `lynx.db`. Use the matching application version or allow 0.2.0 to migrate it again. Never replace a live database.
+For recovery, close all clients and preserve the current database and any matching journal, WAL and SHM files together in a separate directory. Copy the verified snapshot to the profile as `lynx.db`. Use the matching application version or allow Lynx to migrate it again. Never replace a live database.
