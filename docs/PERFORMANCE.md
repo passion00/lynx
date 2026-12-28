@@ -2,23 +2,33 @@
 
 ## Desktop shutdown and rendering in 0.2.1
 
-On Debian 13 with Python 3.13.5 and PySide6 6.11.1, the idle exit regression against 0.2.0 (`4d5e572`) hit its external 12-second timeout. With the fix, all 20 offscreen child processes across two sets of ten exited with code zero. Each used a fresh profile, synthetic services, the real Qt event loop and the Home **Exit** button. The child verified cleanup and the parent waited for process exit. Time starts at the click, after startup and scheduler idle.
+On Debian 13 with an Intel Core i5-1135G7, Python 3.13.5 and PySide6 6.11.1, the idle exit regression against 0.2.0 (`4d5e572`) hit its external 12-second timeout. With the final worker changes (`39d6a0a`), all 20 consecutive offscreen child processes exited with code zero. Each used a fresh profile, synthetic services, the real Qt event loop and the Home **Exit** button. The child verified cleanup and the parent waited for process exit. Time starts at the click, after startup and scheduler idle.
 
 | Measurement | Minimum | Median | Maximum |
 | --- | ---: | ---: | ---: |
-| Click to return from `app.exec()` | 7.9 ms | 9.2 ms | 16.6 ms |
-| Click to observed process exit | 67.7 ms | 83.9 ms | 103.9 ms |
+| Click to return from `app.exec()` | 7.6 ms | 8.2 ms | 21.7 ms |
+| Click to observed process exit | 68.6 ms | 72.4 ms | 125.9 ms |
 
-Click-to-process-exit samples in milliseconds, in run order, were 87.1, 103.9, 87.7, 85.8, 84.6, 92.6, 88.7, 90.1, 91.1, 91.4, then 70.2, 67.7, 69.8, 83.1, 68.5, 68.4, 69.5, 69.1, 70.1 and 82.7.
+Click-to-process-exit samples in milliseconds, in run order, were 88.60, 125.89, 71.85, 83.15, 69.66, 73.00, 68.87, 69.97, 69.85, 68.59, 68.60, 83.74, 74.30, 70.00, 83.07, 86.86, 69.54, 81.07, 69.68 and 74.90.
 
-A separate idle run with a cached Qwen3 4B Q4_K_M, 8,192 context tokens, zero GPU layers and llama.cpp `7c082bc41` took 178.0 ms to return from Qt and 252.2 ms to exit. The owned server was reaped. A stalled loopback summary with the normal 30-second cancellation timer returned from Qt after 29.9 seconds. The regular suite shortens the timer to 350 ms for that case. The deadline bounds optional inference, with service teardown and process exit measured separately.
+Three additional processes used cached Qwen3 4B Q4_K_M, 8,192 context tokens, zero GPU layers and llama.cpp `7c082bc41` on separate loopback ports. Each reaped its own server. The interrupted turn left only the user message in the synthetic database. Each row is one observation.
+
+| Exit clicked during | Return from Qt | Process exit |
+| --- | ---: | ---: |
+| Server startup | 200.2 ms | 275.7 ms |
+| Idle | 181.0 ms | 271.0 ms |
+| Live streaming | 187.6 ms | 289.3 ms |
+
+A stalled loopback summary with the normal 30-second cancellation timer returned from Qt after 30.3 seconds. The regular suite shortens the timer to 350 ms for that case. The deadline bounds optional inference. Scheduling, service teardown and interpreter cleanup can add time.
+
+Repeated startup cancellation exposed a second timing issue during native worker destruction. Each thread now reports its own completion after a nonblocking join check. The GUI event loop keeps processing events during cleanup. A regression simulates a finalizer waiting for the GUI. All 500 follow-up subprocess checks passed, including 300 consecutive startup cancellations, 100 mixed exits at 150% scaling and 100 at 125% with loopback and audio fixtures.
 
 To repeat the idle check from the project root, use the project environment. Each child sets its own temporary HOME, Qt configuration and `LYNX_DATA_DIR`. The two numbers on each line are milliseconds to Qt return and process exit.
 
 ```bash
 .venv/bin/python - <<'PY'
 from tests.test_gui_exit import GuiExitTests
-for _ in range(10):
+for _ in range(20):
     event_loop, process = GuiExitTests().run_exit_check("exit")
     print(round(event_loop * 1000, 1), round(process * 1000, 1))
 PY

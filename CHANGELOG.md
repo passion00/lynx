@@ -5,6 +5,7 @@
 ### Shutdown
 
 - Fix the idle exit hang. The main window now accepts Qt’s final close after the workers stop and the GUI database closes. Repeated close requests share one cleanup path.
+- Keep the GUI responsive through native thread cleanup. Each thread reports its identity after it exits, avoiding a race while cancelling startup.
 - Cancel startup, generation and background inference on exit. Stop Piper and reap the managed server while keeping the window responsive. Reopening a chat alone never triggers a summary.
 - Add a visible **Skip summary** action and cancel optional summary inference after 30 seconds. Keep Stop Generation and Stop Voice independent of Exit.
 
@@ -13,6 +14,7 @@
 - Add keyboard-accessible Home and Chat pages, a collapsible conversations panel and a shared model status strip. Keep live replies, drafts, attachments and scroll position across Home and Continue.
 - Render speaker headings, vector icons and selectable text. Preserve message positions across streamed and reloaded text, including emoji and line breaks split between chunks. Show proportional context use, estimates and the reply reserve.
 - Add **Settings → Appearance** with live previews, separate fonts, size, local wallpaper, two opacity controls, a validated accent and reduced motion. Preserve other settings and keep model and voice services running.
+- Cache artwork at the active display scale. Pause busy indicators when minimized, including when a new status arrives.
 - Bundle the Cold Signal image and application-local Orbitron and Oxanium fonts with [provenance and licenses](assets/CREDITS.md). Add [synthetic Qt screenshots and a desktop guide](docs/COLD_SIGNAL.md).
 
 ### Upgrade and validation
