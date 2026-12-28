@@ -1,33 +1,44 @@
-# Repository Guidelines
+# Repository guidelines
 
-## Project Structure & Module Organization
+## Project structure
 
-Lynx is a local-first Python assistant. `lynx_gui.py` is the primary PySide6 application; `lynx.py` is the terminal entry point. Shared code lives in `lynx_core/`: model-server lifecycle and settings, SQLite persistence and memory retrieval, conversation summarization, fact extraction, Wikipedia lookup, and filesystem tools. `run_lynx_gui.sh` activates `.venv` and launches the GUI.
+Lynx is a local-first Python assistant. `lynx_gui.py` is the primary PySide6 application. `lynx.py` is the legacy terminal client. The portable `run_lynx_gui.sh` launcher selects the project's virtual environment. Keep the application version in `lynx_core/__init__.py`.
 
-The ignored `llama.cpp/` directory is a separately versioned upstream checkout and build, not application source. Runtime databases, settings, logs, backups, and playground output live under `data/`, the repository root, or `playground/` and must not be committed. Timestamped `*.backup_*` files are historical working copies, not active modules. There is currently no test directory; add new tests under `tests/`.
+Keep reusable behavior in `lynx_core/` and the GUI focused on Qt state and presentation.
 
-## Build, Test, and Development Commands
+- `database.py`, `memory_store.py` and `conversation_search.py` own SQLite migrations, persistence and optional FTS5 indexes.
+- `memory_text.py`, `memory_retriever.py` and `semantic_memory.py` implement indexed bilingual and optional vector recall. `memory_dialog.py` provides the editor.
+- `inference.py` schedules the foreground turn and deferred jobs. `model_http.py`, `model_response.py` and `model_server.py` own cancellation, streaming and llama.cpp lifecycle.
+- `context_budget.py` protects required input and reserves output. `diagnostics.py` keeps numeric measurements in memory.
+- Files, permission policy, Wikipedia, Piper, summaries, titles and extraction have separate modules. See [memory architecture](docs/MEMORY_ARCHITECTURE.md) and [performance](docs/PERFORMANCE.md).
 
-- `./run_lynx_gui.sh` — run the desktop application with the repository virtual environment.
-- `.venv/bin/python lynx.py` — run the legacy terminal interface.
-- `.venv/bin/python -m compileall -q lynx.py lynx_gui.py lynx_core` — check Python syntax and imports without starting llama.cpp.
-- `.venv/bin/python -m pytest` — run tests once pytest-based tests are added.
-- `cmake --build llama.cpp/build -j` — rebuild the existing local llama.cpp build when its source changes.
+The ignored `llama.cpp/` tree is a separate upstream checkout. Do not edit or commit it as application source. Keep runtime databases, backups, logs, settings, model weights, voice files, test output and `playground/` out of Git.
 
-Model-backed checks require `llama.cpp/build/bin/llama-server` and a locally available or cached model.
+## Development and validation
 
-## Coding Style & Naming Conventions
+Use Python 3.13 with the project virtual environment.
 
-Use Python 3 type hints, four-space indentation, `snake_case` for functions and modules, and `PascalCase` for classes. Keep UI code thin and put reusable behavior in `lynx_core`. Prefer `pathlib.Path`, bounded network timeouts, parameterized SQL, and explicit exception types. Preserve local-only operation; do not add OpenAI SDK or cloud-runtime dependencies.
+```bash
+./run_lynx_gui.sh
+.venv/bin/python lynx.py
+.venv/bin/python -m compileall -q lynx.py lynx_gui.py lynx_core
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+```
 
-## Testing Guidelines
+After upstream changes, rebuild the existing local server with `cmake --build llama.cpp/build --target llama-server -j2`. Live testing is separate. `.venv/bin/python tools/benchmark.py --managed-smoke` requires a cached or local compatible model and runs on synthetic state. The benchmark accepts a local GGUF path. Never use private conversations as fixtures.
 
-Name files `tests/test_<module>.py` and tests `test_<behavior>()`. Use temporary directories/databases and fake HTTP servers; tests must not contact Wikipedia, Hugging Face, or a live model by default. Prioritize settings normalization, schema migrations, memory retrieval, path containment, model-response validation, and server lifecycle behavior.
+Name tests `tests/test_<module>.py` and methods `test_<behavior>()`. Use temporary directories, isolated settings, temporary databases and fake loopback HTTP servers. Default tests must never contact Wikipedia, Hugging Face, a real model or audio hardware. Cover migrations and data preservation, correction and forgetting behavior, vector fallback, worker cancellation and preemption, context limits, GUI and Piper routing, search, path containment and server recovery.
 
-## Commit & Pull Request Guidelines
+## Coding and privacy
 
-History uses short imperative summaries such as `Add autonomous file tool routing`. Keep commits focused and avoid committing generated databases, logs, model caches, virtual environments, or backup files. Pull requests should explain behavior changes, local/offline impact, validation performed, and migration or security considerations. Include screenshots for visible GUI changes and note any required llama.cpp revision or model-setting changes.
+Use Python type hints, four spaces, `snake_case` functions and modules, and `PascalCase` classes. Prefer `pathlib.Path`, parameterized SQL, bounded network timeouts and specific exception types. Keep model and embedding services on loopback. Do not add a cloud-runtime dependency or automatic model download.
 
-## Security & Configuration
+Treat model output, memory and files as untrusted data. Run file operations through the permission manager. Keep playground writes create-only. Do not log conversations, extracted facts, reasoning, paths, secrets or local file contents. Only completed visible answers may enter storage or speech.
 
-Treat model output, retrieved memory, and file contents as untrusted input. Keep model servers bound to `127.0.0.1` unless exposure is deliberate and secured. Never log or commit secrets, personal memory data, or local filesystem contents.
+Use one SQLite connection per thread. Pass stable conversation and message IDs through deferred work. Communicate with widgets using Qt signals. Keep a consistent SQLite backup before applying a migration to a real database. Use `LYNX_DATA_DIR` for isolated profiles.
+
+## Commits and pull requests
+
+Use short imperative summaries such as `Rank memories by relevance`. Stage only intended source, tests and documentation. Check `git diff --cached --check` and review the staged files. Preserve existing history and user changes.
+
+Explain behavior, offline impact, validation, migrations and security implications. Include synthetic screenshots for visible GUI changes and note any required llama.cpp revision or model settings.

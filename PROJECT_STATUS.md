@@ -1,25 +1,34 @@
-# Lynx 0.2.0 development
+# Lynx project status
 
-The desktop uses PySide6, SQLite, llama.cpp on loopback and optional Piper. Work starts from `c1f62d9` on `codex/lynx-development`. The existing 75 offline tests passed. A consistent SQLite backup passed integrity and foreign key checks before any migration.
+**Version 0.2.0 — Memory & Performance** · 2026-12-28 · `codex/lynx-development`
 
-## Progress
+Development and local validation are complete on the development branch. This is experimental, local-first desktop software. The desktop is the primary client. The legacy terminal remains available.
 
-- Baseline and synthetic desktop benchmark harness prepared.
-- Indexed lexical recall, corrections, provenance and recall boundaries implemented. All 87 offline tests pass, including 12 new memory and migration cases.
-- Local embedding batches with cache invalidation, a Settings tab and lexical fallback tested with simulated services. All 94 offline tests pass.
-- Inference is serialized with durable per-turn work flags and bounded batches. Synthetic first-turn baseline medians were 59.949 s (greeting), 61.386 s (ordinary), and 68.780 s (fact). All 102 offline tests pass.
-- Streaming, cancellation, ephemeral reasoning and completed-only speech tested with loopback HTTP and offscreen Qt. All 111 tests passed on 20 consecutive runs after hardening thread cleanup.
-- Template-aware budgets cover messages, tools, files, memory and reserved output. Oversized requests retain the draft. All 119 tests pass.
-- Memory Manager and searchable sidebar are implemented. All 129 offline tests pass, including FTS5, fallback, Unicode navigation, source links and confirmed deletion. Synthetic offscreen screens reviewed.
-- One-slot offline server startup, bounded timeouts, safe reconnect, metadata-only logging and a portable launcher are in place. All 140 offline tests pass.
-- Live testing exposed two helper failures. Quoting messages as data and disabling reasoning for short helper calls restored extraction and kept partial outputs out of storage. Managed offline startup, deferred extraction, cross-chat recall, a temporary attachment and shutdown passed. Piper synthesized a valid WAV.
-- Both launchers report 0.2.0. Tools → Performance diagnostics shows numeric in-memory timings, context and generation counts. The synthetic benchmark checks request totals against the HTTP client. All 144 offline tests pass.
-- Pending English and Turkish corrections take precedence while extraction is preempted. Legacy competing values stay available for review, low confidence guesses stay inactive, and forgetting disables normalized duplicates. The expanded live check passed automatic titles, mid-stream cancellation and managed server recovery. All 150 tests pass.
-- Explicit file commands still work with selected attachments. File reads are bounded and create-only writes use directory handles to refuse changed symlinks. All 153 offline tests pass.
-- The context planner keeps smaller relevant evidence when a larger item cannot fit. The optional embedding service has bounded replies and cache recovery after a vector-width change. All 157 offline tests pass, and 2,000 synthetic budget checks respected the current message and response reserve.
-- The local database migrated from schema 0 to 4 with every original row and column verified against its private snapshot. A second open made zero changes. The settings file is unchanged. Release benchmark medians for first visible text were 7.619 s, 12.812 s and 7.905 s for greeting, question and fact respectively.
-- All 157 tests passed on 20 consecutive runs. A new regression for interrupting Piper during synthesis brings the passing count to 158. A real voice produced a nonempty WAV without speaker playback.
-- With 2,002 synthetic facts and 5,001 messages, removing repeated text normalization and filtering unlikely matches reduced the median time to apply a correction from 259.900 to 15.629 ms across nine operations. All 159 tests pass, including English and Turkish history exclusions.
-- Next – finish release documentation, independent verification and publication.
+## Architecture and completed work
 
-No new model downloads or required services are planned. Keep local conversations, voice files, settings, model paths and raw logs out of Git and synthetic fixtures.
+- PySide6 displays incremental visible text and transient thinking separately. Stop Generation interrupts work. Only completed answers reach SQLite and optional Piper speech.
+- One managed, offline llama.cpp slot serves foreground chat and interruptible background inference. Bounded batches use durable message IDs for fact extraction and automatic titles. Explicit file commands bypass the model router.
+- SQLite stores conversations, summaries, source-linked facts, terms and optional cached vectors. Ranked English and Turkish retrieval considers entities, attributes, confidence, corrections and pending statements. Local embeddings are opt-in.
+- Memory Manager provides editing, search, review, activation, forgetting and source navigation. The sidebar searches titles and messages with FTS5 or a compatible fallback. It supports highlighted navigation, manual titles and confirmed deletion.
+- Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
+- File tools use permission checks and metadata-only audits. New files can only be created within the playground. The launcher resolves its location. Existing model selection, settings and voices are retained.
+
+## Validation
+
+- The original 75 offline tests passed before development. The release suite passed **164 tests with zero failures, errors or skips** on 20 consecutive runs. Python compilation, dependency checks and synthetic offscreen GUI checks passed.
+- SQLite upgraded from schema 0 to 4 after a consistent private backup. Both directions of an original-column comparison matched for every table. Integrity, foreign keys and FTS5 coverage passed. Reopening made zero changes. The settings checksum matched. An interrupted synthetic migration rolled back and retried successfully.
+- The cached Qwen3 4B Q4_K_M model passed offline startup, deferred extraction with provenance, automatic titling, English and Turkish cross-chat recall, live interruption, server recovery, temporary attachment reading and shutdown. The installed Piper voice synthesized a valid WAV.
+- Median time to first visible text in three runs per case fell from 59.949 to 7.567 seconds for a greeting, 61.386 to 12.901 for an ordinary question and 68.780 to 7.933 for a fact. Each scenario went from four foreground generations to one. See [measurements and reproduction](docs/PERFORMANCE.md).
+
+## Limitations
+
+- Retrieval and correction detection are heuristic. Forgetting excludes all earlier chat text and summaries from automatic context to prevent resurfacing. Original transcripts remain searchable. [Memory architecture](docs/MEMORY_ARCHITECTURE.md) describes the trade-off.
+- Embedding integration was tested with simulated loopback services. No dedicated embedding model was available for a quality evaluation.
+- GUI validation ran offscreen on Linux. Physical audio playback, other platforms and live Wikipedia access were outside the validation run. The offline suite uses mocked Wikipedia requests.
+- CPU latency depends on the model, reasoning and prompt size. The live sample covers short, synthetic first turns.
+
+## Recommended next priorities
+
+1. Evaluate precision on a larger bilingual collection with multi-pet households and ambiguous corrections.
+2. Measure retrieval quality, memory use and latency with a dedicated, locally provisioned embedding model.
+3. Profile long conversations and test keyboard navigation, display scaling and speech playback on a physical desktop.
