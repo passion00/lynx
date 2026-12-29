@@ -107,6 +107,43 @@ class Expression:
             raise unsupported("The original domain could not be confirmed for this value.")
         return True
 
+    def require_interior(self, variable: sp.Symbol, point: sp.Expr) -> None:
+        """Prove a two-sided real neighborhood using the original grammar conditions."""
+        values = {variable: point}
+        if not self.permits(values):
+            raise domain("The point is outside the original domain.")
+        uncertain = "Could not establish a two-sided neighborhood in the original domain."
+        for test in self.conditions:
+            # Grammar primitives are continuous wherever their own (also
+            # recorded) conditions hold. Strict restrictions are open there.
+            if isinstance(test, (sp.Unequality, sp.StrictGreaterThan)):
+                continue
+            if not isinstance(test, sp.GreaterThan):
+                raise unsupported(uncertain)
+            radicand = test.lhs - test.rhs
+            value = radicand.subs(values)
+            if value.is_positive:
+                continue
+            if not value.is_zero or not radicand.is_polynomial(variable):
+                raise unsupported(uncertain)
+            # At a polynomial zero, the first nonzero local term must have
+            # even order and positive coefficient. Bound the extra work.
+            term = radicand
+            for order in range(1, 5):
+                term = finite(sp.diff(term, variable))
+                if term == 0:
+                    break
+                coefficient = term.subs(values)
+                if coefficient.is_zero:
+                    continue
+                if order % 2 == 0 and coefficient.is_positive:
+                    break
+                if coefficient.is_zero is False and (order % 2 or coefficient.is_negative):
+                    raise domain("The original domain has no two-sided neighborhood here.")
+                raise unsupported(uncertain)
+            else:
+                raise unsupported(uncertain)
+
     def domain_note(self) -> str:
         if not self.conditions:
             return ""

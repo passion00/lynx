@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 
+from lynx_core.calculation import MathKind, parse_calculation, planner_expression
 from lynx_core.context_budget import TokenCounter, plan_context
+from lynx_core.evidence import requested_task
 from lynx_core.math_parser import Parser
 from lynx_core.memory_text import fold
 from lynx_core.model_http import ModelError
@@ -52,6 +54,24 @@ def _literals(text: str) -> Counter:
     return Counter(number.replace(",", ".") for number in numbers)
 
 
+def validate_expression(expression: str, prompt: str) -> None:
+    """Reject partial answers and rewrites of a known operation, including its order."""
+    try:
+        proposed = Parser(expression).parse()
+        original = parse_calculation(prompt)
+    except TurnFailure as error:
+        raise _bad() from error
+    if (not original or original.kind != MathKind.NUMERIC
+            or _literals(expression) != _literals(prompt)):
+        raise _bad()
+    try:
+        expected = Parser(planner_expression(original.expression)).parse()
+    except TurnFailure as error:
+        raise _bad() from error
+    if proposed != expected:
+        raise _bad()
+
+
 def validate_plan(raw: str, prompt: str, *, documents: bool, math: bool) -> tuple[Operation, ...]:
     """Validate the whole object before running anything. Plans cannot select roots."""
     if not isinstance(raw, str) or len(raw) > 2048:
@@ -93,14 +113,7 @@ def validate_plan(raw: str, prompt: str, *, documents: bool, math: bool) -> tupl
             if set(step) != {"tool", "expression"}:
                 raise _bad()
             expression = step["expression"]
-            try:
-                Parser(expression).parse()
-            except TurnFailure as error:
-                raise _bad() from error
-            # Operators can change form, but omitting an operand is just as
-            # misleading as inventing one. Include implied factors like "twice".
-            if _literals(expression) != _literals(prompt):
-                raise _bad()
+            validate_expression(expression, prompt)
             built.append(Operation(kind, expression))
         elif prior:
             if kind == Tool.READ and prior.tool == Tool.SEARCH:
@@ -111,6 +124,8 @@ def validate_plan(raw: str, prompt: str, *, documents: bool, math: bool) -> tupl
                 if kind == Tool.SYMBOLIC:
                     allowed = {"equation"}
                 if set(step) != {"tool", "from", "task"} or step["task"] not in allowed:
+                    raise _bad()
+                if requested_task(prompt) not in ("", "unknown", step["task"]):
                     raise _bad()
             elif kind == Tool.VERIFY and prior.tool in (Tool.SYMBOLIC, Tool.CALCULATOR):
                 if set(step) != {"tool", "from"}:

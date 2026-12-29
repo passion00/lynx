@@ -14,7 +14,7 @@ from lynx_core.diagnostics import Diagnostics
 from lynx_core.document_search import Passage
 from lynx_core.document_store import DocumentStore
 from lynx_core.evidence import (
-    check_source_answer, document_request, evidence_json, memory_conflict,
+    check_source_answer, document_request, evidence_json, memory_conflict, note_advice,
 )
 from lynx_core.file_tool_router import likely_file_request, run_autonomous_file_tool
 from lynx_core.file_tools import load_attachment_context, run_file_tool_from_message
@@ -167,6 +167,8 @@ class ForegroundTurn:
             except TurnFailure as error:
                 if error.kind not in (FailureKind.AMBIGUOUS, FailureKind.MISSING, FailureKind.PLAN):
                     raise
+                # A clarification can itself carry citations or worksheet choices.
+                self.actions.revalidate()
                 self.clarification = True
                 answer = str(error)
             except ContextOverflow as error:
@@ -241,7 +243,8 @@ class ForegroundTurn:
                 direct = self.actions.execute(steps)
                 if direct:
                     return direct, None, TemplateOptions()
-            elif not full_text and self.decision.selected != Mode.INSTANT and likely_file_request(prompt):
+            elif (not full_text and self.decision.selected != Mode.INSTANT
+                  and likely_file_request(prompt) and not note_advice(prompt)):
                 self.hooks.phase("Checking file request")
                 with request.cancel.deadline(PLAN_SECONDS):
                     file = services.file_router(prompt, has_attachments=bool(request.attachments))

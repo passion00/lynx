@@ -12,6 +12,7 @@ from lynx_core.math_parser import MAX_INPUT, normalize_math
 from lynx_core.memory_text import fold
 from lynx_core.model_http import Cancellation
 from lynx_core.turn_types import FailureKind, Tool, TurnFailure, Verification
+from lynx_core.units import AREA_UNITS, UNITS, fold_units, turkish_unit
 
 
 class MathKind(StrEnum):
@@ -61,8 +62,16 @@ class MathResult:
         return "\n".join(part for part in (self.detail, self.check, self.correction) if part)
 
 
+def numeric_detail(expression: str, value: str, approximate: str, unit: str = "") -> str:
+    suffix = f" {unit}" if unit else ""
+    detail = f"{expression} = {value}{suffix}"
+    if approximate and approximate != value:
+        detail += f" (≈ {approximate}{suffix}, up to 12 significant digits)"
+    return detail
+
+
 _NUMBER = r"[+-]?(?:[0-9]+(?:[.,][0-9]+)?|[.,][0-9]+)(?:e[+-]?[0-9]+)?"
-_UNIT = r"[a-z]+"
+_UNIT = r"[a-zA-Z]+(?:\^2)?"
 _PREFIX = re.compile(
     r"^(?:(?:please |can you |could you )?(?:use (?:the )?(?:calculator|symbolic math) to |"
     r"hesap makinesi(?:ni kullanarak|yle) |sembolik matematik araci(?:ni kullanarak|yla) |"
@@ -86,6 +95,14 @@ _BINARY = {
     "plus": "+", "arti": "+", "minus": "-", "eksi": "-", "times": "*", "multiplied by": "*",
     "carpi": "*", "divided by": "/", "bolu": "/",
 }
+_FORMAT_ONLY = re.compile(
+    r"(?:please )?(?:(?:return|(?:reply|answer|respond)(?: only)? with|give(?: me)?|write) )?"
+    r"(?:only |just )?(?:(?:the|one|a) )?(?:final )?(?:exact |numeric |numerical )?"
+    r"(?:number|value|answer|result|fraction)(?: only)?(?:,? (?:no|without) units)?|"
+    r"(?:lutfen )?(?:yalnizca|sadece|tek) (?:bir )?(?:sayi(?:yi)?|sonuc(?:u)?|cevabi|cevap)"
+    r"(?: yaz| ver| soyle)?"
+)
+_DATE = re.compile(r"(?<![\w.])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?!\w|[.,]\d)")
 
 
 def concise_requested(prompt: str) -> bool:
@@ -101,7 +118,70 @@ def exact_requested(prompt: str) -> bool:
 def math_text(text: str) -> str:
     """Normalize superscripts before Unicode folding flattens them into digits."""
     text = re.sub(r"°\s*([cCfFkK])\b", r"\1", text)
-    return " ".join(fold(normalize_math(text)).split())
+    return " ".join(fold_units(normalize_math(text)).split())
+
+
+def date_question(text: str) -> bool:
+    """Recognize calendar notation before removing the user's calculation cues."""
+    text = re.split(r"[.?]\s+", text.strip(), maxsplit=1)[0]
+    if not _DATE.search(text) or _EXPLICIT.match(text):
+        return False
+    # In a date question the hyphens belong to the date. Keep explicit
+    # calculations and larger arithmetic expressions in the math grammar.
+    return not re.search(
+        r"[-+*/×÷%−^=!]|\b(?:calculate|compute|evaluate|subtract|minus|plus|hesapla|isleminin|eksi|arti)\b",
+        _DATE.sub(" ", text),
+    )
+
+
+def planner_expression(text: str) -> str:
+    """Make the scope of a spoken operator explicit for comparison with a plan."""
+    pair = re.fullmatch(
+        rf"(twice|half)(?: of)? (?:the )?(sum|product|difference) (?:of|between) "
+        rf"({_NUMBER}) and ({_NUMBER})", text,
+    )
+    if pair:
+        scale, operation, left, right = pair.groups()
+        symbol = {"sum": "+", "product": "*", "difference": "-"}[operation]
+        inner = f"({left} {symbol} {right})"
+        return f"2 * {inner}" if scale == "twice" else f"{inner} / 2"
+    pair = re.fullmatch(
+        rf"({_NUMBER}) (?:ile|ve) ({_NUMBER})(?: sayilarinin)? "
+        r"(toplaminin|carpiminin|farkinin) (iki kati\w*|yarisi\w*)", text,
+    )
+    if pair:
+        left, right, operation, scale = pair.groups()
+        symbol = {"toplaminin": "+", "carpiminin": "*", "farkinin": "-"}[operation]
+        inner = f"({left} {symbol} {right})"
+        return f"2 * {inner}" if scale.startswith("iki") else f"{inner} / 2"
+    text = re.sub(rf"\b({'|'.join(_BINARY)})\b", lambda match: _BINARY[match[1]], text)
+    text = re.sub(rf"\btwice ({_NUMBER})", r"(2 * \1)", text)
+    return re.sub(rf"\bhalf (?:of )?({_NUMBER})", r"(\1 / 2)", text)
+
+
+def _follow_up(first: MathRequest, clause: str) -> MathRequest | None:
+    """Compose one complete instruction referring to the preceding numeric result."""
+    if first.kind != MathKind.NUMERIC:
+        return None
+    reference = r"(?:(?:then |now )?(?:give(?: me)?|return|reply with|answer with) )?"
+    reference += r"(?:(?:that|the|this|your) )?(?:result|answer|value)"
+    match = re.fullmatch(
+        rf"{reference}\s*([+*/-]|{'|'.join(_BINARY)})\s*({_NUMBER})", clause,
+    )
+    if match:
+        operator, number = _BINARY.get(match[1], match[1]), match[2]
+    elif match := re.fullmatch(
+        rf"(?:sonra )?(?:bu )?(sonuca|sonuctan|sonucu) ({_NUMBER})(?:'[a-z]+| ile)? "
+        r"(ekle|cikar|carp|bol)", clause,
+    ):
+        operator = {("sonuca", "ekle"): "+", ("sonuctan", "cikar"): "-",
+                    ("sonucu", "carp"): "*", ("sonucu", "bol"): "/"}.get((match[1], match[3]))
+        if not operator:
+            return None
+        number = match[2]
+    else:
+        return None
+    return MathRequest(MathKind.NUMERIC, f"({first.expression}) {operator} ({number})")
 
 
 def _parse_ode(text: str) -> MathRequest:
@@ -161,13 +241,52 @@ def _candidate(text: str) -> MathRequest | None:
     return None
 
 
+def stated_variable(*labels: str | None) -> str:
+    """Reconcile the operator, requested unknown, candidate and evaluation labels."""
+    names = {name for name in labels if name}
+    if len(names) > 1:
+        raise TurnFailure(FailureKind.AMBIGUOUS, "Which single variable should I use for all steps?")
+    if names - {"x", "y", "z", "t"}:
+        raise TurnFailure(FailureKind.AMBIGUOUS, "Which supported variable should I use, x, y, z or t?")
+    return next(iter(names), "")
+
+
+_SOLVE_FOR = re.compile(r"\b(?:for|ise) ([a-z])\b(?=\s*(?:$|[.,;:?!]|for\b|in\b))")
+
+
+def equation_variable(text: str) -> str:
+    """A candidate such as 'for y=2' is handled separately by _candidate."""
+    return stated_variable(*_SOLVE_FOR.findall(text))
+
+
 def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | None:
     """Return None for ordinary conversation. Never scan a program for instructions."""
     if len(prompt) > 2048:
         if explicit or _EXPLICIT.match(fold(prompt[:60])):
             raise TurnFailure(FailureKind.LIMIT, "Shorten the calculation to 512 characters.")
         return None
+    if date_question(fold(prompt)):
+        if explicit:
+            raise TurnFailure(FailureKind.AMBIGUOUS, "Is this a date or a subtraction?")
+        return None
     text = math_text(prompt).rstrip(" ?.")
+    clauses = re.split(r"[.?]\s+", text)
+    if len(clauses) > 1 and _FORMAT_ONLY.fullmatch(clauses[-1]):
+        clauses.pop()
+    first = _parse_single(clauses[0], explicit)
+    if len(clauses) == 1 or not first:
+        return first
+    if len(clauses) == 2 and (combined := _follow_up(first, clauses[1])):
+        return combined
+    # Keep explanations, constraints and unsupported compositions intact for
+    # ordinary generation. An explicit tool call cannot answer just a prefix.
+    if explicit:
+        raise TurnFailure(FailureKind.AMBIGUOUS,
+                          "What single expression includes all the requested steps?")
+    return None
+
+
+def _parse_single(text: str, explicit: bool) -> MathRequest | None:
     if not explicit and re.search(
         r"^(?:please |can you |could you )?(?:simplify|factor|solve|differentiate|integrate|convert|"
         r"sadelestir|coz|turev) | (?:sadelestir|carpanlarina ayir|turevini al)$", text,
@@ -176,10 +295,6 @@ def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | N
         return None
     explicit = explicit or bool(_EXPLICIT.match(text))
     conversion = bool(re.search(r"\b(?:convert|cevir)\b", text))
-    text = re.split(
-        r"[.?]\s+(?:return|reply|answer|give|number|only|sadece|yalnizca|tek |explain)\b",
-        text, maxsplit=1,
-    )[0]
     text = _PREFIX.sub("", text).strip(" :?")
     quantity_question = re.fullmatch(rf"({_NUMBER})\s*({_UNIT})\s+kac(?:tir)?", text)
     text = re.sub(r"\s+(?:(?:isleminin )?sonucu nedir|kactir|kac|hesapla|nedir)$", "", text)
@@ -206,22 +321,21 @@ def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | N
         return MathRequest(MathKind.MATRIX, text)
 
     quantity = re.sub(r"\bdegrees? (?=celsius\b|fahrenheit\b|[cf]\b)", "", text)
+    quantity = re.sub(r"\b(?:square|kare) ([a-zA-Z]+)\b", r"\1^2", quantity)
     unit = re.fullmatch(
         rf"({_NUMBER})\s*({_UNIT})\s+(?:(?:in|to|into|as)\s+|->\s*)({_UNIT})", quantity
     )
     if unit:
         return MathRequest(MathKind.CONVERT, " ".join(unit.groups()))
     unit = re.fullmatch(
-        rf"({_NUMBER})\s*({_UNIT})\s+kac\s+({_UNIT})(?:'(?:dir|dur|tir|tur))?(?: yapar| eder)?", text
+        rf"({_NUMBER})\s*({_UNIT})\s+kac\s+({_UNIT})(?:'(?:dir|dur|tir|tur))?(?: yapar| eder)?", quantity
     )
     if unit:
         return MathRequest(MathKind.CONVERT, " ".join(unit.groups()))
     unit = re.fullmatch(
-        rf"({_NUMBER})\s*({_UNIT})(?:'y?[iu])?\s+({_UNIT})(?:'y?[ae])?\s+cevir", text
+        rf"({_NUMBER})\s*({_UNIT})(?:'y?[iu])?\s+({_UNIT})(?:'y?[ae])?\s+cevir", quantity
     )
     if unit:
-        from lynx_core.units import turkish_unit
-
         source = turkish_unit(unit[2], ("yi", "yu", "i", "u"))
         target = turkish_unit(unit[3], ("ye", "ya", "e", "a"))
         return MathRequest(MathKind.CONVERT, f"{unit[1]} {source} {target}")
@@ -264,42 +378,50 @@ def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | N
             return MathRequest(kind, match[1] or match[2])
 
     derivative = re.fullmatch(
-        r"(?:for )?f\(x\)\s*=\s*(.+?),\s*(?:find|evaluate) f'\((.+)\)", text
+        r"(?:for )?f\(([a-z])\)\s*=\s*(.+?),\s*(?:find|evaluate) f'\((.+)\)", text
     )
-    if not derivative:
-        derivative = re.fullmatch(
-            r"(?:(?:find )?(?:the )?derivative of|differentiate|d/dx|turev)[: ]+(.+?)"
-            r"(?: (?:at|for) (?:[xyzt]\s*=\s*)?(.+))?", text
-        )
-    if not derivative:
-        derivative = re.fullmatch(
-            r"(.+?)(?: fonksiyonunun)? turevi(?:ni)?(?: al| alip x\s*=\s*(.+?) noktasindaki degerini)?",
-            text,
-        )
     if derivative:
-        stated = re.search(r"(?:\b(?:at|for|alip) |d/d|f\()([xyzt])(?:\s*=|\)| )", text)
-        return MathRequest(MathKind.DERIVATIVE, derivative[1], at=derivative[2] or "",
-                           variable=stated[1] if stated else "")
+        return MathRequest(MathKind.DERIVATIVE, derivative[2], at=derivative[3],
+                           variable=stated_variable(derivative[1]))
+    derivative = re.fullmatch(
+        r"(?:(?:find )?(?:the )?derivative of|differentiate|d/d([a-z])|turev)[: ]+(.+?)"
+        r"(?: with respect to ([a-z]))?(?: (?:at|for) (?:([a-z])\s*=\s*)?(.+))?", text,
+    )
+    if derivative:
+        operator, expression, respect, label, point = derivative.groups()
+        return MathRequest(MathKind.DERIVATIVE, expression, at=point or "",
+                           variable=stated_variable(operator, respect, label))
+    derivative = re.fullmatch(
+        r"(.+?)(?: fonksiyonunun)? turevi(?:ni)?"
+        r"(?: al| alip ([a-z])\s*=\s*(.+?) noktasindaki degerini)?", text,
+    )
+    if derivative:
+        return MathRequest(MathKind.DERIVATIVE, derivative[1], at=derivative[3] or "",
+                           variable=stated_variable(derivative[2]))
     integral = re.fullmatch(
         r"(?:(?:find )?(?:the )?(?:definite )?integral(?: of)?|integrate|integrali)[: ]+"
-        r"(.+?)(?:\s*dx)?(?: from (?:x\s*=\s*)?(.+?) to (?:x\s*=\s*)?(.+))?", text
+        r"(.+?)(?:\s*d([a-z]))?(?: from (?:([a-z])\s*=\s*)?(.+?) to (?:([a-z])\s*=\s*)?(.+))?", text
     )
     if integral:
         if " from " in integral[1]:
             raise TurnFailure(FailureKind.MISSING, "What are the two integration bounds?")
-        stated = re.search(r"dx(?: from |$)| from x\s*=", text)
-        return MathRequest(MathKind.INTEGRAL, integral[1], variable="x" if stated else "",
-                           lower=integral[2] or "", upper=integral[3] or "")
+        expression, variable, start, lower, end, upper = integral.groups()
+        return MathRequest(MathKind.INTEGRAL, expression, variable=stated_variable(variable, start, end),
+                           lower=lower or "", upper=upper or "")
     if "=" in text:
         positive = bool(re.search(r"\bpositive roots?\b", text))
         text = re.sub(r"^(?:(?:find )?(?:the )?(?:positive )?roots? of |solve[: ]+|coz[: ]+)", "", text)
-        text = re.sub(r"(?: for x| denklemini coz| denkleminin kokleri| ise x)$", "", text)
+        variable = equation_variable(text)
+        if variable:
+            text = text.removeprefix(f"for {variable} in ")
+        text = _SOLVE_FOR.sub("", text).strip(" :")
+        text = re.sub(r"(?: denklemini coz| denkleminin kokleri)$", "", text)
         if candidate := _candidate(text):
-            return candidate
+            return replace(candidate, variable=stated_variable(candidate.variable, variable))
         if explicit or re.fullmatch(r"[\dxytzpi ()+*/^=.,%-]+", text):
             if text.startswith("=") or text.endswith("="):
                 raise TurnFailure(FailureKind.MISSING, "What are the two sides of the equation?")
-            return MathRequest(MathKind.SOLVE, text, positive=positive)
+            return MathRequest(MathKind.SOLVE, text, positive=positive, variable=variable)
     if re.match(r"^(?:solve|coz) ", text) and re.search(r"(?<![a-z])[xyzt]\b", text):
         raise TurnFailure(FailureKind.MISSING, "What should the expression equal?")
     if explicit or (
@@ -323,6 +445,11 @@ def calculate(
         request = parse_calculation(request, explicit=True)
     if not request:
         raise TurnFailure(FailureKind.MISSING, "What should I calculate?")
+    if request.unit and (
+        request.kind != MathKind.NUMERIC
+        or request.unit not in {v.symbol for v in UNITS.values()} | {s + "²" for s in AREA_UNITS}
+    ):
+        raise TurnFailure(FailureKind.UNSUPPORTED, "Unsupported result unit.")
     values = asdict(request)
     if sum(len(v) for v in values.values() if isinstance(v, str)) > MAX_INPUT + 16:
         raise TurnFailure(FailureKind.LIMIT, "Shorten the calculation to 512 characters.")
@@ -338,10 +465,4 @@ def calculate(
             raise ValueError
     except (TypeError, ValueError, KeyError) as error:
         raise TurnFailure(FailureKind.WORKER, "Invalid calculation result.") from error
-    if request.unit:
-        from lynx_core.units import UNITS
-
-        if request.unit not in {v.symbol for v in UNITS.values()} | {"m²", "mm²", "cm²"}:
-            raise TurnFailure(FailureKind.UNSUPPORTED, "Unsupported result unit.")
-        result = replace(result, detail=f"{result.detail} {request.unit}")
     return result

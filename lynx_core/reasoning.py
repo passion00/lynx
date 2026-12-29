@@ -6,6 +6,7 @@ import http.client
 import re
 from dataclasses import dataclass
 
+from lynx_core.calculation import date_question
 from lynx_core.memory_text import fold
 from lynx_core.model_http import ModelError, request_json
 from lynx_core.settings import LynxSettings
@@ -38,7 +39,7 @@ def decide_mode(prompt: str, mode: str | Mode) -> ModeDecision:
     if selected == Mode.DEEP:
         return ModeDecision(selected, Mode.DEEP, "Deep · check assumptions and alternatives.", 512)
     text = fold(prompt[:4096])
-    calculation = bool(_CALCULATION.search(text))
+    calculation = bool(_CALCULATION.search(text)) and not date_question(text)
     if _COMPLEX.search(text) or text.count("?") > 1 or (
         calculation and (len(_CALCULATION.findall(text)) > 2 or re.search(r"\b(and|ve)\b", text))
     ):

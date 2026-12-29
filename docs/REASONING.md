@@ -30,7 +30,7 @@ Set the persistent default in **Settings → Model settings → Model**. Change 
 
 ### Reading the checks
 
-- **Verified** means that the displayed check succeeded. A verified read confirms the source revision and passage. It makes no claim about whether the document is true.
+- **Verified** means that the displayed check succeeded. A verified read confirms the source revision and passage. The document can still contain errors. Look at the calculator, symbolic or verification step for the result of a calculation. A read can succeed even when the next step needs clarification.
 - **Contradicted** means the tested claim failed. A wrong ODE candidate stays contradicted even if a separate correction passes.
 - **Inconclusive** means a check could not establish the result, including when numerical precision was lost.
 - **Unchecked** means no separate check is recorded for that step. The following step may show a check.
@@ -40,6 +40,8 @@ Use **Stop** at any phase. An error or cancellation restores the draft and keeps
 ## Calculator
 
 Start a request with `calculate`, `calculator:` or `hesapla` to request numeric interpretation explicitly. Common expressions and unit questions work directly. **Actions** shows the interpreted expression even for a number-only answer. Inputs use real values. Exact fractions are preserved where possible. Approximations use up to 12 significant digits.
+
+Lynx treats a date such as `2024-08-01` as a calendar question. Write `calculate 2024 - 08 - 01` for subtraction. A numeric question can include one further operation on its result, as in “What is 25% of 80? Give me that result plus 3.” A complete formatting instruction such as “Return the number only” or “Yalnızca sayıyı yaz” works at the end. More complex instructions and explanation requests can go to the local model with the full question intact.
 
 | Input | Result or convention |
 | --- | --- |
@@ -62,7 +64,9 @@ Start a request with `calculate`, `calculator:` or `hesapla` to request numeric 
 | `determinant [[4,7],[-2,3]]` | `26`. Use decimal points in matrix entries. Other operations are trace, transpose, inverse, add and multiply. |
 | `y' + 2y = 0; y = exp(-2x); y(0) = 3` | The differential equation holds but the initial condition fails. Check both residuals. |
 
-Length supports mm, cm, m, km, in, ft, yd and mi. Mass supports mg, g, kg, t, oz and lb. Time supports ms, s, min, h and d. Temperature supports °C, °F and K, with a lower bound of absolute zero. Common unit names and several Turkish forms are recognized. Unknown units, incompatible dimensions, division by zero and undefined real functions produce explicit errors.
+Length supports mm, cm, m, km, Mm, in, ft, yd and mi. Mass supports mg, g, kg, Mg, t, oz and lb. Time supports ms, s, min, h, d and Ms. The prefix matters in both input and output symbols. For example, `1 Mm` is a million meters and `1 mm` is a thousandth of a meter. Conversions between square metric units use the squared factor, as in `1 Mm² to m²`. Temperature supports °C, °F and K, with a lower bound of absolute zero. Common unit names and several Turkish forms are recognized. Unknown units, incompatible dimensions, division by zero and undefined real functions produce explicit errors.
+
+The requested variable must agree with the equation, substitution, derivative operator and point labels. For example, `d/dy: 7` gives zero, while `d/dy: x²` needs clarification. At a specified point Lynx checks for a real neighborhood on both sides using the original restrictions before comparing derivative limits. Squaring `sqrt(x)` preserves the restriction `x ≥ 0`, so the two-sided check fails at zero. If the neighborhood cannot be established within the symbolic limits, Lynx withholds verification.
 
 Symbolic operations take one real variable among `x`, `y`, `z` and `t`. Equation solving handles polynomial numerators through degree four and checks denominator exclusions. Integration accepts short elementary cases, with polynomial degree at most 20 and continuous integrands on closed finite intervals. The ODE form is `y′ + a y = p(x)` with constant rational `a` between −100 and 100, a polynomial through degree three, one optional initial value and an optional differentiable candidate. There is no general differential equation solver, program execution or spreadsheet engine.
 
@@ -70,7 +74,7 @@ Symbolic operations take one real variable among `x`, `y`, `z` and `t`. Equation
 
 The calculator parses an allowlist of tokens into a tree and constructs numbers and symbolic objects directly. It never evaluates user code. The normal limits are 512 input characters, 160 expression tokens, 32 digits per literal, 16 parser nesting levels, 48 values per list, factorials from 0 to 100, root degrees 2–12, power numerators up to 100 in magnitude, denominators up to 12, matrices up to 4×4 and 2,048 result characters. Additional growth limits apply. A disposable Linux child has 5 CPU seconds, 10 wall seconds, 512 MiB of address space and bounded pipes. These resource limits complement the input grammar.
 
-One foreground turn has at most one planner generation, four actions including a check with at most one correction, and one answer generation. A planner is used only for unresolved local compositions in Auto or Deep. It sees the question without document contents or history. The application validates the complete JSON object before execution. References can only point to the previous result in the same turn. An arithmetic translation must keep the original numbers, including recognized implicit factors such as “twice”. Check the interpreted operators in **Actions**. A plan cannot select a directory, write, request a network service or run a program. The separate legacy file router accepts read-only requests subject to the existing permission manager.
+One foreground turn has at most one planner generation, four actions including a check with at most one correction, and one answer generation. A planner is used only for unresolved local compositions in Auto or Deep. It sees the question without document contents or history. The application validates the complete JSON object before execution. References can only point to the previous result in the same turn. An arithmetic translation must preserve the operations, grouping and operands, including recognized implicit factors such as “twice”. If Lynx cannot confirm this interpretation, it asks for clarification. A plan cannot select a directory, write, request a network service or run a program. The separate legacy file router accepts read-only requests subject to the existing permission manager.
 
 The planner is limited to 192 generated tokens and 45 seconds within a 180-second limit for extra work. The final answer retains the normal inactivity timeout. See [scheduling and measurement](PERFORMANCE.md#reasoning-evaluation-in-030) for template support, token counts and evaluation.
 
@@ -86,6 +90,10 @@ The planner is limited to 192 generated tokens and 45 seconds within a 180-secon
 
 Freshness checks cover permission, containment, file identity, metadata and content digest. Hidden paths, credentials, links, private Lynx storage, virtual environments and special files are excluded. The name checks apply to every component below the home directory, including parents of the selection. For external locations they start at the filesystem root. Refresh after edits. A changed source can invalidate an answer while the model is working. A citation opens only through the issuing turn. Consult the [desktop guide](COLD_SIGNAL.md#project-sources) for removal, expiration and plaintext storage.
 
-Search is lexical. Name the document, exercise or quantity. Simple labeled records support selected sums, means, differences, products and rectangular areas. Name each day or label you want to combine. If more than three passages match a calculation, narrow the request. Each named file needs a current match. A missing or repeated named record can also require clarification.
+Search is lexical. Name the document, exercise or quantity. Simple labeled records support selected sums, means, differences, products and rectangular areas. Name each day or label you want to combine. If more than three passages match a calculation, narrow the request. Each named file needs a current match for the requested field. Keep instructions on separate lines from measurements. A missing or repeated named record can also require clarification.
+
+General note-taking advice stays in conversation even with a collection selected. To request evidence, ask explicitly, for example “Find the average distance per day for Monday and Tuesday in my notes.” For a signed difference, “subtract Tuesday from Monday” and “Pazartesi’den Salı’yı çıkar” both start with Monday. “Difference between Monday and Tuesday” also follows that order.
+
+Ordinary searches can show current excerpts while a file is unavailable. Calculations need the complete set of matching indexed records. If a match changes, disappears or loses permission, use **Sources → Refresh** and check the indexing notices. If a previously indexed file remains unreadable, you can still name the current files to use. A refresh or revocation during a calculation can invalidate the result even if individual passages are unchanged. Refresh after adding files so the new records become searchable.
 
 For example, put `First distance: 2 km` and `Last distance: 4 km` on separate lines. Ask “Find the total distance in my notes in meters.” Lynx checks both source units and applies the conversion to the sum. Use simple quantities in matching units for these operations. Compound units, fractions and percentages in table rows need a separate calculation. Free-form tables, long cross-page questions and ambiguous wording may require a simpler excerpt. A citation shows the evidence the application supplied. Always compare the answer and its operands with that excerpt.

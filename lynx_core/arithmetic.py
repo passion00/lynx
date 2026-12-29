@@ -7,7 +7,7 @@ from dataclasses import asdict
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
-from lynx_core.calculation import MathKind, MathResult
+from lynx_core.calculation import MathKind, MathResult, numeric_detail
 from lynx_core.math_parser import MAX_EXPONENT, MAX_FACTORIAL, MAX_OUTPUT, Node, Parser, limit
 from lynx_core.turn_types import FailureKind, TurnFailure, Verification
 from lynx_core.units import convert
@@ -106,9 +106,7 @@ def basic(payload: dict) -> dict | None:
         except ArithmeticError:
             matched = False
         number = str(value) if value.denominator == 1 else f"{numeric:.12g}"
-    detail = f"{text} = {value}"
-    if value.denominator != 1:
-        detail += f" (≈ {number}, up to 12 significant digits)"
+    detail = numeric_detail(text, str(value), number, payload.get("unit", ""))
     if len(detail) > MAX_OUTPUT - 80:
         raise limit("Result exceeds the display limit.")
     result = MathResult(

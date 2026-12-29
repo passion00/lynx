@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from lynx_core.document_access import DocumentAccess, Entry, Root, unavailable
-from lynx_core.document_search import MAX_CANDIDATES, MAX_HITS, Passage, index_text, ranked_rows
+from lynx_core.document_search import (
+    MAX_CANDIDATES, MAX_HITS, MAX_KEYWORDS, MAX_QUERY, Passage, index_text, named_files, ranked_rows, terms,
+)
 from lynx_core.isolated import run_isolated
 from lynx_core.model_http import Cancellation
 from lynx_core.paths import DATA_DIR
@@ -76,6 +78,17 @@ class IndexReport:
 
 def _root(row: sqlite3.Row) -> Root:
     return Root(Path(row["root"]), bool(row["directory"]), row["identity"])
+
+
+_INCOMPLETE = "Previously indexed source unavailable for calculations."
+
+
+def _unavailable_names(collection: sqlite3.Row) -> set[str]:
+    """Carry a refresh notice across retries without retaining any stale passage."""
+    return {
+        issue.rsplit(" · ", 1)[0] for issue in json.loads(collection["issues"])
+        if issue.endswith(_INCOMPLETE)
+    }
 
 
 def _name(value: str) -> str:
@@ -257,8 +270,12 @@ class DocumentStore:
         cancel = cancel or Cancellation()
         cancel.check()
         with self.connection:
-            self.connection.execute("UPDATE collections SET epoch=epoch+1 WHERE id=? AND enabled=1",
-                                    (collection_id,))
+            # Indexing commits one document at a time. Excerpts can use these
+            # revisions, but no set of hits is complete until the final commit.
+            self.connection.execute(
+                "UPDATE collections SET epoch=epoch+1, refreshed='' WHERE id=? AND enabled=1",
+                (collection_id,),
+            )
             row = self._current(collection_id)
         root = _root(row)
         epoch = row["epoch"]
@@ -268,7 +285,20 @@ class DocumentStore:
             self._current(collection_id, epoch)
 
         retained: set[str] = set()
+        previous = {item[0] for item in self.connection.execute(
+            "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
+        )}
+        unavailable_names = _unavailable_names(row)
         issues = []
+
+        def skipped(relative: str, name: str, reason: str) -> None:
+            # A failed read or traversal differs from a deletion confirmed
+            # by a successful directory scan. Evict the text in either case.
+            if (name in unavailable_names or relative in previous or relative in {"", "."}
+                    or any(path.startswith(relative + "/") for path in previous)):
+                reason += " " + _INCOMPLETE
+            issues.append(f"{name} · {reason}")
+
         updated = 0
         for entry in self.access.discover(root, cancel):
             check()
@@ -276,13 +306,13 @@ class DocumentStore:
             if not name.isprintable() or not name:
                 name = "Entry"
             if entry.reason:
-                issues.append(f"{name} · {entry.reason}")
+                skipped(entry.relative, name, entry.reason)
                 continue
             try:
                 changed, warnings = self._index(collection_id, root, entry, check, cancel)
             except TurnFailure as error:
                 check()
-                issues.append(f"{name} · {error}")
+                skipped(entry.relative, name, str(error))
                 continue
             updated += int(changed)
             retained.add(entry.relative)
@@ -290,12 +320,9 @@ class DocumentStore:
             if progress:
                 progress(len(retained))
         with self._write(check):
-            previous = self.connection.execute(
-                "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
-            ).fetchall()
             self.connection.executemany(
                 "DELETE FROM documents WHERE collection_id=? AND relative=?",
-                [(collection_id, item[0]) for item in previous if item[0] not in retained],
+                [(collection_id, relative) for relative in previous - retained],
             )
             self.connection.execute(
                 "UPDATE collections SET refreshed=?, issues=? WHERE id=?",
@@ -318,12 +345,27 @@ class DocumentStore:
         self, collection_id: str, query: str, turn_id: str, cancel: Cancellation,
         *, limit: int = MAX_HITS, require_complete: bool = False,
         require_days: frozenset[str] = frozenset(),
+        require_labels: frozenset[str] = frozenset(),
     ) -> list[Passage]:
         cancel.check()
-        self._current(collection_id)
+        collection = self._current(collection_id)
+        if require_complete and not collection["refreshed"]:
+            raise unavailable()
+        if require_complete and (len(query) > MAX_QUERY or len(terms(query)) > MAX_KEYWORDS):
+            raise TurnFailure(FailureKind.AMBIGUOUS,
+                              "Which shorter set of files or labels should I calculate from?")
+        if require_complete and (missing := _unavailable_names(collection)):
+            names = {Path(item[0]).name for item in self.connection.execute(
+                "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
+            )}
+            selected, covered = named_files(query, names | missing)
+            if not selected or not covered or selected & missing:
+                raise unavailable()
+        epoch = collection["epoch"]
         limit = min(MAX_HITS, max(1, limit))
         ranked = ranked_rows(self.connection, collection_id, query, self.fts_enabled, cancel,
-                             require_days=require_days)
+                             require_complete=require_complete, require_days=require_days,
+                             require_labels=require_labels)
         hits: list[Passage] = []
         checked: dict[str, bool] = {}
         seen = set()
@@ -334,12 +376,14 @@ class DocumentStore:
                 try:
                     self._fresh(row, cancel, "document_search")
                     checked[revision] = True
-                except TurnFailure:
+                except TurnFailure as error:
+                    if require_complete:
+                        raise unavailable() from error
                     checked[revision] = False
-            # A repeated block in one document should not occupy all three
-            # positions. Identical worksheets in separate files remain distinct.
+            # Collapse repeated excerpts only. Identical records at different
+            # positions can each contribute to a calculation.
             key = (revision, " ".join(row["text"].split()))
-            if not checked[revision] or key in seen:
+            if not checked[revision] or (not require_complete and key in seen):
                 continue
             seen.add(key)
             name = Path(row["relative"]).name
@@ -348,16 +392,27 @@ class DocumentStore:
                 attachment = TemporarySource(row["root"], row["stamp"], row["digest"], row["position"])
             citation = Citation(turn_id, collection_id, revision, row["id"],
                                 f"{name} · {row['location']}", attachment=attachment, filename=name)
-            hits.append(Passage(citation, row["text"], score))
+            hits.append(Passage(citation, row["text"], score, epoch if require_complete else None))
             if len(hits) >= limit + int(require_complete):
                 break
-        self._current(collection_id)
+        self._current(collection_id, epoch if require_complete else None)
         # A ranked prefix is suitable for quoting excerpts. It cannot establish
         # a total if other matching records might have been left out.
         if require_complete and (len(hits) > limit or len(ranked) >= MAX_CANDIDATES):
             raise TurnFailure(FailureKind.AMBIGUOUS,
                               "More records may match. Which files or labels should I calculate from?")
         return hits
+
+    def revalidate(self, passages: list[Passage], turn_id: str, cancel: Cancellation) -> None:
+        """Check each revision, then make sure the set of matches is still current."""
+        epochs = set()
+        for passage in passages:
+            if self.read(passage.citation, turn_id, cancel) != passage.text:
+                raise unavailable()
+            if passage.epoch is not None:
+                epochs.add((passage.citation.collection_id, passage.epoch))
+        for collection_id, epoch in epochs:
+            self._current(collection_id, epoch)
 
     def read(self, citation: Citation, turn_id: str, cancel: Cancellation) -> str:
         cancel.check()

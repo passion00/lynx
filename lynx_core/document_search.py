@@ -14,6 +14,8 @@ from lynx_core.turn_types import Citation
 
 MAX_HITS = 3
 MAX_CANDIDATES = 120
+MAX_QUERY = 2048
+MAX_KEYWORDS = 40
 WEEKDAYS = frozenset("monday tuesday wednesday thursday friday saturday sunday".split())
 
 _IGNORED = frozenset("""
@@ -45,6 +47,12 @@ _ALIASES = {
     "sunday": "pazar",
 }
 _VOCABULARY = {item: key for key, values in _ALIASES.items() for item in values.split()}
+# Turkish weekdays may carry the ablative or accusative without an apostrophe.
+_VOCABULARY.update({
+    _ALIASES[day] + ending: day
+    for day in WEEKDAYS
+    for ending in ("dan", "den", "tan", "ten", "ndan", "nden", "i", "yi", "ni")
+})
 _EXERCISE = re.compile(r"\b(?:exercise|problem|question|soru|alistirma)\s*(?:no\.?|#|:)?\s*(\d+)\b"
                        r"|\b(\d+)\.?\s*(?:soru\w*|alistirma\w*)\b")
 
@@ -54,6 +62,9 @@ class Passage:
     citation: Citation
     text: str = field(repr=False)
     score: float = 0.0
+    # A calculation depends on the set of matches, even when a particular
+    # citation survives a refresh unchanged.
+    epoch: int | None = None
 
 
 def exercise_number(text: str) -> str:
@@ -79,6 +90,37 @@ def index_text(name: str, text: str) -> str:
     return " ".join(sorted(terms(name) | terms(text)))
 
 
+def record_keywords(text: str) -> set[str]:
+    """Operation and rate words are not evidence for the requested quantity."""
+    return terms(re.sub(
+        r"\b(?:(?:per|each) (?:day|week|month)|average|mean|subtract|difference|minus|"
+        r"product|multiply|convert|per|each|between|ortalama\w*|her|farki\w*|cikar\w*|cevir)\b",
+        " ", fold(text),
+    ))
+
+
+def record_terms(line: str) -> set[str]:
+    """Keep identifiers such as 'Order 3' distinct from a measurement of 3."""
+    prefix = re.split(r"[:|=]", fold(line), maxsplit=1)[0].strip()
+    words = terms(prefix)
+    if re.fullmatch(r"[^\W\d_]+\s+(?:[a-z]\d*|\d+)", prefix):
+        words.add(" ".join(prefix.split()))
+    return words
+
+
+def _basename(name: str) -> str:
+    return r"(?<![\w.-])" + re.escape(fold(name)) + r"(?![\w-])"
+
+
+def record_query(query: str, names: set[str] | None = None) -> str:
+    """A filename selects evidence. Its words don't select fields or operations."""
+    text = fold(query)
+    # Once the filenames are known, remove complete multiword names too.
+    for name in sorted(names or (), key=len, reverse=True):
+        text = re.sub(_basename(name), " ", text)
+    return re.sub(r"(?<![\w.-])[\w.-]+\.(?:txt|md|docx|pdf)\b", " ", text)
+
+
 def named_files(query: str, names: set[str]) -> tuple[set[str], bool]:
     """Match whole basenames and report whether every file reference was covered."""
     question = fold(query)
@@ -86,7 +128,7 @@ def named_files(query: str, names: set[str]) -> tuple[set[str], bool]:
     matches = [
         (match.start(), match.end(), name)
         for name in names
-        for match in re.finditer(r"(?<![\w.-])" + re.escape(fold(name)) + r"(?![\w-])", question)
+        for match in re.finditer(_basename(name), question)
     ]
     starts: dict[int, int] = {}
     for start, end, _ in matches:
@@ -104,17 +146,22 @@ def ranked_rows(
     cancel: Cancellation,
     limit: int = MAX_CANDIDATES,
     *,
+    require_complete: bool = False,
     require_days: frozenset[str] = frozenset(),
+    require_labels: frozenset[str] = frozenset(),
 ) -> list[tuple[float, sqlite3.Row]]:
-    question = fold(query[:2048])
+    question = fold(query[:MAX_QUERY])
     number = exercise_number(question)
-    keywords = sorted(terms(question))[:40]
+    keywords = sorted(record_keywords(question) if require_complete else terms(question))[:MAX_KEYWORDS]
     names = {
         row[0].rsplit("/", 1)[-1]
         for row in connection.execute("SELECT relative FROM documents WHERE collection_id=?",
                                       (collection,))
     }
     selected, complete = named_files(question, names)
+    if selected and require_days:
+        # A weekday mentioned only in a selected filename isn't a row filter.
+        require_days = require_days.difference(terms(question) - terms(record_query(question, selected)))
     if not selected and (not keywords and not number or not complete):
         return []
     if number:
@@ -146,6 +193,10 @@ def ranked_rows(
                 continue
             overlap = wanted.intersection(indexed)
             if not overlap and not (selected or number):
+                continue
+            if require_labels and not any(
+                require_labels & record_terms(line) for line in row["text"].splitlines()
+            ):
                 continue
             score = len(overlap) + 0.25 * len(overlap.intersection(name_terms[name]))
             if selected or number:

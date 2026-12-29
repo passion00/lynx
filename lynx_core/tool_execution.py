@@ -7,12 +7,15 @@ from collections.abc import Callable
 from pathlib import Path
 
 from lynx_core.calculation import (
-    MathKind, MathResult, calculate, concise_requested, exact_requested, parse_calculation,
+    MathKind, MathRequest, MathResult, calculate, concise_requested, exact_requested, parse_calculation,
 )
-from lynx_core.document_search import MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, terms
+from lynx_core.document_access import unavailable
+from lynx_core.document_search import (
+    MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, record_query, terms,
+)
 from lynx_core.document_store import DocumentStore
-from lynx_core.evidence import passage_calculation, requested_task, scoped_passages
-from lynx_core.tool_plan import ACTION_LIMIT, plan_tools
+from lynx_core.evidence import measurement_query, passage_calculation, record_targets, requested_task
+from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
     TurnRequest, Verification,
@@ -52,7 +55,7 @@ def choose_actions(
     if not calculation:
         return ()
     if calculation.kind == MathKind.NUMERIC and re.search(
-        r"\b(?:plus|minus|times|divided|twice|half|arti|eksi|katini|yarisi|bolu)\b",
+        r"\b(?:plus|minus|times|multiplied|divided|twice|half|arti|eksi|iki kati\w*|yarisi\w*|carpi|bolu)\b",
         calculation.expression,
     ):
         if decision.selected == Mode.INSTANT:
@@ -82,12 +85,23 @@ class Actions:
         request, store = self.request, self.store
         if store is None:
             raise TurnFailure(FailureKind.MISSING, "Choose a collection in Sources.")
-        complete = task in {"sum", "mean", "difference", "product", "area", "expression"}
-        days = WEEKDAYS.intersection(terms(request.question)) if complete else frozenset()
+        complete = bool(task)
+        query, _, _ = measurement_query(query, task)
+        fields = record_query(query) if complete else query
+        days = WEEKDAYS.intersection(terms(fields)) if task in {
+            "sum", "mean", "difference", "product", "area", "convert",
+        } else frozenset()
+        labels = record_targets(fields, task)
 
         def matches(collection_id: str) -> list[Passage]:
-            return store.search(collection_id, query, request.turn_id, request.cancel,
-                                require_complete=complete, require_days=days)
+            try:
+                return store.search(collection_id, query, request.turn_id, request.cancel,
+                                    require_complete=complete, require_days=days, require_labels=labels)
+            except TurnFailure as error:
+                if not complete or error.kind != FailureKind.STALE:
+                    raise
+                raise TurnFailure(FailureKind.MISSING,
+                                  "I need all matching sources. Please Refresh Sources and retry.") from error
 
         if store.temporary:
             if not 1 <= len(request.attachments) <= 10:
@@ -112,7 +126,6 @@ class Actions:
         if not hits:
             raise TurnFailure(FailureKind.MISSING,
                               "No current matching passage. Which file or search terms should I use?")
-        hits = scoped_passages(request.question, task, hits)
         # Check against the actual fresh results across collections. Each
         # temporary attachment has its own index and may cover only one name.
         question = query if request.choice else request.question
@@ -124,10 +137,20 @@ class Actions:
 
     def revalidate(self) -> None:
         if self.store and self.passages:
-            for hit in self.passages:
-                text = self.store.read(hit.citation, self.request.turn_id, self.request.cancel)
-                if text != hit.text:
-                    raise TurnFailure(FailureKind.STALE, "Source changed. Refresh Sources.")
+            try:
+                self.store.revalidate(self.passages, self.request.turn_id, self.request.cancel)
+            except TurnFailure as error:
+                # No stale operands, handles or successful checks may survive
+                # in the report, even if the worker already returned a value.
+                failure = unavailable()
+                self.results = [
+                    ToolResult(step.turn_id, step.result_id, step.tool, str(failure), failure=failure.kind)
+                    for step in self.results
+                ]
+                self._values.clear()
+                self.passages = []
+                self.choice = None
+                raise failure from error
 
     def execute(self, steps: tuple[Operation, ...]) -> str:
         """Resolve only completed local references and count checks inside the same limit."""
@@ -149,7 +172,10 @@ class Actions:
                 if step.tool == Tool.SEARCH:
                     self.phase("Searching notes")
                     task = next((op.argument for op in steps if op.tool in (Tool.CALCULATOR, Tool.SYMBOLIC)), "")
-                    hits = self._search(step.argument, task)
+                    # A planner's abbreviated search words cannot narrow the
+                    # operands or omit a file named in the original question.
+                    query = request.question if task and not request.choice else step.argument
+                    hits = self._search(query, task)
                     self._values[step.result_id] = hits
                     detail = ("Found one matching passage." if len(hits) == 1
                               else f"Found {len(hits)} matching passages.")
@@ -178,6 +204,9 @@ class Actions:
                     self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
                     if isinstance(prior, list):
                         math = passage_calculation(request.question, step.argument, prior)
+                    elif not step.source_id and step.argument != request.question:
+                        validate_expression(step.argument, request.question)
+                        math = MathRequest(MathKind.NUMERIC, step.argument)
                     elif not step.source_id:
                         math = parse_calculation(step.argument, explicit=True)
                     else:
@@ -199,6 +228,7 @@ class Actions:
                                            exact=exact_requested(request.question))
                 elif step.tool == Tool.VERIFY and isinstance(prior, MathResult):
                     self.phase("Checking result")
+                    self.revalidate()
                     state = Verification.VERIFIED if prior.correction_verified else prior.verification
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
                     if state == Verification.UNCHECKED:

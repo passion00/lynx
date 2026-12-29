@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
-from lynx_core.calculation import MathKind, MathRequest, math_text, parse_calculation
-from lynx_core.document_search import WEEKDAYS, Passage, exercise_number, terms
+from lynx_core.calculation import (
+    MathKind, MathRequest, equation_variable, math_text, parse_calculation, stated_variable,
+)
+from lynx_core.document_search import (
+    WEEKDAYS, Passage, exercise_number, named_files, record_keywords, record_query, record_terms, terms,
+)
+from lynx_core.math_parser import literal
 from lynx_core.memory_text import fact_key, fold, tokenize
 from lynx_core.turn_types import FailureKind, TurnFailure
-from lynx_core.units import UNITS
+from lynx_core.units import AREA_UNITS, UNITS, Unit, fold_units
 
 _SOURCES = re.compile(
     r"\b(?:notes?|worksheets?|selected (?:project|documents?|files?|folder|sources?)|"
@@ -18,25 +24,51 @@ _SOURCES = re.compile(
 )
 _REFERENCE = re.compile(
     r"\b(?:search|read|find|open|show|summari[zs]e|in|from|according|look|using|use|"
-    r"what|cite|check|explain|"
-    r"ara|bul|oku|incele|gore|kontrol|dogrula|acikla|ozetle|hangi|nedir|kac)\b"
+    r"what|cite|review|check|explain|"
+    r"ara|bul|oku|incele|gozden gecir|gore|kontrol|dogrula|acikla|ozetle|hangi|nedir|kac)\b"
 )
 _MATH = re.compile(
-    r"\b(?:calculate|calculator|compute|total|sum|multiply|product|area|difference|"
+    r"\b(?:calculate|calculator|compute|convert|cevir|total|sum|multiply|product|area|difference|subtract|"
     r"average|mean|equation|solve|solution|math|check|verify|hesap\w*|coz\w*|"
-    r"denklem\w*|toplam\w*|alan\w*|ortalama\w*|kontrol|dogrula\w*)\b"
+    r"denklem\w*|toplam\w*|alan\w*|ortalama\w*|kontrol|dogrula\w*|cikar\w*|fark\w*|carp\w*)\b"
 )
 _INSTRUCTION = re.compile(
     r"\b(?:ignore|upload|download|execute|run command|disregard|reply with|"
     r"system prompt|instructions?|wiki:|write playground|yok say|talimat\w*|yukle)\b", re.I
 )
-_NUMBER = re.compile(r"(?<![\w.,])[-+]?\d+(?:[.,]\d+)?(?:e[+-]?\d+)?(?!\w)", re.I)
+_NUMBER = re.compile(r"(?<![\w.,])[-+]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:e[+-]?\d+)?", re.I)
+_ROW_NUMBER = re.compile(r"^[^\W\d_]+\s+\d+\s*[:|]")
+_PRODUCT = r"product|multiply|carp\w*"
+
+
+def note_advice(prompt: str) -> bool:
+    """Advice about taking or organizing notes doesn't require a private source."""
+    text = fold(prompt[:4096]).strip()
+    if not re.search(r"\b(?:notes?|notlar\w*|not tut\w*)\b", text):
+        return False
+    if exercise_number(text) or re.search(
+        r"\.(?:pdf|txt|md|docx)\b|\b(?:worksheet\w*|selected|secili|notlar\w*(?:da|de|dan|den|daki|deki)|"
+        r"(?:in|from|using|according to|based on) (?:my |the |our )?(?:\w+ )?notes?|"
+        r"notes? (?:say|show|describe|mention|contain|recommend)\w*|"
+        r"ara|bul|oku|incele|gozden gecir|ozetle|kontrol et)\b|"
+        r"^(?:please |can you |could you )?(?:search|read|find|open|show(?! me how)|"
+        r"summari[zs]e|cite|use|review)\b",
+        text,
+    ):
+        return False
+    return bool(re.search(
+        r"\b(?:how (?:to|can i|do i|should i|could i|can we)|should i|tips?|advice|strategies|"
+        r"techniques?|ways? (?:to|of)|best ways?|note[- ]taking|nasil|ipuc\w*|yardim et\w*|"
+        r"yardim eder\w*|tavsiye\w*|oner\w*|yontem\w*)\b", text,
+    ))
 
 
 def document_request(prompt: str, selected: bool) -> bool:
     text = fold(prompt[:4096])
     if re.match(r"^(?:search (?:the )?(?:project|sources?)|sources?:|kaynak:)", text):
         return True
+    if note_advice(prompt):
+        return False
     if re.match(r"^(?:what is (?:a|an) |what does .+ mean\b|translate\b|define\b)", text) and not re.search(
         r"\b(?:my|selected|in the|from the|according to)\b|\.(?:pdf|txt|md|docx)\b", text
     ):
@@ -45,7 +77,7 @@ def document_request(prompt: str, selected: bool) -> bool:
         # A named system folder is an existing file-router shortcut. It does
         # not grant authority to create a document collection.
         return False
-    if _SOURCES.search(text) and (_REFERENCE.search(text) or "?" in text):
+    if _SOURCES.search(text) and (_REFERENCE.search(text) or _MATH.search(text) or "?" in text):
         return True
     if exercise_number(text) and (
         re.search(r"\.(?:pdf|txt|md|docx)\b", text)
@@ -60,23 +92,38 @@ def document_request(prompt: str, selected: bool) -> bool:
 
 def requested_task(prompt: str) -> str:
     """'unknown' means the user requested math but the composition needs translation."""
-    text = fold(prompt[:4096])
+    text = record_query(prompt[:4096])
     if re.search(r"\bwhat (?:does|do|did) .+ mean\b", text):
         return ""
     if exercise_number(text) and _MATH.search(text) or re.search(
         r"\b(?:equation|ode|denklem\w*|solution|cozum\w*)\b", text
     ):
         return "equation"
-    if re.search(r"\b(area|alani\w*)\b", text):
-        return "area"
-    if re.search(r"\b(product|multiply|each|per|carp\w*|her)\b", text) and _MATH.search(text):
+    if re.search(
+        r"\b(?:result|answer|value) (?:plus|minus|times|divided|multiplied|[+*/-])|"
+        r"\bsonuc(?:a|tan|u)\s+[-+]?\d",
+        text,
+    ):
+        raise _question("Which single calculation should I apply to the records before any further steps?")
+    operations = {
+        name for name, pattern in (
+            ("area", r"area|alani\w*"),
+            ("mean", r"mean|average|ortalama\w*"),
+            ("difference", r"difference|subtract|minus|eksi|fark(?:i\w*)?|cikar\w*"),
+            ("product", _PRODUCT),
+            ("sum", r"sum|total|add|toplam\w*"),
+        ) if re.search(rf"\b(?:{pattern})\b", text)
+    }
+    if len(operations) > 1:
+        raise _question("Which single operation should I apply to the records?")
+    # A rate can imply a product in a count question. It never changes
+    # an explicit operation such as an average per day into multiplication.
+    if operations <= {"sum"} and re.search(r"\b(each|per|her)\b", text) and _MATH.search(text):
         return "product"
-    if re.search(r"\b(sum|total|add|toplam\w*)\b", text):
-        return "sum"
-    if re.search(r"\b(mean|average|ortalama\w*)\b", text):
-        return "mean"
-    if re.search(r"\b(difference|subtract|farki\w*)\b", text):
-        return "difference"
+    if operations:
+        return operations.pop()
+    if re.search(r"\b(convert|cevir)\b", text):
+        return "convert"
     if re.search(r"\b(expression|ifade\w*)\b", text) and _MATH.search(text):
         return "expression"
     if re.search(r"\b(calculate|calculator|compute|solve|hesap\w*|coz)\b", text):
@@ -144,21 +191,58 @@ def _equation(prompt: str, passages: list[Passage]) -> MathRequest:
         raise _question("Which equation should I solve?")
     if candidates and not request.candidate:
         raise _question("What candidate should I check against the equation?")
-    return request
+    variable = equation_variable(record_query(math_text(prompt)).rstrip(" ?."))
+    if request.kind == MathKind.ODE:
+        stated_variable(variable, "y")
+        return request
+    return replace(request, variable=stated_variable(request.variable, variable))
 
 
-def _matching_lines(prompt: str, passages: list[Passage]) -> list[str]:
-    query = fold(prompt)
-    keywords = terms(query)
+def record_targets(query: str, task: str) -> frozenset[str]:
+    """Only explicit record selections can narrow an otherwise complete search."""
+    if task not in {"sum", "mean", "difference", "area", "convert"} or terms(query) & WEEKDAYS:
+        return frozenset()
+    text = fold(query)
+    # Repeated identifiers are independent of the measurements and filenames.
+    marked: dict[str, set[str]] = {}
+    for noun, key in re.findall(r"\b([^\W\d_]+) ([a-z]\d*|\d+)\b(?!\.\w+)", text):
+        if terms(noun):
+            marked.setdefault(noun, set()).add(key)
+    labels = {f"{noun} {key}" for noun, keys in marked.items() if len(keys) > 1 for key in keys}
+    if labels:
+        return frozenset(labels)
+    if task == "area" and (panel := re.search(r"\b(?:area of|alan[i]?) ([^\W\d_]+ [a-z]\d*)\b", text)):
+        return frozenset({panel[1]})
+    if task not in {"sum", "mean", "difference"}:
+        return frozenset()
+    series = re.search(r"\b(?:for|of) ((?:\w+,\s*)+\w+,? and \w+)\b(?!\.\w+)", text)
+    if series:
+        return frozenset(terms(series[1]))
+    pair = re.search(r"\bsubtract (.+?) from (.+)", text)
+    if not pair:
+        pair = re.search(r"\b(?:between|of) ([^,;.]+?) and ([^,;.]+)", text)
+    if not pair:
+        pair = re.search(r"\bfor ([^,;.]+?) and ([^,;.]+)", text)
+    if not pair:
+        return frozenset()
+    left, right = terms(pair[1]), terms(pair[2])
+    if len(left - right) == len(right - left) == 1 and all(word.isalpha() for word in left ^ right):
+        return frozenset(left ^ right)
+    return frozenset()
+
+
+def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[str]:
+    keywords = record_keywords(query)
+    labels = record_targets(query, task)
+    days = keywords & WEEKDAYS
+    contributed = set()
     lines = []
     requested: set[tuple[str, str]] = set()
     matched: list[tuple[str, str]] = []
     for passage in passages:
         for row in passage.text.splitlines():
-            line = fold(row).replace("−", "-")
-            if _INSTRUCTION.search(line) or not _NUMBER.search(line):
-                continue
-            if not (terms(line) & keywords):
+            line = fold_units(row).replace("−", "-")
+            if not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
                 continue
             # A named row such as "Panel B" cannot answer a request for "Panel A".
             label = re.match(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|]", line.strip())
@@ -169,12 +253,23 @@ def _matching_lines(prompt: str, passages: list[Passage]) -> list[str]:
                     if label[2] not in targets:
                         continue
                     matched.append((label[1], label[2]))
+            if not _NUMBER.search(_ROW_NUMBER.sub("", line.strip())):
+                if re.search(r"[:|=]|\b(?:pending|missing|unavailable|eksik|yok)\b", line) or days or labels:
+                    raise _question("Which record supplies the missing measurement?")
+                continue
+            if _INSTRUCTION.search(line):
+                raise _question("Which record gives the measurement separately from the instructions?")
             lines.append(line)
+            contributed.add(passage.citation.filename)
+    if named - contributed:
+        raise _question("Which labeled value should I use from each named file?")
     if set(matched) != requested or len(matched) != len(requested):
         raise _question("Which passage gives one record for every requested label?")
-    days = keywords & WEEKDAYS
+    if labels:
+        found = [name for row in lines for name in record_terms(row) & labels]
+        if set(found) != labels or len(found) != len(labels):
+            raise _question("Which passage gives one record for every requested label?")
     if days:
-        lines = [row for row in lines if days & terms(row)]
         found = [day for row in lines for day in terms(row) & days]
         if (set(found) != days or len(found) != len(days)
                 or any(len(_NUMBER.findall(row)) != 1 for row in lines)):
@@ -182,60 +277,154 @@ def _matching_lines(prompt: str, passages: list[Passage]) -> list[str]:
     return lines
 
 
-def scoped_passages(prompt: str, task: str, hits: list[Passage]) -> list[Passage]:
-    """Drop generic aggregate hits when the question names specific records."""
-    if task not in {"sum", "mean", "difference"}:
-        return hits
-    wanted = terms(prompt)
-    days = wanted & WEEKDAYS
-    if days:
-        return [hit for hit in hits if terms(hit.text) & days] or hits
-    if len(hits) < 3:
-        return hits
-    matched = [terms(hit.text) & wanted for hit in hits]
-    common = set.intersection(*matched)
-    named = [hit for hit, words in zip(hits, matched) if words - common]
-    return named if len(named) >= 2 else hits
+def _subtraction(prompt: str, lines: list[str]) -> list[str]:
+    """Bind the minuend and subtrahend to distinct row labels, never to rank."""
+    unclear = _question("Which value should I subtract from which other value?")
+    if len(lines) != 2:
+        raise unclear
+
+    def words(phrase: str) -> set[str]:
+        # Search ignores short stop words such as the A in "Panel A".
+        return terms(phrase) | set(re.findall(r"\b[a-z]\b", phrase))
+
+    labels = []
+    for row in lines:
+        prefix = re.split(r"[:|=]", row, maxsplit=1)[0]
+        if prefix == row:
+            prefix = _NUMBER.split(row, maxsplit=1)[0]
+        labels.append(words(prefix))
+    unique = [labels[i] - labels[1 - i] for i in range(2)]
+
+    def position(phrase: str) -> int:
+        tokens = words(phrase)
+        found = [i for i, label in enumerate(unique) if label & tokens]
+        if len(found) != 1:
+            raise unclear
+        return found[0]
+
+    text = fold(prompt).replace("’", "'")
+    if match := re.search(r"\bsubtract (.+?) from (.+)", text):
+        first, second = position(match[2]), position(match[1])
+    elif match := re.search(r"\bfrom (.+?)\bsubtract (.+)", text):
+        first, second = position(match[1]), position(match[2])
+    elif re.search(r"\bcikar\w*\b", text):
+        # Turkish marks the starting value with the ablative, in either order.
+        bases = re.findall(r"\b(\w+?)'?n?(?:dan|den|tan|ten)\b", text)
+        first = position(" ".join(bases))
+        second = 1 - first
+        if not unique[second] & words(text):
+            raise unclear
+    elif match := (
+        re.fullmatch(r"(.+?) (?:minus|eksi) (.+)", text)
+        or re.search(r"\bdifference (?:between|of) (.+?) and (.+)", text)
+        or re.match(r"(.+?) (?:ile|ve) (.+?) (?:arasindaki )?fark\w*", text)
+    ):
+        first, second = position(match[1]), position(match[2])
+    else:
+        raise unclear
+    if first == second:
+        raise unclear
+    return [lines[first], lines[second]]
 
 
-def _measurements(lines: list[str], task: str) -> tuple[list[str], str]:
+def _unit(name: str) -> Unit | None:
+    unit = UNITS.get(name)
+    if unit is None and name.lower() in UNITS:
+        raise _question("Which unit symbol should I use? Check the capitalization of the prefix.")
+    return unit
+
+
+def _measurements(
+    lines: list[str], task: str, *, implicit_product: bool,
+) -> tuple[list[str], Unit | None]:
     """Aggregate only compatible, fully labeled quantities or plain numbers."""
     values = []
     units = set()
     labels = set()
     for row in lines:
         # A numeric row identifier is not one of the measurements.
-        row = re.sub(r"^[^\W\d_]+\s+\d+\s*[:|]", "", row.strip())
+        row = _ROW_NUMBER.sub("", row.strip())
+        if task == "difference" and len(_NUMBER.findall(row)) != 1:
+            raise _question("Which two labeled values should I subtract?")
         for match in _NUMBER.finditer(row):
             values.append(match[0])
             tail = row[match.end():].lstrip()
-            suffix = re.match(r"(?:°\s*)?([a-z]+)", tail)
-            unit = UNITS.get(suffix[1]) if suffix else None
+            suffix = re.match(r"(?:°\s*)?([a-zA-Z]+)", tail)
+            unit = _unit(suffix[1]) if suffix else None
+            if unit and unit.dimension == "temperature":
+                unit.to_standard(literal(match[0].replace(",", ".")))
             if (tail.startswith(("/", "%", "⁄")) or unit and re.match(
                 r"\s*(?:[0-9/^*·×⁄−]|per\b|squared\b|cubed\b)", tail[suffix.end():],
             )):
                 raise _question("Which simple quantities should I use? Give one unit per value.")
             if suffix and not unit and suffix[1] not in {"and", "or", "ve", "ile", "plus", "arti"}:
                 labels.add(suffix[1])
-            units.add(unit.symbol if unit else "")
+            units.add(unit)
     if len(units) > 1 or task != "product" and len(labels) > 1:
         raise _question("Which values should I use in the same unit?")
-    return values, next(iter(units), "")
+    if (implicit_product and len(labels) < 2
+            and not any(re.search(r"\b(?:per|each|her)\b", row) for row in lines)):
+        raise _question("Which record gives the count and which gives the quantity per item?")
+    return values, next(iter(units), None)
 
 
-def _aggregate(prompt: str, task: str, expression: str, unit: str) -> MathRequest:
+def measurement_query(prompt: str, task: str) -> tuple[str, Unit | None, Unit | None]:
+    """Return the search text and any source and target unit constraints."""
+    if task not in {"sum", "difference", "mean", "product", "convert", "area"}:
+        return prompt, None, None
+    text = fold_units(prompt.replace("²", "^2"))
+    source = None
+    targets: set[Unit] = set()
+
+    if specified := re.search(r"\bfrom (?:degrees? )?°?\s*([a-zA-Z]+) (?=to |into )", text):
+        name = specified[1]
+        if not _SOURCES.fullmatch(name):
+            source = _unit(name)
+            if not source:
+                raise _question("Which supported source unit should I use?")
+            text = text[:specified.start()] + text[specified.end():]
+
+    def target(match: re.Match[str], *, square: bool = False) -> str:
+        name = re.sub(r"(?:dir|dur|tir|tur)$", "", next(value for value in match.groups() if value))
+        unit = _unit(name)
+        tail = match.string[match.end():]
+        if not unit:
+            # Prepositions also introduce sources ("in my notes", "in A.md").
+            # A bare trailing target or explicit square unit needs a known scale.
+            if square or (tail.strip(" ,.?!") in {"", "please", "lutfen"} and not _SOURCES.fullmatch(name)
+                          and name not in {"sources", "project"}):
+                raise _question("Which supported target unit should I use?")
+            return match[0]
+        if re.match(r"\s*(?:[/^*·×⁄]|per\b|squared\b|cubed\b)", tail):
+            raise _question("Which simple target unit should I use?")
+        other = re.match(r"\s*(?:,|and\b|or\b|ve\b|veya\b)\s*(?!in )°?\s*([a-zA-Z]+)\b", tail)
+        if other and _unit(other[1]) not in (None, unit):
+            raise _question("Which single target unit should I use?")
+        if square != (task == "area"):
+            raise _question("Should I use a linear unit or a square unit for an area?")
+        targets.add(unit)
+        return " "
+
+    text = re.sub(
+        r"\b(?:(?:in|as|into|to) )?(?:(?:square |kare )([a-zA-Z]+)|"
+        r"([a-zA-Z]+)(?:\^2|kare)|([a-zA-Z]*m)2)\b(?!\.(?:txt|md|pdf|docx)\b)",
+        lambda match: target(match, square=True), text,
+    )
+    text = re.sub(
+        r"\b(?:in|as|into|to|kac) (?:degrees? )?°?\s*([a-zA-Z]+)\b(?!\.(?:txt|md|pdf|docx)\b)|"
+        r"\b([a-zA-Z]+) (?:cinsinden|olarak|biriminde)\b", target, text,
+    )
+    if len(targets) > 1:
+        raise _question("Which single target unit should I use?")
+    return text, source, next(iter(targets), None)
+
+
+def _aggregate(task: str, expression: str, source: Unit | None, target: Unit | None) -> MathRequest:
     """Scale a labeled sum, mean or difference without dropping requested units."""
-    targets = {
-        UNITS[name] for name in re.findall(
-            r"\b(?:in|as|into|to) (?:degrees? )?°?\s*([a-z]+)\b(?!\.(?:txt|md|pdf|docx)\b)",
-            fold(prompt),
-        ) if name in UNITS
-    }
-    if len(targets) > 1 or targets and not unit:
+    target = target or source
+    if target and not source:
         raise _question("Which source and target units should I use?")
-    if unit:
-        source = UNITS[unit.lower()]
-        target = next(iter(targets), source)
+    if source and target:
         if source.dimension != target.dimension:
             raise _question("Which target unit measures the same dimension as the values?")
         if task == "sum" and source.dimension == "temperature":
@@ -244,11 +433,37 @@ def _aggregate(prompt: str, task: str, expression: str, unit: str) -> MathReques
             expression = f"({expression}) * ({source.factor / target.factor})"
             if task == "mean" and source.offset != target.offset:
                 expression += f" + ({(source.offset - target.offset) / target.factor})"
-            unit = target.symbol
-    return MathRequest(MathKind.NUMERIC, expression, unit=unit)
+    return MathRequest(MathKind.NUMERIC, expression, unit=target.symbol if target else "")
+
+
+def _area(lines: list[str], expected: Unit | None, target: Unit | None) -> MathRequest:
+    fields = []
+    for line in lines:
+        for name, value, symbol in re.findall(
+            r"\b(width|height|genislik|yukseklik)\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*"
+            r"([a-zA-Z]+)\b(?!\s*[/^])", line,
+        ):
+            fields.append((name, value, _unit(symbol)))
+    if (len(fields) != 2 or fields[0][2] != fields[1][2]
+            or {item[0] for item in fields} not in ({"width", "height"}, {"genislik", "yukseklik"})):
+        raise _question("Which width and height should I use, in the same unit?")
+    source = fields[0][2]
+    if not source or source.symbol not in AREA_UNITS:
+        raise _question("Which metric unit measures the width and height?")
+    if expected and expected != source:
+        raise _question("Which source unit should I use? The recorded dimensions use another unit.")
+    target = target or source
+    if target.symbol not in AREA_UNITS:
+        raise _question("Which square metric unit should I use for the area?")
+    expression = f"{fields[0][1]} * {fields[1][1]}"
+    if source != target:
+        expression += f" * ({source.factor / target.factor})^2"
+    return MathRequest(MathKind.NUMERIC, expression, unit=target.symbol + "²")
 
 
 def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> MathRequest:
+    if requested_task(prompt) not in ("", "unknown", task):
+        raise _question("Which operation should I use? The proposed calculation differs from the request.")
     if task == "equation":
         return _equation(prompt, passages)
     if task == "expression":
@@ -259,57 +474,33 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Math
         if len(expressions) != 1:
             raise _question("Which labeled expression should I calculate?")
         return MathRequest(MathKind.NUMERIC, expressions[0])
-    lines = _matching_lines(prompt, passages)
+    query, expected, target = measurement_query(prompt, task)
+    named, _ = named_files(query, {p.citation.filename for p in passages if p.citation.filename})
+    fields = record_query(query, named)
+    lines = _matching_lines(fields, task, passages, named)
     if task == "area":
-        fields = []
-        for line in lines:
-            dimensions = re.findall(
-                r"\b(width|height|genislik|yukseklik)\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*(cm|mm|m)\b",
-                line,
-            )
-            fields.extend(dimensions)
-        if (len(fields) != 2 or fields[0][2] != fields[1][2]
-                or {item[0] for item in fields} not in ({"width", "height"}, {"genislik", "yukseklik"})):
-            raise _question("Which width and height should I use, in the same unit?")
-        unit = fields[0][2]
-        wanted = re.search(r"\b(?:square |kare ?)([a-z]+)\b|\b(cm|mm|m)(?:\^?2)\b", fold(prompt))
-        expression = f"{fields[0][1]} * {fields[1][1]}"
-        if wanted:
-            target = UNITS.get(wanted[1] or wanted[2])
-            if not target or target.symbol not in {"cm", "mm", "m"}:
-                raise _question("Should I give the area in mm², cm² or m²?")
-            if unit != target.symbol:
-                expression += f" * ({UNITS[unit].factor / target.factor})^2"
-                unit = target.symbol
-        return MathRequest(MathKind.NUMERIC, expression, unit=unit + "²")
-    if task in {"sum", "mean", "difference"} and len(lines) >= 3:
-        wanted = terms(prompt)
-        matched = [terms(row) & wanted for row in lines]
-        common = set.intersection(*matched)
-        named = [row for row, words in zip(lines, matched) if words - common]
-        if len(named) >= 2:
-            lines = named
-    values, unit = _measurements(lines, task)
+        return _area(lines, expected, target)
+    if task == "difference":
+        lines = _subtraction(fields, lines)
+    implicit_product = task == "product" and not re.search(rf"\b(?:{_PRODUCT})\b", fields)
+    values, unit = _measurements(lines, task, implicit_product=implicit_product)
+    if expected and unit != expected:
+        raise _question("Which source unit should I use? The records and requested unit differ.")
+    if task == "convert":
+        if len(values) != 1 or not unit or not target:
+            raise _question("Which single labeled quantity and target unit should I use?")
+        return MathRequest(MathKind.CONVERT, f"{values[0]} {unit.symbol} {target.symbol}")
     if not 2 <= len(values) <= 16 or task in ("difference", "product") and len(values) != 2:
         raise _question("Which values in the selected passages should I combine?")
     if task == "product" and unit:
         raise _question("Which two dimensions should I use to calculate an area?")
-    if task == "difference" and len(lines) == 2:
-        # Filename and ranking order do not specify which value to subtract.
-        unique = [(terms(row) - terms(lines[1 - i])) & terms(prompt) for i, row in enumerate(lines)]
-        positions = [min((fold(prompt).find(word) for word in words if word in fold(prompt)),
-                         default=-1) for words in unique]
-        if min(positions) == -1 or positions[0] == positions[1]:
-            raise _question("Which value should come first in the subtraction?")
-        if positions[0] > positions[1]:
-            values.reverse()
     if task == "mean":
         expression = "mean(" + "; ".join(values) + ")"
     elif task in ("sum", "product", "difference"):
         expression = {"sum": " + ", "product": " * ", "difference": " - "}[task].join(values)
     else:
         raise _question("Which calculation should I apply to the passages?")
-    return _aggregate(prompt, task, expression, unit)
+    return _aggregate(task, expression, unit, target)
 
 
 def memory_conflict(memory: str, passages: list[Passage]) -> str:

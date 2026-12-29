@@ -9,7 +9,7 @@ from fractions import Fraction
 
 import sympy as sp
 
-from lynx_core.calculation import MathKind, MathRequest, MathResult
+from lynx_core.calculation import MathKind, MathRequest, MathResult, numeric_detail
 from lynx_core.math_parser import MAX_OUTPUT, Parser, limit
 from lynx_core.math_values import (
     C,
@@ -30,14 +30,12 @@ def _number(text: str) -> sp.Expr:
     return Expression().parse(text)
 
 
-def _numeric(text: str) -> MathResult:
+def _numeric(text: str, unit: str) -> MathResult:
     tree = Parser(text).parse()
     value = Expression().build(tree)
     result = show(value)
     approximate = decimal(value)
-    line = f"{text} = {result}"
-    if result != approximate:
-        line += f" (≈ {approximate}, up to 12 significant digits)"
+    line = numeric_detail(text, result, approximate, unit)
     try:
         other = recompute(tree)
         if isinstance(other, Fraction) and value.is_Rational:
@@ -56,11 +54,12 @@ def _numeric(text: str) -> MathResult:
 def _variable(expr: Expression, stated: str) -> sp.Symbol:
     if len(expr.symbols) > 1:
         raise unsupported("Use one variable. Supply values for any free parameters.")
-    variable = next(iter(expr.symbols), X)
-    if stated and stated != variable.name:
+    if stated and stated not in {"x", "y", "z", "t"}:
+        raise unsupported("Use one real variable among x, y, z and t.")
+    if stated and expr.symbols and SYMBOLS[stated] not in expr.symbols:
         raise TurnFailure(FailureKind.AMBIGUOUS,
                           "Which variable should I use? The expression and supplied variable differ.")
-    return variable
+    return SYMBOLS[stated] if stated else next(iter(expr.symbols), X)
 
 
 def _zero_status(error: sp.Expr) -> Verification:
@@ -88,11 +87,15 @@ def _equation(request: MathRequest) -> MathResult:
         state = _zero_status(error)
         return MathResult(show(proposed), f"{text} at {variable} = {show(proposed)}.{note}",
                           state, f"Substitution gives residual {show(error)}. {state.value.capitalize()}.")
-    if not expr.symbols:
+    if not expr.symbols and not request.variable:
         error = finite(sp.simplify(residual))
         state = _zero_status(error)
         return MathResult(state.value, f"{text}. Left = {show(left)}, right = {show(right)}.",
                           state, f"Difference = {show(error)}. {state.value.capitalize()}.")
+    if not expr.symbols:
+        # A constant equation with a requested unknown is a solution-set
+        # question, distinct from a bare check of equality.
+        text = f"{text} (solving for {variable})"
     numerator = sp.together(residual).as_numer_denom()[0]
     if not numerator.is_polynomial(variable) or sp.degree(numerator, variable) > 4:
         raise unsupported("Solve supports one real variable and polynomial numerators through degree 4.")
@@ -134,6 +137,9 @@ def _symbolic(request: MathRequest) -> MathResult:
                           Verification.VERIFIED if same else Verification.INCONCLUSIVE,
                           "Difference simplifies to zero." if same else "Equivalence not established.")
     if request.kind == MathKind.DERIVATIVE:
+        point = _number(request.at) if request.at else None
+        if point is not None:
+            expr.require_interior(variable, point)
         derivative = finite(sp.diff(original, variable))
         if derivative.has(sp.Derivative, sp.DiracDelta):
             raise unsupported("Could not evaluate an ordinary derivative on this domain.")
@@ -142,9 +148,12 @@ def _symbolic(request: MathRequest) -> MathResult:
             expr.require(sp.Ne(denominator, 0), "The derivative has a zero denominator.")
             note = expr.domain_note()
         line = f"d/d{variable} ({request.expression}) = {show(derivative)}.{note}"
-        if not request.at:
+        if point is None:
             if derivative.has(sp.sign, sp.Piecewise):
                 raise unsupported("Specify a point to check a derivative with possible corners.")
+            if any(isinstance(test, sp.GreaterThan) for test in expr.conditions):
+                return MathResult(show(derivative), line, Verification.UNCHECKED,
+                                  "The formula applies only on the interior of the real domain.")
             if original.is_polynomial(variable) and sp.degree(original, variable) <= 20:
                 # Compare the coefficients to the power rule independently.
                 rebuilt = sum(i * coefficient * variable ** (i - 1)
@@ -154,9 +163,8 @@ def _symbolic(request: MathRequest) -> MathResult:
                     return MathResult(show(derivative), line, Verification.VERIFIED,
                                       "Checked each coefficient with the power rule.")
             return MathResult(show(derivative), line, Verification.UNCHECKED)
-        point = _number(request.at)
         if not expr.permits({variable: point}):
-            raise domain("The point is outside the original domain.")
+            raise domain("The derivative is undefined at this point.")
         value = finite(derivative.subs(variable, point))
         line += f" At {variable} = {show(point)}, the value is {show(value)}."
         # A two-sided difference quotient also detects cusps such as abs(x) at 0.
@@ -305,7 +313,7 @@ def evaluate(payload: dict) -> dict:
     request = MathRequest(**payload)
     kind = MathKind(request.kind)
     if kind == MathKind.NUMERIC:
-        result = _numeric(request.expression)
+        result = _numeric(request.expression, request.unit)
     elif kind == MathKind.MATRIX:
         from lynx_core.matrix_math import matrix_result
 
