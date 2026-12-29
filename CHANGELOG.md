@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 · Intelligence & Reasoning · 2026-12-29
+
+- Add Instant, Auto and Deep to the Cold Signal desktop. Use Auto for existing and new profiles by default. Send captures the session choice, selected collection and attachments. **Actions** explains the choice and any server fallback.
+- Share a cancellable foreground turn between Chat and the bilingual evaluation runner. Use deterministic local operations, a bounded planner for ambiguous requests, per-turn references and separate verification states. Keep normal chat streaming and the single inference slot.
+- Add exact arithmetic, unit conversions, scientific functions, statistics, small matrices, real equations, elementary calculus and checked first-order linear ODEs. Run bounded local parsers in disposable Linux processes. Show contradictions and verified corrections.
+- Add named collections, incremental indexing, optional attachment passage search and clickable excerpts for TXT, Markdown, text PDFs and DOCX. Validate permissions and revisions before reuse. Keep the separate plaintext cache out of memory retrieval. Preserve quoted answers in searchable history.
+- Handle home directories beneath hidden parents while excluding hidden project content. Preserve configured Piper voice paths and deduplicate discovered voice pairs by resolved path.
+- Limit model-selected legacy file actions to requested read-only locations. Keep the explicit create-only playground command and explicit Wikipedia lookup.
+- Add offline exam validation, fresh-profile local inference runs, strict scoring, required tool events and breakdowns by language and category. See [measurement scope and outstanding checks](docs/PERFORMANCE.md#reasoning-evaluation-in-030).
+
+The upgrade keeps chat schema 4, Qwen3 4B Q4_K_M, the existing context default, Piper configuration and the legacy terminal. Refresh the project environment with the pinned requirements for SymPy, mpmath, pypdf and defusedxml. See [upgrade instructions](README.md#run-an-existing-installation) and [worked examples](docs/REASONING.md).
+
 ## 0.2.1 — Cold Signal · 2026-12-28
 
 ### Shutdown

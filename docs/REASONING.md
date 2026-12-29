@@ -1,0 +1,91 @@
+# Reasoning, calculations and document evidence
+
+## Try a worksheet
+
+Create a UTF-8 file called `Worksheet.md` with these two lines.
+
+```text
+Exercise 3: y′ + 2y = x
+My solution: y = C exp(−2x) + x/2
+```
+
+1. Open **Sources → Add file…**, choose the worksheet and give the collection a name such as MAT219. Once indexing finishes, check the file count. Choose **Use selection**.
+2. Ask “Find exercise 3 in my MAT219 notes, check my solution and explain the error.” The same request can be phrased as “Notlarımda 3. soruyu bul ve çözümümü kontrol et.”
+3. **Actions** shows search, reading, symbolic calculation and verification. Select **Worksheet.md · lines 1–2** to inspect the actual text.
+4. The proposed solution gives `y′ + 2y − x = 1/2`. A constant shift `k` leaves the derivative unchanged and adds `2k` to the residual. Subtracting `1/4` gives `y = C exp(−2x) + x/2 − 1/4`. Substitution now gives zero. Without an initial condition, `C` remains arbitrary.
+
+If two worksheets in the same collection have the same exercise number, reply with one of the offered filenames, for example `Worksheet.md`. This works on the immediately following turn for distinct basenames in the same active collection. Lynx searches again and checks the revision. You can also repeat the question with the filename.
+
+Use one numbered heading per exercise. Put the equation, candidate and optional initial condition on separate lines or separate them with semicolons. Supply a missing candidate in the question, for example “Check x = 2 for exercise 3 in Algebra.md”. You can also ask “Check exercise 3 in Worksheet.md with y(0) = 3”. If the worksheet specifies a different initial value, Lynx asks which to use. Long exercises split across passages may need a shorter excerpt. Equations embedded in images and layout-dependent PDF notation may need transcription.
+
+## Which mode to use
+
+| Mode | What Lynx does |
+| --- | --- |
+| **Instant** | Requests one short answer. Skips planning and optional review. Direct calculator, selected document, explicit file and Wikipedia requests remain available. |
+| **Auto** | Uses English and Turkish patterns without a classifier generation. Greetings, ordinary recall and short transformations take the direct path. Checks, comparisons, proofs and multi-step calculations can select Deep. |
+| **Deep** | Asks for decomposition, relevant assumptions, a possible disproof and remaining uncertainty. The result still depends on the model and evidence. |
+
+Set the persistent default in **Settings → Model settings → Model**. Change the Chat selector to override it for the session. Mode and inputs are captured on Send. Hover over **Actions** or open it to see the decision and any server fallback. A greeting uses one answer generation. A supported calculation can return the local result directly. A model explanation alone never marks a claim verified.
+
+### Reading the checks
+
+- **Verified** means that the displayed check succeeded. A verified read confirms the source revision and passage. It makes no claim about whether the document is true.
+- **Contradicted** means the tested claim failed. A wrong ODE candidate stays contradicted even if a separate correction passes.
+- **Inconclusive** means a check could not establish the result, including when numerical precision was lost.
+- **Unchecked** means no separate check is recorded for that step. The following step may show a check.
+
+Use **Stop** at any phase. An error or cancellation restores the draft and keeps selected inputs. A completed clarification appears in the chat. Expired work leaves a status and does not save or speak a partial model answer. Local operations and checks run outside the GUI thread.
+
+## Calculator
+
+Start a request with `calculate`, `calculator:` or `hesapla` to request numeric interpretation explicitly. Common expressions and unit questions work directly. **Actions** shows the interpreted expression even for a number-only answer. Inputs use real values. Exact fractions are preserved where possible. Approximations use up to 12 significant digits.
+
+| Input | Result or convention |
+| --- | --- |
+| `1/3 + 1/6` | `1/2`, checked with decimal arithmetic |
+| `-2^2`, `2^3^2` | `-4` and `512`. Powers associate to the right. |
+| `1.25e-2 × 200`, `20% of 150` | `5/2` and `30`. Postfix `%` divides by 100. |
+| `sqrt(9)`, `root(27; 3)`, `cbrt(-8)` | `3`, `3` and `-2` |
+| `ln(e)`, `log10(1000)`, `log2(8)` | `1`, `3` and `3`. `log` means base 10. |
+| `sin(30 deg)`, `cos(pi/3 rad)` | `1/2`. State degrees or radians. An unqualified angle prompts a question. |
+| `mean(1; 2; 6)`, `median(1,5; 2,5; 3)` | `3` and `5/2`. Separate list elements with semicolons when using decimal commas. Comma followed by space also separates whole numbers. |
+| `pstdev(1; 3)`, `stdev(2; 4; 6)` | Population standard deviation `1` and sample standard deviation `2`. A sample needs at least two values. |
+| `2,5 km kaç metredir?`, `32 °F in °C` | `2500 m` and `0 °C`. Conversion checks dimensions and reverses the calculation. |
+| `2,5 km'yi metreye çevir`, `3 saati dakikaya çevir` | `2500 m` and `180 min`. Give both units. |
+| `solve x² − 5x + 6 = 0` | Both real roots, `2` and `3`, pass substitution. |
+| `Check x = 2 for x² − 5x + 6 = 0` | Substitution gives a residual of zero. The proposed variable must match the equation. |
+| `9 × 9 = 80 kontrol et` | The left side is `81`. The difference of `1` contradicts the proposed equality. |
+| `simplify (x^2-1)/(x-1)` | `x + 1` with the original exclusion `x ≠ 1` |
+| `factor x^2-1`, `differentiate x^3 at x=-2` | `(x - 1)(x + 1)` and `12` |
+| `integrate 3x² + 2 from 1 to 4` | `69`. The antiderivative must differentiate back to the integrand. |
+| `determinant [[4,7],[-2,3]]` | `26`. Use decimal points in matrix entries. Other operations are trace, transpose, inverse, add and multiply. |
+| `y' + 2y = 0; y = exp(-2x); y(0) = 3` | The differential equation holds but the initial condition fails. Check both residuals. |
+
+Length supports mm, cm, m, km, in, ft, yd and mi. Mass supports mg, g, kg, t, oz and lb. Time supports ms, s, min, h and d. Temperature supports °C, °F and K, with a lower bound of absolute zero. Common unit names and several Turkish forms are recognized. Unknown units, incompatible dimensions, division by zero and undefined real functions produce explicit errors.
+
+Symbolic operations take one real variable among `x`, `y`, `z` and `t`. Equation solving handles polynomial numerators through degree four and checks denominator exclusions. Integration accepts short elementary cases, with polynomial degree at most 20 and continuous integrands on closed finite intervals. The ODE form is `y′ + a y = p(x)` with constant rational `a` between −100 and 100, a polynomial through degree three, one optional initial value and an optional differentiable candidate. There is no general differential equation solver, program execution or spreadsheet engine.
+
+### Bounds and trust
+
+The calculator parses an allowlist of tokens into a tree and constructs numbers and symbolic objects directly. It never evaluates user code. The normal limits are 512 input characters, 160 expression tokens, 32 digits per literal, 16 parser nesting levels, 48 values per list, factorials from 0 to 100, root degrees 2–12, power numerators up to 100 in magnitude, denominators up to 12, matrices up to 4×4 and 2,048 result characters. Additional growth limits apply. A disposable Linux child has 5 CPU seconds, 10 wall seconds, 512 MiB of address space and bounded pipes. These resource limits complement the input grammar.
+
+One foreground turn has at most one planner generation, four actions including a check with at most one correction, and one answer generation. A planner is used only for unresolved local compositions in Auto or Deep. It sees the question without document contents or history. The application validates the complete JSON object before execution. References can only point to the previous result in the same turn. An arithmetic translation must keep the original numbers, including recognized implicit factors such as “twice”. Check the interpreted operators in **Actions**. A plan cannot select a directory, write, request a network service or run a program. The separate legacy file router accepts read-only requests subject to the existing permission manager.
+
+The planner is limited to 192 generated tokens and 45 seconds within a 180-second limit for extra work. The final answer retains the normal inactivity timeout. See [scheduling and measurement](PERFORMANCE.md#reasoning-evaluation-in-030) for template support, token counts and evaluation.
+
+## Document limits
+
+| Boundary | Behavior |
+| --- | --- |
+| Selection | One active collection. Each collection has one explicit file or folder root. Up to 500 supported files and 5,000 discovered entries. No whole-home selection. |
+| Input | Up to 10 MiB per file and two million extracted characters. TXT and Markdown require UTF-8 and at most 200,000 line breaks. |
+| PDF | Up to 250 pages with 1-based page labels. Text extraction only. Empty pages produce notices. Encrypted, malformed and image-only files need a readable copy. |
+| DOCX | Paragraph order includes table cells. Up to 512 ZIP entries, 32 MiB expanded, a 200× per-entry ratio and 8 MiB of main XML. The parser limits depth to 64, element count to 100,000 and attributes per element to 128. It rejects macros and DTDs, disables entities and external references, and never unpacks to disk. |
+| Search | Up to 4,000 passages per document, each up to 960 characters. Bilingual lexical ranking uses FTS5 when available. Up to three matching passages enter a turn. Excerpts shorten to fit a maximum of about 800 tokens at 4K. |
+
+Freshness checks cover permission, containment, file identity, metadata and content digest. Hidden paths, credentials, links, private Lynx storage, virtual environments and special files are excluded. The name checks apply to every component below the home directory, including parents of the selection. For external locations they start at the filesystem root. Refresh after edits. A changed source can invalidate an answer while the model is working. A citation opens only through the issuing turn. Consult the [desktop guide](COLD_SIGNAL.md#project-sources) for removal, expiration and plaintext storage.
+
+Search is lexical. Name the document, exercise or quantity. Simple labeled records support selected sums, means, differences, products and rectangular areas. Name each day or label you want to combine. If more than three passages match a calculation, narrow the request. Each named file needs a current match. A missing or repeated named record can also require clarification.
+
+For example, put `First distance: 2 km` and `Last distance: 4 km` on separate lines. Ask “Find the total distance in my notes in meters.” Lynx checks both source units and applies the conversion to the sum. Use simple quantities in matching units for these operations. Compound units, fractions and percentages in table rows need a separate calculation. Free-form tables, long cross-page questions and ambiguous wording may require a simpler excerpt. A citation shows the evidence the application supplied. Always compare the answer and its operands with that excerpt.

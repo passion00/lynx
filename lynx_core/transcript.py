@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QPainter,
@@ -17,9 +17,12 @@ from lynx_core.appearance import Appearance
 from lynx_core.cold_signal import ICE, MUTED, WARNING, slashes, symbol, typeface
 
 SPEAKER = QTextFormat.Property.UserProperty + 1
+SOURCE = QTextFormat.Property.UserProperty + 2
 
 
 class Transcript(QTextEdit):
+    source_clicked = Signal(str)
+
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("transcript")
@@ -28,6 +31,7 @@ class Transcript(QTextEdit):
         self.setAcceptRichText(False)
         self.setUndoRedoEnabled(False)
         self.setTabChangesFocus(True)
+        self.viewport().setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.document().setDocumentMargin(0)
         self.setStyleSheet("QTextEdit { border: 0; background: transparent; }")
@@ -122,6 +126,10 @@ class Transcript(QTextEdit):
         body = typeface(look, max(14, 35 * scale * factor))
         self._body.setFont(body)
         self._body.setForeground(QColor(ICE))
+        self._citation = QTextCharFormat()
+        self._citation.setFont(typeface(look, max(13, 20 * scale * factor)))
+        self._citation.setFontUnderline(True)
+        self._citation.setForeground(QColor(look.accent))
         for role, color in (
             ("user", MUTED),
             ("assistant", look.accent),
@@ -134,10 +142,13 @@ class Transcript(QTextEdit):
             self._headings[role] = fmt
         return True
 
-    def _block_format(self, role: str, first: bool = False) -> QTextBlockFormat:
+    def _block_format(self, role: str, first: bool = False, handle: str = "") -> QTextBlockFormat:
         block = QTextBlockFormat()
         block.setLeftMargin(self._gutter)
         block.setRightMargin(3)
+        if handle:
+            block.setProperty(SOURCE, handle)
+            block.setTopMargin(round(8 * self._scale))
         if role:
             block.setProperty(SPEAKER, role)
             if not first:
@@ -151,11 +162,12 @@ class Transcript(QTextEdit):
         cursor.beginEditBlock()
         while True:
             role = cursor.blockFormat().property(SPEAKER) or ""
-            cursor.setBlockFormat(self._block_format(role, cursor.position() == 0))
+            handle = cursor.blockFormat().property(SOURCE) or ""
+            cursor.setBlockFormat(self._block_format(role, cursor.position() == 0, handle))
             cursor.movePosition(
                 QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor
             )
-            cursor.setCharFormat(self._headings.get(role, self._body))
+            cursor.setCharFormat(self._citation if handle else self._headings.get(role, self._body))
             if not cursor.movePosition(QTextCursor.MoveOperation.NextBlock):
                 break
         cursor.endEditBlock()
@@ -182,6 +194,29 @@ class Transcript(QTextEdit):
         cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         cursor.insertText(text, self._body)
         return cursor.position()
+
+    def append_source(self, handle: str, label: str) -> None:
+        """Only application-created blocks can be activated. Never parse text as a link."""
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        cursor.insertBlock(self._block_format("", handle=handle), self._citation)
+        cursor.insertText(label, self._citation)
+
+    def _source_at(self, point: QPoint) -> str:
+        return self.cursorForPosition(point).blockFormat().property(SOURCE) or ""
+
+    def mouseMoveEvent(self, event) -> None:
+        super().mouseMoveEvent(event)
+        cursor = (Qt.CursorShape.PointingHandCursor if self._source_at(event.position().toPoint())
+                  else Qt.CursorShape.IBeamCursor)
+        self.viewport().setCursor(cursor)
+
+    def mouseReleaseEvent(self, event) -> None:
+        super().mouseReleaseEvent(event)
+        if event.button() == Qt.MouseButton.LeftButton and not self.textCursor().hasSelection():
+            handle = self._source_at(event.position().toPoint())
+            if handle:
+                self.source_clicked.emit(handle)
 
     def paintEvent(self, event) -> None:
         super().paintEvent(event)

@@ -25,6 +25,7 @@ from lynx_core.permission_manager import (
     PermissionManager,
     get_permission_manager,
 )
+from lynx_core.turn_types import FailureKind
 
 
 MAX_READ_BYTES = 2_000_000
@@ -38,11 +39,31 @@ MAX_ATTACHMENT_CHARS_PER_FILE = 22_000
 MAX_ATTACHMENT_CHARS_TOTAL = 22_000
 
 
+class _FailedOutput(str):
+    """Keep the terminal string API while carrying a typed failure to the desktop."""
+
+    kind = FailureKind.INVALID
+
+
+class _DeniedOutput(_FailedOutput):
+    kind = FailureKind.DENIED
+
+
 @dataclass
 class FileToolResult:
     title: str
     content: str
     is_error: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.content, _FailedOutput):
+            self.is_error = True
+
+    @property
+    def failure(self) -> FailureKind | None:
+        if isinstance(self.content, _FailedOutput):
+            return self.content.kind
+        return FailureKind.INVALID if self.is_error else None
 
 
 @dataclass
@@ -72,7 +93,7 @@ def _manager(permission_manager: PermissionManager | None) -> PermissionManager:
 
 
 def _denied_message(decision: PermissionDecision) -> str:
-    return f"Refused: {decision.reason}"
+    return _DeniedOutput(f"Refused: {decision.reason}")
 
 
 def _finish(
@@ -84,7 +105,7 @@ def _finish(
     detail: str | None = None,
 ) -> str:
     manager.record_outcome(decision, status=status, detail=detail)
-    return content
+    return content if status == "success" else _FailedOutput(content)
 
 
 def _human_size(size: int | None) -> str:
@@ -234,7 +255,7 @@ def read_text_file(
         permission_manager=permission_manager,
     )
     if result.is_error:
-        return result.error
+        return result.error if isinstance(result.error, _FailedOutput) else _FailedOutput(result.error)
 
     path = result.path
 
@@ -319,7 +340,7 @@ def list_directory(
     permission_manager: PermissionManager | None = None,
 ) -> str:
     if not path_text.strip().strip('"').strip("'"):
-        return "No path was provided."
+        return _FailedOutput("No path was provided.")
 
     manager = _manager(permission_manager)
     decision = manager.check(PermissionKind.READ, path_text, "list_directory")
@@ -374,7 +395,7 @@ def search_file_names(
     pattern = pattern.strip().lower()
 
     if not pattern:
-        return "No filename search pattern was provided."
+        return _FailedOutput("No filename search pattern was provided.")
 
     manager = _manager(permission_manager)
     decision = manager.check(PermissionKind.READ, root_text, "search_file_names")
@@ -446,7 +467,7 @@ def search_text_files(
     query_lower = query.lower()
 
     if not query:
-        return "No text search query was provided."
+        return _FailedOutput("No text search query was provided.")
 
     manager = _manager(permission_manager)
     decision = manager.check(PermissionKind.READ, root_text, "search_text_files")
@@ -569,7 +590,7 @@ def write_playground_file(
 
     relative_path_text = relative_path_text.strip().strip('"').strip("'")
     if not relative_path_text:
-        return "No playground filename was provided."
+        return _FailedOutput("No playground filename was provided.")
 
     manager = _manager(permission_manager)
     decision = manager.check(

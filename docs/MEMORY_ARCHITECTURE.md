@@ -1,14 +1,24 @@
 # Memory architecture
 
-Lynx 0.2.1 separates the visible transcript, the context sent on one turn and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
+Lynx 0.3.0 separates the visible transcript, the context sent on one turn, explicitly selected documents and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
 
 ## Life of a turn
 
 1. The GUI inserts the user message and passes its ID and conversation ID to a foreground worker. The worker preempts background inference and reads eligible history on a separate SQLite connection.
-2. `memory_retriever.py` collects ranked evidence. The current message and facts derived from it are excluded. Messages already in the active history are excluded from historical fallback.
+2. `ForegroundTurn` resolves explicit commands and bounded local actions inside the same scheduler slot. A direct result can finish without generation. When a model answer is needed, `memory_retriever.py` collects ranked evidence. The current message and facts derived from it are excluded. Messages already in the active history are excluded from historical fallback.
 3. `context_budget.py` adds clearly delimited, untrusted evidence to a temporary prompt. Files and tool results are separate from stored messages. Only completed visible replies are saved. Temporary thinking content stays out of storage and Piper.
 4. The reply transaction marks eligible user rows with `needs_facts` and `needs_title`. A single background worker reads batches of at most eight ID pairs by default. The SQLite flags survive cancellation, a full batch or restart. One retry is allowed for failed extraction on a later wake.
 5. Each extracted fact is checked against the source row and its recall eligibility before insertion. A deleted source cannot receive a late result. Manual titles win over deferred generation.
+
+### Selected documents
+
+The separate `sources/index.sqlite3` stores named roots, file identity, revision, content digest, original passages, location labels, normalized terms and optionally FTS5 entries. Opening a new client starts with no collection selected. Chats and saved facts never become a project collection automatically. The document index does not use the embedding endpoint. Temporary passage attachments use an in-memory index and are re-read only through a current reference.
+
+The application checks permission, no-follow containment, metadata and digest before reusing a passage. It checks again before returning an answer or displaying an excerpt. A refresh owns a collection generation number. Clearing, disabling, removing or starting a new refresh invalidates earlier writers. The final generation check occurs under the same SQLite write lock as the update. Removing a collection cascades to its documents and passages. A cancelled refresh may retain already committed documents.
+
+The user message and completed visible answer follow the usual transcript rules. Source-backed answers use the existing `recall_allowed=0` flag, keeping quoted documents out of subsequent automatic context and summaries. The transcript remains searchable. Tool turns do not schedule model-based extraction or title generation. The immediate title comes from the conversation. Plans, source handles and intermediate results have no chat database representation. Only the completed visible answer can go to Piper.
+
+For recognized single-valued conflicts between retrieved memory and a selected passage, Lynx asks which to use. This heuristic can miss differently phrased claims. Turning recall off prevents cross-chat evidence. Disabling or forgetting a fact does not edit an independently selected file. Removing a collection does not delete an earlier quote from history, erase a backup or forget a saved fact.
 
 ### Closing a desktop session
 
@@ -48,7 +58,7 @@ Title and transcript search uses a contentless SQLite FTS5 trigram index maintai
 
 ## Backup and migration
 
-Version 0.2.1 uses the same schema 4 as 0.2.0. Appearance preferences live in the profile’s JSON settings. The following upgrade procedure applies to older databases.
+Version 0.3.0 keeps schema 4 from 0.2.x. Appearance and the reasoning default live in the profile’s JSON settings. Missing or invalid mode preferences default to Auto. No upgrade rewrites chat rows for this feature. Back up the profile including settings and any local customizations before updating. Keep the previous application and consistent backup until the upgrade has been tested. With Lynx closed, the separate document cache can be set aside and rebuilt by selecting the original roots again. The following database procedure also applies to older profiles.
 
 Close running clients first. This command creates a private, consistent snapshot in the active profile using SQLite's backup API.
 

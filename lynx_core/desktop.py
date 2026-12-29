@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import QDir, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -32,10 +36,24 @@ from lynx_core.cold_signal import (
     wordmark,
 )
 from lynx_core.transcript import Transcript
+from lynx_core.turn_types import Mode
 
 CENTER = Qt.AlignmentFlag.AlignCenter
 LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 STRONG = Qt.FocusPolicy.StrongFocus
+
+
+class ModeSelector(QComboBox):
+    """Keep the stored mode independent of the translated display labels."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        for mode in Mode:
+            self.addItem(mode.value.title(), mode.value)
+        self.select_mode(Mode.AUTO)
+
+    def select_mode(self, mode: str) -> None:
+        self.setCurrentIndex(self.findData(str(mode)))
 
 
 def _focus(p: QPainter, widget: QWidget, accent: str) -> None:
@@ -380,6 +398,18 @@ class ChatPage(QWidget):
         self.menu = IconButton("menu", "Conversations", self)
         self.menu.setCheckable(True)
         self.home = IconButton("logo", "Home", self)
+        self.mode = ModeSelector(self)
+        self.mode.setAccessibleName("Reasoning mode for this session")
+        self.mode.setToolTip("Session override. Set the default in Model settings.")
+        self.sources = QPushButton("Sources", self)
+        self.sources.setAccessibleName("Select and manage local sources")
+        self.source_name = ""
+        self.actions = QPushButton("Actions", self)
+        self.actions.setAccessibleName("Last answer, operations and sources")
+        self.actions.setEnabled(False)
+        for control in (self.mode, self.sources, self.actions):
+            control.setFocusPolicy(STRONG)
+            control.setObjectName("turnControl")
         self.local = LocalMode(self)
         self.voice = IconButton("voice", "Voice", self)
         self.voice.setCheckable(True)
@@ -395,10 +425,18 @@ class ChatPage(QWidget):
         self.thinking_label.hide()
         self.thinking.hide()
         self.attachments = QListWidget()
+        self.attachments.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.attachments.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.attachments.setAccessibleName("Selected attachments")
         self.attachments.hide()
         self.remove = QPushButton("Remove selected")
         self.remove.hide()
+        self.search_attachments = QCheckBox("Search passages")
+        self.search_attachments.setAccessibleName("Search passages in attachments for one turn")
+        self.search_attachments.setToolTip(
+            "Use temporary passage search for TXT, Markdown, PDF or DOCX instead of full text."
+        )
+        self.search_attachments.hide()
         self.composer = Composer()
         layout = QVBoxLayout(self.content)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -407,7 +445,11 @@ class ChatPage(QWidget):
         layout.addWidget(self.transcript, 1)
         files = QHBoxLayout()
         files.addWidget(self.attachments)
-        files.addWidget(self.remove)
+        file_actions = QVBoxLayout()
+        file_actions.setSpacing(2)
+        file_actions.addWidget(self.search_attachments)
+        file_actions.addWidget(self.remove)
+        files.addLayout(file_actions)
         layout.addLayout(files)
         layout.addWidget(self.composer)
         self.menu.toggled.connect(self.toggle_history)
@@ -438,6 +480,18 @@ class ChatPage(QWidget):
     def resizeEvent(self, event) -> None:
         self._arrange_content()
 
+    def set_source(self, name: str, status: str) -> None:
+        self.source_name = name
+        self.sources.setToolTip(f"<qt>{escape(status)}</qt>" if "<" in status else status)
+        self.sources.setAccessibleDescription(status)
+        self._source_label()
+
+    def _source_label(self) -> None:
+        label = "Sources" if not self.source_name else "● " + self.source_name
+        self.sources.setText(self.sources.fontMetrics().elidedText(
+            label, Qt.TextElideMode.ElideMiddle, self.sources.width() - 14
+        ).replace("&", "&&"))
+
     def arrange(self, look: Appearance, w: int, h: int, scale: float) -> None:
         self.look = self.local.look = look
         for button in (self.menu, self.home, self.voice, self.settings):
@@ -456,12 +510,24 @@ class ChatPage(QWidget):
         self.settings.setGeometry(right - edge, y - edge // 2, edge, edge)
         self.voice.setGeometry(right - round(1.37 * edge) - edge, y - edge // 2, edge, edge)
         self.local.setFont(typeface(look, max(11, 18 * scale), display=True))
-        self.local.setGeometry(
-            round(w * 0.41),
-            y - round(20 * scale),
-            right - round(3.4 * edge) - round(w * 0.41),
-            round(40 * scale),
-        )
+        local_width = self.local.fontMetrics().horizontalAdvance("LOCAL MODE") + round(38 * scale)
+        self.local.setGeometry(right - round(3.4 * edge) - local_width, y - round(20 * scale),
+                               local_width, round(40 * scale))
+        left = self.home.geometry().right() + round(35 * scale)
+        gap = max(6, round(14 * scale))
+        room = self.local.x() - left - 4 * gap
+        font = typeface(look, min(19, max(12, 20 * scale * look.font_scale / 100)))
+        metrics = QFontMetrics(font)
+        height = max(28, round(46 * scale))
+        mode_width = metrics.horizontalAdvance("Instant") + 36
+        action_width = metrics.horizontalAdvance("Actions · 4") + 16
+        source_width = min(round(265 * scale), room - mode_width - action_width)
+        for control, width in ((self.mode, mode_width), (self.sources, source_width),
+                               (self.actions, action_width)):
+            control.setFont(font)
+            control.setGeometry(left, y - height // 2, width, height)
+            left += width + gap
+        self._source_label()
         self._arrange_content()
         self.content.layout().setSpacing(max(6, round(11 * scale)))
         self.transcript.setViewportMargins(round(11 * scale), 0, round(6 * scale), 0)
@@ -767,6 +833,12 @@ def style_sheet(look: Appearance) -> str:
             selection-background-color: #236176; selection-color: white;
         }
         QLineEdit#draft { background: transparent; border: none; padding: 0; }
+        QPushButton#turnControl, QComboBox#turnControl {
+            padding: 2px 5px; background: #0C2330;
+        }
+        QPushButton#turnControl:hover, QComboBox#turnControl:hover {
+            background-color: #174359; border-color: ACCENT;
+        }
         QLineEdit, QPlainTextEdit { placeholder-text-color: #B5CAD7; }
         QWidget#history { border: 1px solid #30505F; border-radius: 6px; }
         QListWidget::item { padding: 5px; }

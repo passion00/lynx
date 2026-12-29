@@ -11,6 +11,9 @@ Home and Chat use the same window, conversation, scheduler and local server. Hom
 | Open history and search | **Conversations** or the three lines at the top left of Chat |
 | Go Home | Click the **LYNX** wordmark. Escape dismisses the panel first, then returns Home. |
 | Open Memory Manager | **Memory** or Ctrl+M |
+| Change the session mode | Tab to the **Reasoning mode** combo box and use the arrow keys |
+| Choose a local project | **Sources** in Chat, **Ctrl+Shift+S** or **Settings → Sources…** |
+| Inspect the latest completed turn | **Actions** and its keyboard-focusable source buttons |
 | Send the draft | Enter in the composer or the paper plane |
 | Interrupt a reply | **Stop** replaces Send while generating |
 | Control Piper | Speaker in the header to toggle speech, speaker with a square beside Send to stop playback |
@@ -21,6 +24,26 @@ On launch, Lynx prefers the most recently updated chat with messages or an inten
 While a reply streams, Home and Appearance stay available. Starting a new chat, changing the active chat, editing memory and changing models are disabled until the turn ends. This keeps the reply tied to its original conversation. The temporary thinking panel clears when generation ends. Only completed answers go to SQLite and Piper.
 
 The footer shows the configured model and current status. Hover over the model for the full identifier. If a model is unavailable, open **Settings → Model settings** to check the local selection or use **Retry server**. Hover over the Chat context meter for the output reserve, omitted items and percentage used. **≈** marks an estimate. The colored fraction represents used prompt tokens, capped at the configured window.
+
+## Modes and checks
+
+**Auto** is the default. Use **Instant** for a short answer and **Deep** to request assumptions, a check and remaining uncertainty. **Settings → Model settings → Model → Default reasoning** changes the saved preference without a restart. The Chat selector is temporary. Changing it while a request is running affects the next Send. Home and Continue keep it along with the selected collection.
+
+Follow the status strip through actions such as **Searching notes**, **Checking equation** and **Answering**. **Stop** cancels the turn, including any unfinished local calculation. The draft and selected attachments remain available after an error. A timeout reports the interruption. No partial reply is spoken. Source answers wait for validation before appearing. Ordinary replies continue to stream.
+
+Hover over **Actions** for the mode explanation. Open it to see the server fallback, interpreted expression, source checks and calculation results. The list contains no internal plan. A check can contradict an answer or remain inconclusive. See [reasoning examples](REASONING.md).
+
+## Project sources
+
+1. Start with no active collection. Choose **Add file…** or **Add folder…** and name the project. The selected root is the entire search scope. Select a small project folder containing documents you intend to share with the local model.
+2. Check the file count, last refresh in UTC and the list of skipped files or pages. **Stop indexing** cancels the worker. Completed files can remain indexed. Refresh to continue. Closing the dialog alone lets indexing continue in the background.
+3. Choose **Use selection** or double-click an enabled row. The active collection appears in the Chat header. Hover for its full name and status. **Use none** stops including project sources on new requests. Typing a greeting never automatically searches the collection.
+4. Ask “Find exercise 3 in my notes” or “Seçili belgelerde atölye saatini ara.” A reference such as **Lab.md · lines 12–18** opens a read-only, highlighted excerpt. The same links can be reached with Tab in **Actions**. A missing or changed source shows an unavailable message. Ask again after refreshing.
+5. **Rename…** changes the display name. **Refresh** incrementally indexes changed files. **Disable** blocks the collection and keeps its text. **Enable** makes it available for selection again. **Clear text** retains the root and name for a later **Refresh**. **Remove** deletes the collection and its index after confirmation.
+
+The cache, including file locations and extracted text, is private plaintext. Chat history can contain the text of completed answers, including quotes. Removing a collection leaves earlier chats and saved facts in place. Source handles and action details are temporary. They expire after leaving the conversation, restarting, or exceeding the most recent 32 reports. Source files are never modified.
+
+Use the paperclip for one-turn input. Leave **Search passages** unchecked to send all selected text within the original attachment limits. Check it to search up to ten selected TXT, MD, PDF or DOCX files in memory instead of the active collection. Temporary references reopen the original file and check its revision. The paperclip selection clears after a successful answer. See [format and size limits](REASONING.md#document-limits).
 
 ## Appearance
 
@@ -66,4 +89,7 @@ The [Home and Chat images](../README.md) and the views above are Qt captures wit
 output=$(mktemp -d)
 .venv/bin/python tools/screenshots.py "$output/desktop"
 QT_SCALE_FACTOR=1.5 .venv/bin/python tools/screenshots.py "$output/scaled" --width 900 --height 650
+QT_SCALE_FACTOR=1.5 .venv/bin/python tools/screenshots.py "$output/worksheet" --width 720 --height 460 --reasoning
 ```
+
+The examples embedded above predate the 0.3.0 header controls. The optional `--reasoning` captures include a synthetic worksheet, source list, actions and excerpt. Keep raw captures in a private temporary directory.

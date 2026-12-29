@@ -8,7 +8,6 @@ from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
-from time import monotonic
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QImage, QTextCursor
@@ -40,11 +39,7 @@ from lynx_core.appearance import Appearance
 from lynx_core.appearance_dialog import AppearanceDialog
 from lynx_core.cold_signal import typeface
 from lynx_core.context_budget import (
-    ContextOverflow,
-    ContextPlan,
-    TokenCounter,
     conservative_tokens,
-    plan_context,
     response_reserve,
 )
 from lynx_core.context_budget import (
@@ -57,7 +52,7 @@ from lynx_core.conversation_titles import (
     generate_semantic_title,
 )
 from lynx_core.database import LynxDatabase
-from lynx_core.desktop import Desktop, style_sheet
+from lynx_core.desktop import Desktop, ModeSelector, style_sheet
 from lynx_core.diagnostics import Diagnostics
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.file_tool_router import run_autonomous_file_tool
@@ -71,7 +66,8 @@ from lynx_core.model_server import (
     start_llama_server,
     stop_llama_server,
 )
-from lynx_core.semantic_memory import LocalEmbeddings, validate_endpoint
+from lynx_core.reasoning import TemplateOptions
+from lynx_core.semantic_memory import validate_endpoint
 from lynx_core.settings import (
     LynxSettings,
     load_settings,
@@ -81,13 +77,19 @@ from lynx_core.settings import (
 )
 from lynx_core.text_normalization import normalize_display_text
 from lynx_core.text_to_speech import TextToSpeechService, find_installed_voice_models
-from lynx_core.wikipedia_tool import (
-    extract_wikipedia_query,
-    format_wikipedia_context,
-    lookup_wikipedia_summary,
+from lynx_core.source_dialog import (
+    DetailsDialog,
+    Excerpt,
+    ExcerptDialog,
+    SourceAction,
+    SourceJob,
+    SourcesDialog,
+    SourceWorker,
+    status as collection_status,
 )
-
-SYSTEM_PROMPT = "You are Lynx, a local AI assistant. Answer clearly, directly, and helpfully."
+from lynx_core.turn import SYSTEM_PROMPT, ForegroundTurn, TurnHooks, TurnServices
+from lynx_core.turn_types import ExerciseChoice, FailureKind, TurnFailure, TurnReport, TurnRequest
+from lynx_core.wikipedia_tool import extract_wikipedia_query
 
 ATTACHMENT_MAX_FILES = 10
 ACTIVE_MEMORY_MAX_MESSAGES = 30
@@ -117,6 +119,7 @@ def ask_model(
     on_reasoning_delta=None,
     on_content_delta=None,
     settings: LynxSettings | None = None,
+    template: TemplateOptions | None = None,
 ) -> ModelResponse:
     """
     Send messages to the local llama.cpp server and return Lynx's answer.
@@ -127,6 +130,7 @@ def ask_model(
         settings or load_settings(),
         on_reasoning_delta=on_reasoning_delta,
         on_content_delta=on_content_delta,
+        template=template,
     )
 
 
@@ -201,6 +205,11 @@ class ModelSettingsDialog(QDialog):
             "Automatic reserves a quarter of the window, up to 2,048 tokens. "
             "Generation may use all space left after the prompt."
         )
+
+        self.mode_input = ModeSelector()
+        self.mode_input.setAccessibleName("Default reasoning mode")
+        self.mode_input.select_mode(settings.reasoning_mode)
+        self.mode_input.setToolTip("Deep adds checks and can take longer. It cannot guarantee correctness.")
 
         self.fact_extractor_tokens_input = QSpinBox()
         self.fact_extractor_tokens_input.setRange(32, 2048)
@@ -289,6 +298,7 @@ class ModelSettingsDialog(QDialog):
         form_layout.addRow("Cached model or GGUF path", self.model_name_input)
         form_layout.addRow("Context size (-c):", self.context_size_input)
         form_layout.addRow("GPU layers (-ngl):", self.gpu_layers_input)
+        form_layout.addRow("Default reasoning", self.mode_input)
         form_layout.addRow("Temperature:", self.temperature_input)
         form_layout.addRow("Max response tokens:", self.max_response_tokens_input)
         form_layout.addRow("Fact extractor tokens:", self.fact_extractor_tokens_input)
@@ -344,6 +354,7 @@ class ModelSettingsDialog(QDialog):
         settings = replace(
             self._original,
             model_name=self.model_name_input.text().strip(),
+            reasoning_mode=self.mode_input.currentData(),
             context_size=self.context_size_input.value(),
             gpu_layers=self.gpu_layers_input.value(),
             temperature=exact(self.temperature_input, self._original.temperature),
@@ -424,8 +435,9 @@ class TtsEventBridge(QObject):
 class SendMessageWorker(QObject):
     """One foreground turn. Title and extraction work starts after the GUI saves it."""
 
-    finished = Signal(str, int, str, str)
-    error = Signal(str)
+    finished = Signal(str, int, object, str)
+    error = Signal(object)
+    phase_changed = Signal(str)
     attachment_notice = Signal(str, bool)
     reasoning_update = Signal(str)
     content_update = Signal(str)
@@ -442,6 +454,9 @@ class SendMessageWorker(QObject):
         scheduler: InferenceScheduler | None = None,
         diagnostics: Diagnostics | None = None,
         settings: LynxSettings | None = None,
+        collection_id: str | None = None,
+        search_attachments: bool = False,
+        choice: ExerciseChoice | None = None,
     ):
         super().__init__()
         self.user_message = user_message
@@ -451,11 +466,16 @@ class SendMessageWorker(QObject):
         self.attachment_paths = list(attachment_paths or [])
         self.should_generate_title = should_generate_title
         self.scheduler = scheduler
-        self.settings = settings or load_settings()
+        self.settings = replace(settings or load_settings())
         self.diagnostics = diagnostics or Diagnostics()
         self.cancel = Cancellation(
             self.diagnostics.foreground_request,
             recover=partial(start_llama_server, self.settings) if scheduler else None,
+        )
+
+        self.request = TurnRequest(
+            user_message, self.settings, conversation_id, current_message_id, self.cancel,
+            tuple(self.attachment_paths), collection_id, search_attachments, choice=choice,
         )
 
     @Slot()
@@ -466,139 +486,37 @@ class SendMessageWorker(QObject):
                 if self.scheduler
                 else inference_scope(self.cancel)
             )
-            with gate:
-                with closing(
-                    LynxDatabase(self.scheduler.db_path if self.scheduler else None)
-                ) as db:
-                    plan, tool = self._prepare(db)
+            reasoning = DeltaBuffer(self.reasoning_update.emit)
+            content = DeltaBuffer(self.content_update.emit)
+            hooks = TurnHooks(
+                phase=self.phase_changed.emit, context=self.context_update.emit,
+                notice=self.attachment_notice.emit, content=content.add, reasoning=reasoning.add,
+            )
+            services = TurnServices(
+                generate=ask_model, recall=retrieve_relevant_context, attachments=load_attachment_context,
+                file_router=run_autonomous_file_tool, wiki_query=extract_wikipedia_query,
+            )
+            with gate, closing(LynxDatabase(self.scheduler.db_path if self.scheduler else None)) as db:
+                output = ForegroundTurn(
+                    db, self.request, diagnostics=self.diagnostics, hooks=hooks, services=services,
+                    active_messages=None if self.scheduler else self.active_messages,
+                ).run()
                 self.cancel.check()
-                reasoning = DeltaBuffer(self.reasoning_update.emit)
-                content = DeltaBuffer(self.content_update.emit)
-                started = monotonic()
-                response = ask_model(
-                    plan.messages,
-                    settings=self.settings,
-                    on_reasoning_delta=reasoning.add,
-                    on_content_delta=content.add,
-                )
-                self.diagnostics.generated(
-                    monotonic() - started, getattr(response, "tokens_per_second", None)
-                )
-                actual = getattr(response, "prompt_tokens", None)
-                if type(actual) is int and actual > 0 and (
-                    plan.estimated or actual != plan.prompt_tokens
-                ):
-                    self.diagnostics.context(actual, plan.window, False)
-                    self.context_update.emit(
-                        actual, plan.window, plan.reserved_tokens, False, plan.omitted
-                    )
                 reasoning.flush()
                 content.flush()
-                self.cancel.check()
-                answer = response if isinstance(response, str) else response.content
-                if not answer.strip():
-                    raise ValueError("Empty answer")
                 title = (
                     fallback_conversation_title(self.active_messages)
-                    if self.should_generate_title
-                    else ""
+                    if self.should_generate_title else ""
                 )
-            self.finished.emit(answer, 0, tool, title)
-        except ContextOverflow as error:
-            self.error.emit(f"Context limit. {error}")
+            self.finished.emit(output.answer, 0, output.report, title)
         except Cancelled:
-            self.error.emit("Generation stopped.")
+            self.error.emit(TurnFailure(FailureKind.CANCELLED, "Generation stopped."))
+        except TurnFailure as error:
+            self.error.emit(TurnFailure(error.kind, str(error)))
         except Exception as error:
-            self.error.emit(
-                f"Could not generate an answer ({type(error).__name__}). Please retry."
-            )
-
-    def _prepare(self, db: LynxDatabase) -> tuple[ContextPlan, str]:
-        history_ids: set[int] = set()
-        if self.scheduler:
-            # Re-read after preempting the previous extraction. A correction may
-            # have just made older parts of this visible transcript ineligible.
-            window = self.settings.context_size
-            history = db.recent_history(
-                self.conversation_id,
-                limit=max(30, window // 8),
-                byte_budget=window * 8,
-            )
-            if not history or history[-1]["id"] != self.current_message_id:
-                raise ContextOverflow("Current message unavailable. Please retry.")
-            history_ids = {message["id"] for message in history}
-            self.active_messages = [{"role": "system", "content": SYSTEM_PROMPT}] + [
-                {"role": m["role"], "content": m["content"]} for m in history
-            ]
-        attachments = load_attachment_context(self.attachment_paths)
-        for message in attachments.errors:
-            self.attachment_notice.emit(message, True)
-        for message in attachments.warnings:
-            self.attachment_notice.emit(message, False)
-        if attachments.errors:
-            raise ContextOverflow("Review the selected attachments before retrying.")
-        self.cancel.check()
-        wikipedia_context = ""
-        tool = None
-        query = extract_wikipedia_query(self.user_message)
-        if query:
-            result = lookup_wikipedia_summary(query)
-            if result:
-                wikipedia_context = format_wikipedia_context(result)
-                db.save_web_source(
-                    source_type="wikipedia",
-                    title=result.title,
-                    url=result.url,
-                    query=result.query,
-                    summary=result.summary,
-                    conversation_id=self.conversation_id,
-                )
-            else:
-                wikipedia_context = "No Wikipedia article summary found."
-        else:
-            tool = run_autonomous_file_tool(
-                self.user_message, has_attachments=bool(self.attachment_paths)
-            )
-        self.cancel.check()
-        settings = self.settings
-        recalled = ""
-        retrieval_started = monotonic()
-        if not trivial_message(self.user_message):
-            recalled = retrieve_relevant_context(
-                db=db,
-                user_message=self.user_message,
-                summary_limit=30,
-                top_k=settings.memory_top_k,
-                semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
-                current_message_id=self.current_message_id,
-                exclude_message_ids=history_ids,
-            )
-        self.diagnostics.memory(monotonic() - retrieval_started)
-        plan = plan_context(
-            self.active_messages,
-            settings,
-            recalled_context=recalled,
-            wikipedia_context=wikipedia_context,
-            file_context=tool.content if tool else "",
-            attachment_context=attachments.context,
-            summary=db.latest_summary(self.conversation_id)
-            if self.scheduler and settings.memory_top_k
-            else "",
-            counter=TokenCounter(settings if self.scheduler else None),
-        )
-        self.diagnostics.context(plan.prompt_tokens, plan.window, plan.estimated)
-        self.context_update.emit(
-            plan.prompt_tokens,
-            plan.window,
-            plan.reserved_tokens,
-            plan.estimated,
-            plan.omitted,
-        )
-        if not settings.max_response_tokens:
-            self.settings = replace(
-                settings, max_response_tokens=plan.window - plan.prompt_tokens
-            )
-        return plan, tool.title if tool else ""
+            self.error.emit(TurnFailure(
+                FailureKind.WORKER, f"Could not finish the request ({type(error).__name__}). Please retry."
+            ))
 
 
 class ShutdownWorker(QObject):
@@ -681,6 +599,10 @@ class LynxMainWindow(QMainWindow):
         self._threads: dict[QThread, QObject] = {}
         self._turn: tuple[int, int, str] | None = None
         self._cancel: Cancellation | None = None
+        self._source_cancel: Cancellation | None = None
+        self._reports: dict[int, TurnReport] = {}
+        self._choice: ExerciseChoice | None = None
+        self.collection_id: str | None = None
         self._restart_requested = False
         self._completed_chats: set[int] = set()
         self._stream_start: int | None = None
@@ -734,6 +656,17 @@ class LynxMainWindow(QMainWindow):
         self.home.exit.clicked.connect(self.request_shutdown)
         self.chat.home.clicked.connect(self.show_home)
         self.chat.settings.clicked.connect(self.show_settings)
+        self.mode_selector = self.chat.mode
+        self.mode_selector.select_mode(self.settings.reasoning_mode)
+        self.sources_button = self.chat.sources
+        self.sources_dialog = SourcesDialog(self)
+        self.sources_dialog.requested.connect(self._launch_source_job)
+        self.sources_dialog.selected.connect(self._source_selected)
+        self.sources_dialog.stop_requested.connect(self._stop_index)
+        self.sources_button.clicked.connect(self.open_sources)
+        self._source_selected(None)
+        self.chat.actions.clicked.connect(self.show_actions)
+        self.chat.transcript.source_clicked.connect(self.open_citation)
 
         self.settings_menu = QMenu(self)
         self.appearance_action = self.settings_menu.addAction("Appearance…")
@@ -746,6 +679,10 @@ class LynxMainWindow(QMainWindow):
         self.memory_action.triggered.connect(self.open_memory_manager)
         self.addAction(self.memory_action)
         self.settings_menu.addAction("Performance diagnostics…", self.show_diagnostics)
+        self.sources_action = self.settings_menu.addAction("Sources…")
+        self.sources_action.setShortcut("Ctrl+Shift+S")
+        self.sources_action.triggered.connect(self.open_sources)
+        self.addAction(self.sources_action)
         self.settings_menu.addAction("Autonomous file tools", self.show_file_tool_help)
         self.exit_action = QAction("Exit", self)
         self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
@@ -835,6 +772,94 @@ class LynxMainWindow(QMainWindow):
     def show_settings(self) -> None:
         button = self.home.settings if self.desktop.at_home else self.chat.settings
         self.settings_menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+
+    @Slot()
+    def open_sources(self) -> None:
+        if self.shutting_down:
+            return
+        self.sources_dialog.show()
+        self.sources_dialog.raise_()
+        self.sources_dialog.activateWindow()
+        self.sources_dialog.submit(SourceJob(SourceAction.LIST))
+
+    @Slot(object)
+    def _launch_source_job(self, job: SourceJob) -> None:
+        if self.shutting_down:
+            return
+        worker = SourceWorker(job)
+        self._source_cancel = worker.cancel
+        worker.progress.connect(self.sources_dialog.progress)
+        self._start_worker(worker, self.sources_dialog.updated, self.sources_dialog.failed,
+                           foreground=False)
+
+    @Slot()
+    def _stop_index(self) -> None:
+        if self._source_cancel:
+            self._source_cancel.cancel()
+
+    @Slot(object)
+    def _source_selected(self, collection) -> None:
+        self.collection_id = collection.id if collection else None
+        if self._choice and self._choice.collection_id != self.collection_id:
+            self._choice = None
+        if collection:
+            self.chat.set_source(collection.name, f"{collection.name} · {collection_status(collection)}")
+        else:
+            self.chat.set_source("", "Sources · No collection selected")
+
+    def _display_report(self, report: TurnReport | None) -> None:
+        self.chat.actions.setEnabled(report is not None)
+        count = len(report.results) if report else 0
+        self.chat.actions.setText(f"Actions · {count}" if count else "Actions")
+        if report:
+            note = report.decision.explanation + " " + report.template_status
+            self.chat.actions.setToolTip(note)
+            self.chat.actions.setAccessibleDescription(note)
+        else:
+            self.chat.actions.setToolTip("Details become available after a completed answer.")
+
+    @Slot()
+    def show_actions(self) -> None:
+        if not self._reports or self.shutting_down:
+            return
+        report = self._reports[next(reversed(self._reports))]
+        dialog = DetailsDialog(report, self)
+        dialog.open_source.connect(self.open_citation)
+        dialog.show()
+
+    def _report_for(self, handle: str) -> TurnReport | None:
+        return next((report for report in self._reports.values() if report.lookup(handle)), None)
+
+    @Slot(str)
+    def open_citation(self, handle: str) -> None:
+        if self.shutting_down:
+            return
+        if any(isinstance(worker, SourceWorker) and worker.job.action == SourceAction.OPEN
+               for worker in self._threads.values()):
+            return
+        report = self._report_for(handle)
+        if not report:
+            self._excerpt_error("This source link has expired. Ask again to refresh it.")
+            return
+        job = SourceJob(SourceAction.OPEN, report=report, handle=handle)
+        self._start_worker(SourceWorker(job), self._show_excerpt, self._excerpt_error,
+                           foreground=False)
+
+    @Slot(object)
+    def _show_excerpt(self, excerpt: Excerpt) -> None:
+        if self.shutting_down:
+            return
+        report = self._report_for(excerpt.handle)
+        if report:
+            citation = report.lookup(excerpt.handle)
+            ExcerptDialog(citation.label, excerpt.text, self).show()
+        else:
+            self._excerpt_error("This source link has expired.")
+
+    @Slot(str)
+    def _excerpt_error(self, message: str) -> None:
+        if not self.shutting_down:
+            ExcerptDialog("Source unavailable", message, self).show()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape and not self.shutting_down:
@@ -932,6 +957,8 @@ class LynxMainWindow(QMainWindow):
             )
             return
         self.settings = new_settings
+        if old_settings.reasoning_mode != new_settings.reasoning_mode:
+            self.mode_selector.select_mode(new_settings.reasoning_mode)
         self.footer.set_model(new_settings.model_name)
         self.preview_context()
         if any(
@@ -1022,23 +1049,28 @@ class LynxMainWindow(QMainWindow):
         if chat_id == self.active_conversation_id and not self._turn:
             self.memory = build_active_memory_from_history(self.db.recent_history(chat_id))
 
-    def _start_worker(self, worker: QObject, success, error) -> None:
+    def _start_worker(self, worker: QObject, success, error, *, foreground: bool = True) -> None:
         thread = WorkerThread(self)
         self._threads[thread] = worker
-        self._cancel = worker.cancel
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.finished.connect(success)
-        worker.error.connect(error)
-        worker.finished.connect(thread.quit)
-        worker.error.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
+        if foreground:
+            self._cancel = worker.cancel
+        # QThread emits started on the new thread. The direct slot is a plain
+        # blocking job with its own SQLite connection and no Qt event consumers.
+        # Keep the signal carrier and its destruction on the GUI thread. Moving
+        # the next QObject during native cleanup can deadlock rapid operations.
+        thread.started.connect(worker.run, Qt.ConnectionType.DirectConnection)
+        worker.finished.connect(success, Qt.ConnectionType.QueuedConnection)
+        worker.error.connect(error, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(thread.quit, Qt.ConnectionType.QueuedConnection)
+        worker.error.connect(thread.quit, Qt.ConnectionType.QueuedConnection)
         thread.joined.connect(self._worker_stopped)
         thread.start()
 
     @Slot(object)
     def _worker_stopped(self, thread: WorkerThread) -> None:
-        self._threads.pop(thread, None)
+        worker = self._threads.pop(thread, None)
+        if worker is not None:
+            worker.deleteLater()
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
                 self.db.close()
@@ -1271,6 +1303,7 @@ class LynxMainWindow(QMainWindow):
             return
 
         self._history_pending = False
+        self._choice = None
         messages = self.db.get_conversation_messages(conversation_id)
         visible_messages = [
             message for message in messages if message.get("role") in {"user", "assistant"}
@@ -1288,6 +1321,9 @@ class LynxMainWindow(QMainWindow):
         if clear_attachments:
             self.input_box.clear()
             self.clear_attachments()
+        self._reports = {message["id"]: self._reports[message["id"]] for message in visible_messages
+                         if message["id"] in self._reports}
+        self._display_report(next(reversed(self._reports.values()), None))
 
         self.chat_screen.setUpdatesEnabled(False)
         self.chat_screen.document().setLayoutEnabled(False)
@@ -1299,6 +1335,9 @@ class LynxMainWindow(QMainWindow):
                     else self.append_lynx_message
                 )
                 self.message_spans[message["id"]] = append(message["content"])
+                if report := self._reports.get(message["id"]):
+                    for citation in report.citations:
+                        self.chat_screen.append_source(citation.handle, citation.label)
         finally:
             self.chat_screen.document().setLayoutEnabled(True)
             self.chat_screen.setUpdatesEnabled(True)
@@ -1374,10 +1413,15 @@ class LynxMainWindow(QMainWindow):
         self.attachment_list.clear()
         for file_path in self.selected_file_paths:
             path = Path(file_path)
-            self.attachment_list.addItem(f"{path.name} — {path}")
+            item = QListWidgetItem(path.name)
+            item.setToolTip(html.escape(str(path)))
+            self.attachment_list.addItem(item)
         has_attachments = bool(self.selected_file_paths)
         self.attachment_list.setVisible(has_attachments)
         self.remove_attachment_button.setVisible(has_attachments)
+        self.chat.search_attachments.setVisible(has_attachments)
+        if not has_attachments:
+            self.chat.search_attachments.setChecked(False)
 
     def clear_attachments(self) -> None:
         self.selected_file_paths.clear()
@@ -1399,6 +1443,7 @@ class LynxMainWindow(QMainWindow):
         editable = not self._turn and not self.shutting_down
         for control in (
             self.input_box, self.browse_button, self.remove_attachment_button,
+            self.chat.search_attachments,
             self.new_chat_button, self.home.new, self.conversation_list,
             self.conversation_search, self.rename_button, self.delete_button,
             self.memory_action, self.memory_button, self.home.memory, self.model_action,
@@ -1482,14 +1527,24 @@ class LynxMainWindow(QMainWindow):
             ),
             scheduler=self.scheduler,
             diagnostics=self.diagnostics,
-            settings=self.settings,
+            settings=replace(self.settings, reasoning_mode=self.mode_selector.currentData()),
+            collection_id=self.collection_id,
+            search_attachments=self.chat.search_attachments.isChecked(),
+            choice=self._choice,
         )
+        self._choice = None
+        worker.phase_changed.connect(self._on_phase)
         worker.attachment_notice.connect(self.on_attachment_notice)
         worker.reasoning_update.connect(self.on_reasoning_update)
         worker.content_update.connect(self.on_content_update)
         worker.context_update.connect(self.on_context_update)
         self.stop_generation_button.setEnabled(True)
         self._start_worker(worker, self.on_answer_ready, self.on_answer_error)
+
+    @Slot(str)
+    def _on_phase(self, phase: str) -> None:
+        if self._turn and not self.shutting_down and self._cancel and not self._cancel.event.is_set():
+            self.footer.set_status(phase, busy=True)
 
     def stop_generation(self) -> None:
         if self._cancel and self._turn and not self.shutting_down:
@@ -1560,33 +1615,38 @@ class LynxMainWindow(QMainWindow):
         scrollbar = self.thinking_panel.verticalScrollBar()
         scrollbar.setValue(scrollbar.maximum())
 
-    @Slot(str, int, str, str)
+    @Slot(str, int, object, str)
     def on_answer_ready(
         self,
         answer: str,
         facts_extracted_count: int = 0,
-        file_tool_title: str = "",
+        report: TurnReport | None = None,
         generated_title: str = "",
+        *,
+        file_tool_title: str = "",
     ) -> None:
         if self.shutting_down or (self._cancel and self._cancel.event.is_set()):
-            self.on_answer_error("Generation stopped.")
+            self.on_answer_error(TurnFailure(FailureKind.CANCELLED, "Generation stopped."))
             return
         self._ensure_history()
         answer = normalize_display_text(answer)
         chat, message_id, text = self._turn or (self.active_conversation_id, None, "")
         self._turn = None
         self._cancel = None
+        tool_turn = bool(file_tool_title or report and (report.results or report.clarification))
+        cited = bool(report and report.citations)
         extract = bool(
             message_id
             and may_contain_facts(text)
-            and not file_tool_title
+            and not tool_turn
             and not extract_wikipedia_query(text)
         )
-        title = bool(message_id and generated_title and not trivial_message(text))
+        title = bool(message_id and generated_title and not tool_turn and not trivial_message(text))
         reply_id = None
         try:
             reply_id = self.db.save_message(
-                chat, "assistant", answer, reply_to=message_id, extract=extract, title=title
+                chat, "assistant", answer, reply_to=message_id, extract=extract, title=title,
+                recall=not cited,
             )
             self._completed_chats.add(chat)
             if generated_title:
@@ -1597,48 +1657,61 @@ class LynxMainWindow(QMainWindow):
             self.append_error_message("Could not save the assistant response.")
         self.refresh_conversation_sidebar()
         if chat == self.active_conversation_id:
-            self.clear_attachments()
-            self.memory.add_assistant_message(answer)
-            self.session_messages_for_summary.append({"role": "assistant", "content": answer})
+            if not (report and report.clarification):
+                self.clear_attachments()
+            if not cited:
+                self.memory.add_assistant_message(answer)
+                self.session_messages_for_summary.append({"role": "assistant", "content": answer})
             span = self._finish_stream(answer)
             self.diagnostics.visible()
             if reply_id and span:
                 self.message_spans[reply_id] = span
+                if report:
+                    if report.choice and report.choice.collection_id == self.collection_id:
+                        self._choice = report.choice
+                    self._reports[reply_id] = replace(report, choice=None)
+                    if len(self._reports) > 32:
+                        self._reports.pop(next(iter(self._reports)))
+                    self._display_report(report)
+                    for citation in report.citations:
+                        self.chat_screen.append_source(citation.handle, citation.label)
             if self.voice_enabled and self.tts_service is not None:
                 try:
                     self.tts_service.speak(answer)
                 except Exception as error:
                     self.on_tts_error(f"Voice output unavailable: {error}")
-            if file_tool_title:
-                self.append_system_message(f"File tool used: {file_tool_title}.")
         self.diagnostics.finish()
         self.retry_button.hide()
         self.footer.set_status("Ready")
         self.set_input_enabled(True)
         self._focus_draft()
         self.thinking_panel.clear()
+        if report and self.diagnostics.snapshot().prompt_tokens is None:
+            self.preview_context()
 
-    @Slot(str)
-    def on_answer_error(self, error: str) -> None:
+    @Slot(object)
+    def on_answer_error(self, failure: TurnFailure) -> None:
         self.diagnostics.finish(interrupted=True)
+        error = str(failure)
         if self._stream_start is not None:
             error += " Partial text was not saved."
-        if self._turn and error.startswith("Context limit."):
+        if self._turn:
             _, message_id, text = self._turn
-            self.db.exclude_from_recall(message_id)
-            self.memory = build_active_memory_from_history(
-                self.db.recent_history(self.active_conversation_id)
-            )
+            if failure.kind == FailureKind.CONTEXT:
+                self.db.exclude_from_recall(message_id)
+                self.memory = build_active_memory_from_history(
+                    self.db.recent_history(self.active_conversation_id)
+                )
             self.input_box.setText(text)
         self._finish_stream()
         self._cancel = None
         self._turn = None
         self.thinking_panel.clear()
         if not self.shutting_down:
-            if error.startswith("Generation stopped"):
+            if failure.kind == FailureKind.CANCELLED:
                 self.append_system_message(error)
             else:
-                if not error.startswith("Context limit."):
+                if failure.kind == FailureKind.MODEL:
                     self.retry_button.show()
                 self.append_error_message(error)
             self.footer.set_status("Ready" if self.retry_button.isHidden() else "Request failed")
@@ -1664,6 +1737,9 @@ class LynxMainWindow(QMainWindow):
             self._cancel is None and self.active_conversation_id in self._completed_chats
         )
         self.scheduler.request_shutdown()
+        for worker in self._threads.values():
+            if isinstance(worker, SourceWorker):
+                worker.cancel.cancel()
         if self._cancel:
             self._cancel.cancel()
         if not self._threads:

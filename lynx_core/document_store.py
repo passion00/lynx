@@ -1,0 +1,401 @@
+"""Private, rebuildable document cache. One connection in the calling worker."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from lynx_core.document_access import DocumentAccess, Entry, Root, unavailable
+from lynx_core.document_search import MAX_CANDIDATES, MAX_HITS, Passage, index_text, ranked_rows
+from lynx_core.isolated import run_isolated
+from lynx_core.model_http import Cancellation
+from lynx_core.paths import DATA_DIR
+from lynx_core.permission_manager import PermissionManager, get_permission_manager
+from lynx_core.turn_types import (
+    Citation,
+    FailureKind,
+    TemporarySource,
+    TurnFailure,
+    TurnReport,
+    identifier,
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS collections (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, root TEXT NOT NULL, directory INTEGER NOT NULL,
+    identity TEXT NOT NULL, enabled INTEGER DEFAULT 1, epoch INTEGER DEFAULT 0,
+    refreshed TEXT DEFAULT '', issues TEXT DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS documents (
+    revision TEXT PRIMARY KEY, collection_id TEXT NOT NULL REFERENCES collections ON DELETE CASCADE,
+    relative TEXT NOT NULL, stamp TEXT NOT NULL, digest TEXT NOT NULL, warnings TEXT NOT NULL,
+    UNIQUE(collection_id,relative)
+);
+CREATE TABLE IF NOT EXISTS passages (
+    id INTEGER PRIMARY KEY, revision TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+    position INTEGER NOT NULL, location TEXT NOT NULL, text TEXT NOT NULL, terms TEXT NOT NULL,
+    UNIQUE(revision,position)
+);
+"""
+_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
+    terms, content='passages', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS source_added AFTER INSERT ON passages BEGIN
+    INSERT INTO source_fts(rowid,terms) VALUES(new.id,new.terms);
+END;
+CREATE TRIGGER IF NOT EXISTS source_removed AFTER DELETE ON passages BEGIN
+    INSERT INTO source_fts(source_fts,rowid,terms) VALUES('delete',old.id,old.terms);
+END;
+"""
+
+
+@dataclass(frozen=True)
+class Collection:
+    id: str
+    name: str
+    enabled: bool
+    count: int
+    refreshed: str
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class IndexReport:
+    indexed: int
+    unchanged: int
+    issues: tuple[str, ...]
+
+
+def _root(row: sqlite3.Row) -> Root:
+    return Root(Path(row["root"]), bool(row["directory"]), row["identity"])
+
+
+def _name(value: str) -> str:
+    name = value.strip()
+    if not 1 <= len(name) <= 80 or not name.isprintable() or "/" in name or "\\" in name:
+        raise TurnFailure(FailureKind.INVALID, "Choose a name of 1–80 characters without slashes.")
+    return name
+
+
+class DocumentStore:
+    def __init__(
+        self, path: Path | None = None, *, manager: PermissionManager | None = None,
+        use_fts: bool = True, temporary: bool = False,
+    ):
+        self.temporary = temporary
+        self.access = DocumentAccess(manager or get_permission_manager(),
+                                     path.parent if path else DATA_DIR)
+        path = path or DATA_DIR / "sources" / "index.sqlite3"
+        if not temporary:
+            path.parent.mkdir(exist_ok=True, parents=True, mode=0o700)
+            # Create privately even if the profile pre-dates the Sources feature.
+            if path.parent.is_symlink():
+                raise TurnFailure(FailureKind.DENIED, "The index directory cannot be a link.")
+            flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            descriptor = os.open(path, flags, 0o600)
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise TurnFailure(FailureKind.DENIED, "The index requires a private regular file.")
+            finally:
+                os.close(descriptor)
+        self.connection = sqlite3.connect(":memory:" if temporary else path, timeout=2)
+        self.connection.row_factory = sqlite3.Row
+        self.fts_enabled = False
+        try:
+            self.connection.execute("PRAGMA foreign_keys=ON")
+            self.connection.execute("PRAGMA secure_delete=ON")
+            self.connection.execute("PRAGMA temp_store=MEMORY")
+            self.connection.executescript(_SCHEMA)
+            if use_fts:
+                self._fts()
+        except sqlite3.Error:
+            self.close()
+            raise
+
+    def _fts(self) -> None:
+        built = self.connection.execute(
+            "SELECT count(*) FROM sqlite_master "
+            "WHERE name IN ('source_fts','source_added','source_removed')"
+        ).fetchone()[0] == 3
+        try:
+            self.connection.executescript(_FTS)
+            self.connection.execute("SELECT rowid FROM source_fts LIMIT 0")
+            if not built:
+                with self.connection:
+                    self.connection.execute("INSERT INTO source_fts(source_fts) VALUES('rebuild')")
+            if sqlite3.sqlite_version_info >= (3, 42, 0) and not built:
+                with self.connection:
+                    self.connection.execute(
+                        "INSERT INTO source_fts(source_fts, rank) VALUES('secure-delete', 1)"
+                    )
+            self.fts_enabled = True
+        except sqlite3.OperationalError as error:
+            if "no such module" not in str(error):
+                raise
+            # A cache made on an FTS build may be reopened without that module.
+            # Disable triggers so refresh and eviction still work. Rebuild on return.
+            self.connection.executescript("""
+                DROP TRIGGER IF EXISTS source_added;
+                DROP TRIGGER IF EXISTS source_removed;
+            """)
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def collections(self) -> list[Collection]:
+        rows = self.connection.execute(
+            """SELECT c.*, count(d.revision) AS count FROM collections c
+               LEFT JOIN documents d ON c.id=d.collection_id
+               GROUP BY c.id ORDER BY c.name COLLATE NOCASE, c.id"""
+        )
+        return [Collection(row["id"], row["name"], bool(row["enabled"]), row["count"],
+                           row["refreshed"], tuple(json.loads(row["issues"]))) for row in rows]
+
+    def add(self, name: str, path: Path) -> str:
+        root = self.access.select(path)
+        if self.temporary and root.directory:
+            raise TurnFailure(FailureKind.DENIED, "Attach individual documents.")
+        collection_id = identifier()
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO collections(id,name,root,directory,identity) VALUES(?,?,?,?,?)",
+                (collection_id, _name(name), str(root.path), root.directory, root.identity),
+            )
+        return collection_id
+
+    def rename(self, collection_id: str, name: str) -> None:
+        with self.connection:
+            self.connection.execute("UPDATE collections SET name=? WHERE id=?",
+                                    (_name(name), collection_id))
+
+    def enable(self, collection_id: str, enabled: bool) -> None:
+        with self.connection:
+            self.connection.execute("UPDATE collections SET enabled=?, epoch=epoch+1 WHERE id=?",
+                                    (enabled, collection_id))
+
+    def clear(self, collection_id: str) -> None:
+        with self.connection:
+            self.connection.execute(
+                "UPDATE collections SET epoch=epoch+1, refreshed='', issues='[]' WHERE id=?",
+                (collection_id,),
+            )
+            self.connection.execute("DELETE FROM documents WHERE collection_id=?", (collection_id,))
+
+    def remove(self, collection_id: str) -> None:
+        with self.connection:
+            self.connection.execute("DELETE FROM collections WHERE id=?", (collection_id,))
+
+    def _current(self, collection_id: str, epoch: int | None = None) -> sqlite3.Row:
+        row = self.connection.execute(
+            "SELECT * FROM collections WHERE id=? AND enabled=1", (collection_id,)
+        ).fetchone()
+        if row is None or (epoch is not None and row["epoch"] != epoch):
+            raise unavailable()
+        return row
+
+    @contextmanager
+    def _write(self, check: Callable[[], None]) -> Iterator[None]:
+        # Validate the epoch under the write lock, never across parsing or I/O.
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            check()
+            yield
+            check()
+
+    def _index(
+        self, collection: str, root: Root, entry: Entry, check: Callable[[], None],
+        cancel: Cancellation,
+    ) -> tuple[bool, list[str]]:
+        relative = entry.relative
+        old = self.connection.execute(
+            "SELECT stamp, warnings FROM documents WHERE collection_id=? AND relative=?",
+            (collection, relative),
+        ).fetchone()
+        if old and old["stamp"] == entry.stamp:
+            return False, json.loads(old["warnings"])
+        source = self.access.read(root, relative, cancel, expected=entry.stamp)
+        name = Path(relative).name
+        parsed = run_isolated(Path(name).suffix[1:].lower(), source.body, cancel,
+                              still_current=check)
+        revision = identifier()
+        values = []
+        for index, passage in enumerate(parsed["passages"]):
+            if index % 64 == 0:
+                check()
+            text = passage["text"]
+            values.append((revision, index, passage["location"], text, index_text(name, text)))
+        # Reject replacements made while the disposable process was parsing.
+        current = self.access.read(root, relative, cancel, expected=source.stamp)
+        if current.digest != source.digest:
+            raise unavailable()
+        with self._write(check):
+            self.connection.execute("DELETE FROM documents WHERE collection_id=? AND relative=?",
+                                    (collection, relative))
+            self.connection.execute(
+                "INSERT INTO documents VALUES(?,?,?,?,?,?)",
+                (revision, collection, relative, source.stamp, source.digest, json.dumps(parsed["warnings"])),
+            )
+            self.connection.executemany(
+                "INSERT INTO passages(revision,position,location,text,terms) VALUES(?,?,?,?,?)",
+                values,
+            )
+        return True, parsed["warnings"]
+
+    def refresh(
+        self, collection_id: str, cancel: Cancellation | None = None,
+        progress: Callable[[int], None] | None = None,
+    ) -> IndexReport:
+        cancel = cancel or Cancellation()
+        cancel.check()
+        with self.connection:
+            self.connection.execute("UPDATE collections SET epoch=epoch+1 WHERE id=? AND enabled=1",
+                                    (collection_id,))
+            row = self._current(collection_id)
+        root = _root(row)
+        epoch = row["epoch"]
+
+        def check() -> None:
+            cancel.check()
+            self._current(collection_id, epoch)
+
+        retained: set[str] = set()
+        issues = []
+        updated = 0
+        for entry in self.access.discover(root, cancel):
+            check()
+            name = Path(entry.relative).name
+            if not name.isprintable() or not name:
+                name = "Entry"
+            if entry.reason:
+                issues.append(f"{name} · {entry.reason}")
+                continue
+            try:
+                changed, warnings = self._index(collection_id, root, entry, check, cancel)
+            except TurnFailure as error:
+                check()
+                issues.append(f"{name} · {error}")
+                continue
+            updated += int(changed)
+            retained.add(entry.relative)
+            issues.extend(f"{name} · {warning}" for warning in warnings)
+            if progress:
+                progress(len(retained))
+        with self._write(check):
+            previous = self.connection.execute(
+                "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
+            ).fetchall()
+            self.connection.executemany(
+                "DELETE FROM documents WHERE collection_id=? AND relative=?",
+                [(collection_id, item[0]) for item in previous if item[0] not in retained],
+            )
+            self.connection.execute(
+                "UPDATE collections SET refreshed=?, issues=? WHERE id=?",
+                (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 json.dumps(issues), collection_id),
+            )
+        return IndexReport(updated, len(retained) - updated, tuple(issues))
+
+    def _fresh(self, row: sqlite3.Row, cancel: Cancellation, operation: str) -> None:
+        snapshot = self.access.read(_root(row), row["relative"], cancel,
+                                    expected=row["stamp"], operation=operation)
+        if snapshot.digest != row["digest"] or not self.connection.execute(
+            """SELECT 1 FROM documents d JOIN collections c ON c.id=d.collection_id
+               WHERE c.enabled AND c.id=? AND d.revision=?""",
+            (row["collection_id"], row["revision"]),
+        ).fetchone():
+            raise unavailable()
+
+    def search(
+        self, collection_id: str, query: str, turn_id: str, cancel: Cancellation,
+        *, limit: int = MAX_HITS, require_complete: bool = False,
+        require_days: frozenset[str] = frozenset(),
+    ) -> list[Passage]:
+        cancel.check()
+        self._current(collection_id)
+        limit = min(MAX_HITS, max(1, limit))
+        ranked = ranked_rows(self.connection, collection_id, query, self.fts_enabled, cancel,
+                             require_days=require_days)
+        hits: list[Passage] = []
+        checked: dict[str, bool] = {}
+        seen = set()
+        for score, row in ranked:
+            cancel.check()
+            revision = row["revision"]
+            if revision not in checked:
+                try:
+                    self._fresh(row, cancel, "document_search")
+                    checked[revision] = True
+                except TurnFailure:
+                    checked[revision] = False
+            # A repeated block in one document should not occupy all three
+            # positions. Identical worksheets in separate files remain distinct.
+            key = (revision, " ".join(row["text"].split()))
+            if not checked[revision] or key in seen:
+                continue
+            seen.add(key)
+            name = Path(row["relative"]).name
+            attachment = None
+            if self.temporary:
+                attachment = TemporarySource(row["root"], row["stamp"], row["digest"], row["position"])
+            citation = Citation(turn_id, collection_id, revision, row["id"],
+                                f"{name} · {row['location']}", attachment=attachment, filename=name)
+            hits.append(Passage(citation, row["text"], score))
+            if len(hits) >= limit + int(require_complete):
+                break
+        self._current(collection_id)
+        # A ranked prefix is suitable for quoting excerpts. It cannot establish
+        # a total if other matching records might have been left out.
+        if require_complete and (len(hits) > limit or len(ranked) >= MAX_CANDIDATES):
+            raise TurnFailure(FailureKind.AMBIGUOUS,
+                              "More records may match. Which files or labels should I calculate from?")
+        return hits
+
+    def read(self, citation: Citation, turn_id: str, cancel: Cancellation) -> str:
+        cancel.check()
+        if citation.turn_id != turn_id:
+            raise unavailable()
+        row = self.connection.execute(
+            """SELECT p.text, p.location, d.*, c.root, c.directory, c.identity
+               FROM passages p JOIN documents d ON d.revision=p.revision
+               JOIN collections c ON d.collection_id=c.id
+               WHERE c.id=? AND c.enabled AND p.id=? AND p.revision=?""",
+            (citation.collection_id, citation.passage_id, citation.revision),
+        ).fetchone()
+        if not row or citation.label != f"{Path(row['relative']).name} · {row['location']}":
+            raise unavailable()
+        self._fresh(row, cancel, "document_open")
+        return row["text"]
+
+    def open_citation(self, report: TurnReport, handle: str, cancel: Cancellation) -> str:
+        citation = report.lookup(handle)
+        if not citation:
+            raise unavailable()
+        attachment = citation.attachment
+        if not attachment:
+            return self.read(citation, report.turn_id, cancel)
+        # Temporary indexes die with the turn. Re-open just the selected file
+        # and verify its exact revision before showing a one-turn excerpt.
+        path = Path(attachment.path)
+        root = self.access.select(path)
+        source = self.access.read(root, path.name, cancel, expected=attachment.stamp,
+                                  operation="attachment_passage_open")
+        if source.digest != attachment.digest:
+            raise unavailable()
+        passages = run_isolated(path.suffix[1:].lower(), source.body, cancel)["passages"]
+        if not 0 <= attachment.position < len(passages):
+            raise unavailable()
+        part = passages[attachment.position]
+        if citation.label != f"{path.name} · {part['location']}":
+            raise unavailable()
+        self.access.read(root, path.name, cancel, expected=attachment.stamp,
+                         operation="attachment_passage_open")
+        return part["text"]

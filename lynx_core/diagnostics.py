@@ -6,6 +6,8 @@ import threading
 import time
 from dataclasses import dataclass, replace
 
+from lynx_core.turn_types import Mode, TurnReport, Verification
+
 
 @dataclass
 class Measurements:
@@ -20,12 +22,23 @@ class Measurements:
     window: int | None = None
     estimated: bool = False
     interrupted: bool = False
+    selected_mode: int | None = None
+    effective_mode: int | None = None
+    tool_count: int = 0
+    failed_tools: int = 0
+    verified: int = 0
+    contradicted: int = 0
+    completion_tokens: int | None = None
 
     def display(self) -> str:
         def number(value: float | None, unit: str) -> str:
             return "—" if value is None else f"{value:.3f} {unit}"
 
         context = "—"
+        mode = "—"
+        if self.selected_mode is not None and self.effective_mode is not None:
+            modes = list(Mode)
+            mode = f"{modes[self.selected_mode].title()} → {modes[self.effective_mode].title()}"
         if self.window and self.prompt_tokens is not None:
             context = (
                 f"{'≈' if self.estimated else ''}{self.prompt_tokens:,} / {self.window:,}"
@@ -34,12 +47,16 @@ class Measurements:
         return "\n".join(
             (
                 "Latest turn" + (" (interrupted)" if self.interrupted else ""),
+                f"Reasoning mode     {mode}",
                 f"First visible text     {number(self.first_visible_s, 's')}",
                 f"Total response time     {number(self.total_s, 's')}",
                 f"Answer generation     {number(self.generation_s, 's')}",
                 f"Server speed     {number(self.tokens_per_second, 'tokens/s')}",
                 f"Memory retrieval     {number(self.memory_ms, 'ms')}",
                 f"Prompt context     {context}",
+                f"Completion tokens     {self.completion_tokens or '—'}",
+                f"Tools     {self.tool_count} actions, {self.failed_tools} failed",
+                f"Checks     {self.verified} verified, {self.contradicted} contradicted",
                 f"Foreground generations     {self.foreground_requests}",
                 f"Background generations this session     {self.background_requests}",
             )
@@ -87,10 +104,24 @@ class Diagnostics:
             self._values.window = window
             self._values.estimated = estimated
 
-    def generated(self, elapsed_s: float, speed: float | None) -> None:
+    def generated(self, elapsed_s: float, speed: float | None, tokens: int | None = None) -> None:
         with self._lock:
             self._values.generation_s = elapsed_s
             self._values.tokens_per_second = speed
+            self._values.completion_tokens = tokens
+
+    def operations(self, report: TurnReport) -> None:
+        with self._lock:
+            self._values.selected_mode = list(Mode).index(report.decision.selected)
+            self._values.effective_mode = list(Mode).index(report.decision.effective)
+            self._values.tool_count = len(report.results)
+            self._values.failed_tools = sum(not result.success for result in report.results)
+            self._values.verified = sum(
+                result.verification == Verification.VERIFIED for result in report.results
+            )
+            self._values.contradicted = sum(
+                result.verification == Verification.CONTRADICTED for result in report.results
+            )
 
     def snapshot(self) -> Measurements:
         with self._lock:

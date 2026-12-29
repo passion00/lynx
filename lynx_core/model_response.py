@@ -20,6 +20,7 @@ from lynx_core.model_http import (
     request_json,
 )
 from lynx_core.model_server import get_chat_url
+from lynx_core.reasoning import TemplateOptions
 from lynx_core.settings import LynxSettings
 from lynx_core.text_normalization import normalize_display_text
 
@@ -164,6 +165,7 @@ def stream_chat_completion(
     on_content_delta: Callable[[str], None] | None = None,
     request_post: Callable | None = None,
     cancel: Cancellation | None = None,
+    template: TemplateOptions | None = None,
 ) -> ModelResponse:
     payload = {
         "model": settings.model_name,
@@ -174,6 +176,8 @@ def stream_chat_completion(
     }
     if settings.max_response_tokens > 0:
         payload["max_tokens"] = settings.max_response_tokens
+    if template is not None:
+        payload.update(template.parameters())
     parser = StreamingResponseParser()
     done = False
     speed = prompt = completion = None

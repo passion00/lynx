@@ -334,15 +334,16 @@ class LynxDatabase(MemoryStore):
         reply_to: int | None = None,
         extract: bool = False,
         title: bool = False,
+        recall: bool = True,
     ) -> int:
         """Store a reply and its deferred work flags in the same transaction."""
         if role not in {"user", "assistant", "system"}:
             raise ValueError("Invalid message role")
         with self.connection:
             cursor = self.connection.execute(
-                """INSERT INTO messages (conversation_id, role, content, created_at)
-                   VALUES (?, ?, ?, ?)""",
-                (conversation_id, role, content, current_activity_timestamp()),
+                """INSERT INTO messages (conversation_id, role, content, created_at, recall_allowed)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (conversation_id, role, content, current_activity_timestamp(), int(recall)),
             )
             self.connection.execute(
                 "UPDATE conversations SET updated_at=? WHERE id=?",

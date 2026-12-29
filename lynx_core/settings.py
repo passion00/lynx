@@ -58,6 +58,7 @@ class LynxSettings:
     # Presentation only. Never infer a speaker label from private memory or the OS.
     user_name: str = ""
     appearance: Appearance = field(default_factory=Appearance)
+    reasoning_mode: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -116,6 +117,8 @@ class LynxSettings:
         name = self.user_name
         self.user_name = name.strip()[:64] if isinstance(name, str) and name.isprintable() else ""
         self.appearance = Appearance.from_value(self.appearance)
+        mode = str(self.reasoning_mode).strip().lower()
+        self.reasoning_mode = mode if mode in ("instant", "auto", "deep") else "auto"
 
 
 def validate_host(host: str) -> None:

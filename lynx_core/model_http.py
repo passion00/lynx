@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
+from time import monotonic
 
 from lynx_core.settings import LynxSettings, validate_host
 
@@ -21,6 +22,10 @@ class Cancelled(Exception):
 
 class ModelError(Exception):
     """The server returned invalid or incomplete data."""
+
+
+class DeadlineExceeded(TimeoutError):
+    """Additional work exceeded a wall deadline, independently of inactivity."""
 
 
 class Cancellation:
@@ -37,9 +42,13 @@ class Cancellation:
         self._socket: socket.socket | None = None
         self.on_request = on_request
         self.recover = recover
+        self._deadline: float | None = None
 
     def cancel(self) -> None:
         self.event.set()
+        self._interrupt()
+
+    def _interrupt(self) -> None:
         with self._lock:
             if self._socket is not None:
                 with suppress(OSError):
@@ -48,6 +57,28 @@ class Cancellation:
     def check(self) -> None:
         if self.event.is_set():
             raise Cancelled
+        if self._deadline is not None and monotonic() >= self._deadline:
+            raise DeadlineExceeded
+
+    @contextmanager
+    def deadline(self, seconds: float) -> Iterator[None]:
+        """Nest within one inference owner. Wake blocked sockets even on trickle input."""
+        previous = self._deadline
+        end = monotonic() + seconds
+        self._deadline = min(previous, end) if previous is not None else end
+        timer = threading.Timer(max(0, self._deadline - monotonic()), self._interrupt)
+        timer.daemon = True
+        timer.start()
+        try:
+            self.check()
+            yield
+        finally:
+            timer.cancel()
+            timer.join()
+            try:
+                self.check()
+            finally:
+                self._deadline = previous
 
     def attach(self, sock: socket.socket | None) -> None:
         with self._lock:

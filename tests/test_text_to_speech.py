@@ -94,6 +94,18 @@ class TextNormalizationTests(unittest.TestCase):
         self.assertIn(str(complete_model), models)
         self.assertFalse(any("incomplete" in model for model in models))
 
+    def test_voice_discovery_preserves_spelling_and_deduplicates_under_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home, patch.dict("os.environ", HOME=home):
+            directory = Path(home) / "voices"
+            directory.mkdir()
+            for name in ("one.onnx", "two.onnx"):
+                (directory / name).touch()
+                (directory / (name + ".json")).touch()
+            self.assertEqual(
+                find_installed_voice_models("~/voices/one.onnx", voice_directory=directory),
+                ["~/voices/one.onnx", str(directory / "two.onnx")],
+            )
+
     def test_markdown_and_fenced_code_are_normalized(self) -> None:
         visible = """### Result
 

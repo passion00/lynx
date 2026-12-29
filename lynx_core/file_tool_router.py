@@ -10,7 +10,7 @@ from safe Python functions in file_tools.py. No shell commands are executed.
 Security boundary remains in file_tools.py:
 - read/list/search only for normal readable files
 - /proc, /sys, /dev, /run blocked
-- writes only create new files inside the project playground
+- only explicit user commands can create playground files
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from pathlib import Path
 from typing import Any
 
 from lynx_core.file_tools import (
@@ -27,7 +28,6 @@ from lynx_core.file_tools import (
     run_file_tool_from_message,
     search_file_names,
     search_text_files,
-    write_playground_file,
 )
 from lynx_core.memory_text import fold
 from lynx_core.model_http import Cancelled, check_cancelled
@@ -43,7 +43,6 @@ VALID_ACTIONS = {
     "list_directory",
     "search_file_names",
     "search_text_files",
-    "write_playground_file",
 }
 
 
@@ -68,18 +67,14 @@ Available tools:
    Use when the user asks to search inside files for text/code/terms.
    Required fields: root, query
 
-5. write_playground_file
-   Use only when the user asks Lynx to create, save, export, or write a file.
-   This tool can only create NEW files inside the project playground. It cannot overwrite.
-   Required fields: relative_path, content
-
 Rules:
+- You cannot write or create files. For write requests return use_tool=false.
 - If the user is asking a normal knowledge/conversation question, return use_tool=false.
 - If the user asks about local files, folders, code files, logs, documents, downloads, desktop, home folder, project folder, or filesystem contents, return use_tool=true.
 - Prefer the user's home directory "~" when they say "my files", "my computer", or "my PC" without a more specific path.
 - Prefer PROJECT_DIRECTORY when the user says "Lynx project" or "project files".
 - Prefer "~/Downloads" for downloads, "~/Documents" for documents, and "~/Desktop" for desktop.
-- Use "/" only when the user explicitly asks for the whole system, whole PC, or root filesystem.
+- Do not select "/" or guess paths. Return use_tool=false when unclear.
 - For broad requests like "inspect my folder", start with list_directory. Do not recursively scan unless the user asks to search/find.
 - Do not invent exact filenames. If the file is not specified, use list_directory or search_file_names instead of read_file.
 - Return exactly one JSON object and no other text.
@@ -90,7 +85,6 @@ JSON formats:
 {"use_tool": true, "action": "list_directory", "path": "~/Documents", "reason": "short reason"}
 {"use_tool": true, "action": "search_file_names", "root": "~", "pattern": "invoice", "reason": "short reason"}
 {"use_tool": true, "action": "search_text_files", "root": PROJECT_DIRECTORY, "query": "Qwen", "reason": "short reason"}
-{"use_tool": true, "action": "write_playground_file", "relative_path": "notes/result.txt", "content": "text to write", "reason": "short reason"}
 """
 
 
@@ -134,16 +128,6 @@ EXAMPLES = [
         },
     ),
     (
-        "Save a short hello note into playground as hello.txt",
-        {
-            "use_tool": True,
-            "action": "write_playground_file",
-            "relative_path": "hello.txt",
-            "content": "Hello from Lynx.\n",
-            "reason": "user asks to create a playground file",
-        },
-    ),
-    (
         "What is the capital of France?",
         {"use_tool": False, "reason": "general knowledge question"},
     ),
@@ -179,103 +163,80 @@ def likely_file_request(user_message: str) -> bool:
 
 
 def _extract_json_object(text: str) -> dict[str, Any] | None:
-    """Extract the first JSON object from possibly messy model output."""
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
 
-    cleaned = text.strip()
-
-    # Remove common Markdown fences if the model ignores instructions.
-    cleaned = re.sub(r"^```(?:json)?", "", cleaned.strip(), flags=re.IGNORECASE).strip()
-    cleaned = re.sub(r"```$", "", cleaned.strip()).strip()
-
-    try:
-        data = json.loads(cleaned)
-        return data if isinstance(data, dict) else None
-    except Exception:
-        pass
-
-    start = cleaned.find("{")
-    if start == -1:
+    if not isinstance(text, str) or len(text) > 2048:
         return None
-
-    depth = 0
-    in_string = False
-    escape = False
-
-    for index in range(start, len(cleaned)):
-        char = cleaned[index]
-
-        if in_string:
-            if escape:
-                escape = False
-            elif char == "\\":
-                escape = True
-            elif char == '"':
-                in_string = False
-            continue
-
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                candidate = cleaned[start : index + 1]
-                try:
-                    data = json.loads(candidate)
-                    return data if isinstance(data, dict) else None
-                except Exception:
-                    return None
-
-    return None
+    try:
+        data = json.loads(text, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any] | None:
-    use_tool = plan.get("use_tool") is True
-    if not use_tool:
-        return {"use_tool": False, "reason": str(plan.get("reason", "no tool needed"))}
-
-    action = str(plan.get("action", "")).strip()
-    if action not in VALID_ACTIONS:
+    if not isinstance(plan, dict) or type(plan.get("use_tool")) is not bool:
         return None
+    reason = plan.get("reason", "")
+    if not isinstance(reason, str) or len(reason) > 512:
+        return None
+    if not plan["use_tool"]:
+        return {"use_tool": False} if set(plan) <= {"use_tool", "reason"} else None
+    action = plan.get("action")
+    if not isinstance(action, str) or action not in VALID_ACTIONS:
+        return None
+    fields = {
+        "search_file_names": {"root", "pattern"},
+        "search_text_files": {"root", "query"},
+    }.get(action, {"path"})
+    if set(plan) - {"use_tool", "action", "reason"} != fields:
+        return None
+    result = {"use_tool": True, "action": action}
+    for key in fields:
+        value = plan[key]
+        if (not isinstance(value, str) or not value.isprintable() or not value.strip()
+                or len(value) > (512 if key in {"path", "root"} else 256)):
+            return None
+        result[key] = value.strip()
+    return result
 
-    normalized: dict[str, Any] = {
-        "use_tool": True,
-        "action": action,
-        "reason": str(plan.get("reason", "file tool selected")),
+
+def _requested_location(plan: dict[str, Any], user_message: str) -> bool:
+    """Only resolve literal user locations or the existing, named folder shortcuts."""
+    location = plan.get("path") or plan["root"]
+    if ".." in Path(location).parts or "\\" in location:
+        return False
+    target = plan.get("query") or plan.get("pattern")
+    if target and fold(target) not in fold(user_message):
+        return False
+    if location == "/":
+        return False  # The explicit commands still support a literal root.
+    if re.search(r"(?:^|[\s\"'])" + re.escape(location) + r"(?=$|[\s\"'?!]|[.,]($|\s))",
+                 user_message):
+        return True
+    text = fold(user_message)
+    if plan["action"] == "read_file":
+        # Resolve "my note.txt" to ~/note.txt, never a model-selected subfolder.
+        if location.startswith("~/") and "/" not in location[2:]:
+            name = location[2:]
+            if name == ".bashrc":
+                return bool(re.search(r"\bbashrc\b", text))
+            return bool(_FILE_NAME.fullmatch(name.lower()) and re.search(
+                r"(?<![\w./-])" + re.escape(name) + r"(?=$|[\s\"'?!]|[.,]($|\s))", user_message,
+            ))
+        return False
+    locations = {
+        "~": r"\b(my (?:files|computer|pc|home|folder)|home directory|dosyalarim\w*|ev dizin\w*)\b",
+        "~/Desktop": r"\b(desktop|masaustu\w*)\b",
+        "~/Downloads": r"\b(downloads?|indirilenler\w*)\b",
+        "~/Documents": r"\b(documents|belgeler\w*)\b",
+        str(PROJECT_ROOT): r"\b(lynx project|project files|lynx proje\w*)\b",
     }
-
-    if action in {"read_file", "list_directory"}:
-        path = str(plan.get("path", "")).strip()
-        if not path:
-            return None
-        normalized["path"] = path
-
-    elif action == "search_file_names":
-        root = str(plan.get("root", "~")).strip() or "~"
-        pattern = str(plan.get("pattern", "")).strip()
-        if not pattern:
-            return None
-        normalized["root"] = root
-        normalized["pattern"] = pattern
-
-    elif action == "search_text_files":
-        root = str(plan.get("root", "~")).strip() or "~"
-        query = str(plan.get("query", "")).strip()
-        if not query:
-            return None
-        normalized["root"] = root
-        normalized["query"] = query
-
-    elif action == "write_playground_file":
-        relative_path = str(plan.get("relative_path", "")).strip()
-        content = str(plan.get("content", ""))
-        if not relative_path:
-            return None
-        normalized["relative_path"] = relative_path
-        normalized["content"] = content
-
-    return normalized
+    return location in locations and bool(re.search(locations[location], text))
 
 
 def decide_file_tool(user_message: str) -> dict[str, Any] | None:
@@ -312,7 +273,7 @@ def decide_file_tool(user_message: str) -> dict[str, Any] | None:
         "model": settings.model_name,
         "messages": messages,
         "temperature": 0.0,
-        "max_tokens": 220,
+        "max_tokens": 192,
     }
 
     try:
@@ -333,6 +294,7 @@ def execute_file_tool_plan(
 ) -> FileToolResult | None:
     """Execute a normalized tool plan using only safe file_tools.py functions."""
 
+    plan = _normalize_plan(plan)
     if not plan or not plan.get("use_tool"):
         return None
 
@@ -367,18 +329,6 @@ def execute_file_tool_plan(
             return FileToolResult(
                 f"Autonomous text search: {query}",
                 search_text_files(root, query, permission_manager=permission_manager),
-            )
-
-        if action == "write_playground_file":
-            relative_path = str(plan["relative_path"])
-            content = str(plan.get("content", ""))
-            return FileToolResult(
-                f"Autonomous playground write: {relative_path}",
-                write_playground_file(
-                    relative_path,
-                    content,
-                    permission_manager=permission_manager,
-                ),
             )
 
     except Cancelled:
@@ -420,11 +370,7 @@ def run_autonomous_file_tool(
         return None
     plan = decide_file_tool(user_message)
     check_cancelled()
-    if plan is None or not plan.get("use_tool"):
-        return None
-
-    if plan["action"] == "write_playground_file" and not re.search(
-        r"\b(save|write|create|export|kaydet|yaz|olustur)\b", fold(user_message)
-    ):
+    plan = _normalize_plan(plan)
+    if not plan or not plan["use_tool"] or not _requested_location(plan, user_message):
         return None
     return execute_file_tool_plan(plan, permission_manager=permission_manager)

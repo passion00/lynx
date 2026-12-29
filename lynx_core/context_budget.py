@@ -6,6 +6,7 @@ import http.client
 from dataclasses import dataclass
 
 from lynx_core.model_http import ModelError, request_json
+from lynx_core.reasoning import TemplateOptions
 from lynx_core.settings import LynxSettings
 
 Message = dict[str, str]
@@ -27,15 +28,21 @@ def conservative_tokens(messages: list[Message]) -> int:
 class TokenCounter:
     """Attempt local chat-template rendering and tokenization, then fall back per turn."""
 
-    def __init__(self, settings: LynxSettings | None = None):
+    def __init__(
+        self, settings: LynxSettings | None = None, template: TemplateOptions | None = None
+    ):
         self.settings = settings
         self.estimated = settings is None
+        self.template = template or TemplateOptions()
 
     def count(self, messages: list[Message]) -> int:
         if not self.estimated and self.settings:
             try:
+                payload = {"messages": messages}
+                if self.template.enabled is not None:
+                    payload["chat_template_kwargs"] = {"enable_thinking": self.template.enabled}
                 rendered = request_json(
-                    self.settings, "/apply-template", {"messages": messages}, timeout=2
+                    self.settings, "/apply-template", payload, timeout=2
                 )["prompt"]
                 if not isinstance(rendered, str) or not rendered:
                     raise ValueError("Invalid template")
@@ -91,12 +98,14 @@ def build_messages_for_model(
     wikipedia_context: str = "",
     file_context: str = "",
     attachment_context: str = "",
+    passage_context: str = "",
 ) -> list[Message]:
     """Compose temporary context without modifying the transcript."""
     extra = [
         _data(label, text)
         for label, text in (
             ("User-selected attachments", attachment_context),
+            ("Selected passages", passage_context),
             ("Filesystem result", file_context),
             ("Wikipedia result", wikipedia_context),
             ("Potentially relevant memory", recalled_context),
@@ -125,6 +134,8 @@ def plan_context(
     wikipedia_context: str = "",
     file_context: str = "",
     attachment_context: str = "",
+    passage_context: str = "",
+    thinking_reserve: int = 0,
     summary: str = "",
     counter: TokenCounter | None = None,
 ) -> ContextPlan:
@@ -137,7 +148,7 @@ def plan_context(
         raise ContextOverflow("Could not identify the current request. Please retry.")
     counter = counter or TokenCounter()
     window = settings.context_size
-    reserved = response_reserve(settings)
+    reserved = response_reserve(settings) + thinking_reserve
     limit = window - reserved
     if limit <= 0:
         raise ContextOverflow("Lower the response limit or increase the context window.")
@@ -147,6 +158,7 @@ def plan_context(
         wikipedia_context,
         file_context,
         attachment_context,
+        passage_context,
     )
     groups = _turns(active_messages[1:-1])
     memories = [line for line in recalled_context.splitlines() if line.strip()]
@@ -187,7 +199,7 @@ def plan_context(
         reason = "The current message and required context"
         if attachment_context:
             reason = "The full attachments and current message"
-        elif file_context or wikipedia_context:
+        elif file_context or wikipedia_context or passage_context:
             reason = "The tool result and current message"
         raise ContextOverflow(
             f"{reason} need {'up to ' if minimal.estimated else ''}{minimal.prompt_tokens:,} "
@@ -227,6 +239,8 @@ def plan_context(
             wikipedia_context=wikipedia_context,
             file_context=file_context,
             attachment_context=attachment_context,
+            passage_context=passage_context,
+            thinking_reserve=thinking_reserve,
             summary=summary,
         )
     return best

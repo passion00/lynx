@@ -1,0 +1,218 @@
+"""Bounded local action execution. No executable string or filesystem operations in plans."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from pathlib import Path
+
+from lynx_core.calculation import (
+    MathKind, MathResult, calculate, concise_requested, exact_requested, parse_calculation,
+)
+from lynx_core.document_search import MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, terms
+from lynx_core.document_store import DocumentStore
+from lynx_core.evidence import passage_calculation, requested_task, scoped_passages
+from lynx_core.tool_plan import ACTION_LIMIT, plan_tools
+from lynx_core.turn_types import (
+    ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
+    TurnRequest, Verification,
+)
+
+
+def _sequence(steps: list[tuple[Tool, str]]) -> tuple[Operation, ...]:
+    operations = []
+    for tool, argument in steps:
+        source_id = operations[-1].result_id if operations else None
+        operations.append(Operation(tool, argument, source_id))
+    return tuple(operations)
+
+
+def choose_actions(
+    request: TurnRequest, decision: ModeDecision, documents: bool,
+    planner: Callable = plan_tools,
+) -> tuple[Operation, ...]:
+    """Use deterministic sequences first. Only an unresolved composition can spend a plan."""
+    prompt = request.question
+    if documents:
+        if not (request.collection_id or request.search_attachments and request.attachments):
+            raise TurnFailure(FailureKind.MISSING, "Which local collection should I use? Choose Sources.")
+        task = requested_task(prompt)
+        if task == "unknown":
+            if decision.selected == Mode.INSTANT:
+                raise TurnFailure(FailureKind.MISSING, "Which calculation should I apply to the passages?")
+            return planner(request, documents=True)
+        query = f"Exercise {request.choice.number} in {request.prompt.strip()}" if request.choice else prompt
+        steps = [(Tool.SEARCH, query), (Tool.READ, "")]
+        if task:
+            tool = Tool.SYMBOLIC if task == "equation" else Tool.CALCULATOR
+            steps.extend(((tool, task), (Tool.VERIFY, "")))
+        return _sequence(steps)
+
+    calculation = parse_calculation(prompt)
+    if not calculation:
+        return ()
+    if calculation.kind == MathKind.NUMERIC and re.search(
+        r"\b(?:plus|minus|times|divided|twice|half|arti|eksi|katini|yarisi|bolu)\b",
+        calculation.expression,
+    ):
+        if decision.selected == Mode.INSTANT:
+            raise TurnFailure(FailureKind.MISSING, "What expression should I use? Try digits and operators.")
+        return planner(request, documents=False)
+    steps = [(calculation.tool, prompt)]
+    if decision.effective == Mode.DEEP or calculation.candidate:
+        steps.append((Tool.VERIFY, ""))
+    return _sequence(steps)
+
+
+class Actions:
+    """Exactly one turn owns this table and the temporary values it references."""
+
+    def __init__(
+        self, request: TurnRequest, phase: Callable[[str], None], store: DocumentStore | None,
+    ):
+        self.request = request
+        self.phase = phase
+        self.store = store
+        self.results: list[ToolResult] = []
+        self.passages: list[Passage] = []
+        self.choice: ExerciseChoice | None = None
+        self._values: dict[str, list[Passage] | MathResult] = {}
+
+    def _search(self, query: str, task: str) -> list[Passage]:
+        request, store = self.request, self.store
+        if store is None:
+            raise TurnFailure(FailureKind.MISSING, "Choose a collection in Sources.")
+        complete = task in {"sum", "mean", "difference", "product", "area", "expression"}
+        days = WEEKDAYS.intersection(terms(request.question)) if complete else frozenset()
+
+        def matches(collection_id: str) -> list[Passage]:
+            return store.search(collection_id, query, request.turn_id, request.cancel,
+                                require_complete=complete, require_days=days)
+
+        if store.temporary:
+            if not 1 <= len(request.attachments) <= 10:
+                raise TurnFailure(FailureKind.LIMIT, "Select 1–10 documents for passage search.")
+            hits = []
+            for index, path in enumerate(request.attachments, 1):
+                request.cancel.check()
+                collection = store.add(f"Attachment {index}", Path(path))
+                report = store.refresh(collection, request.cancel)
+                if not report.indexed:
+                    raise TurnFailure(FailureKind.INVALID, report.issues[0] if report.issues
+                                      else "No extractable text in attachment.")
+                hits.extend(matches(collection))
+                if complete and len(hits) > MAX_HITS:
+                    raise TurnFailure(FailureKind.AMBIGUOUS,
+                                      "Which three or fewer matching passages should I calculate from?")
+            hits = sorted(hits, key=lambda item: -item.score)[:MAX_HITS]
+        elif request.collection_id:
+            hits = matches(request.collection_id)
+        else:
+            raise TurnFailure(FailureKind.MISSING, "Which collection should I use?")
+        if not hits:
+            raise TurnFailure(FailureKind.MISSING,
+                              "No current matching passage. Which file or search terms should I use?")
+        hits = scoped_passages(request.question, task, hits)
+        # Check against the actual fresh results across collections. Each
+        # temporary attachment has its own index and may cover only one name.
+        question = query if request.choice else request.question
+        _, covered = named_files(question, {item.citation.filename for item in hits})
+        if not covered:
+            raise TurnFailure(FailureKind.MISSING,
+                              "Some named files have no current match. Which files should I use?")
+        return hits
+
+    def revalidate(self) -> None:
+        if self.store and self.passages:
+            for hit in self.passages:
+                text = self.store.read(hit.citation, self.request.turn_id, self.request.cancel)
+                if text != hit.text:
+                    raise TurnFailure(FailureKind.STALE, "Source changed. Refresh Sources.")
+
+    def execute(self, steps: tuple[Operation, ...]) -> str:
+        """Resolve only completed local references and count checks inside the same limit."""
+        if len(steps) > ACTION_LIMIT or len({step.result_id for step in steps}) != len(steps):
+            raise TurnFailure(FailureKind.LIMIT, "Operation budget exceeded.")
+        seen = set()
+        answer = ""
+        request = self.request
+        for index, step in enumerate(steps):
+            request.cancel.check()
+            key = step.tool, " ".join(step.argument.split())
+            if key in seen or (step.source_id and step.source_id not in self._values):
+                raise TurnFailure(FailureKind.PLAN, "Repeated or unavailable input.")
+            seen.add(key)
+            prior = self._values.get(step.source_id)
+            state = Verification.UNCHECKED
+            citations = ()
+            try:
+                if step.tool == Tool.SEARCH:
+                    self.phase("Searching notes")
+                    task = next((op.argument for op in steps if op.tool in (Tool.CALCULATOR, Tool.SYMBOLIC)), "")
+                    hits = self._search(step.argument, task)
+                    self._values[step.result_id] = hits
+                    detail = ("Found one matching passage." if len(hits) == 1
+                              else f"Found {len(hits)} matching passages.")
+                elif step.tool == Tool.READ and isinstance(prior, list):
+                    self.phase("Reading passages")
+                    self.passages = prior
+                    self.revalidate()
+                    citations = tuple(item.citation for item in prior)
+                    number = exercise_number(request.question)
+                    if number and len(prior) > 1:
+                        names = tuple(item.filename for item in citations)
+                        if (request.collection_id and not request.attachments and all(names)
+                                and len(set(names)) == len(names)):
+                            self.choice = ExerciseChoice(
+                                request.collection_id, number, names, request.question,
+                            )
+                        labels = " or ".join(item.label for item in citations)
+                        self.results.append(ToolResult(request.turn_id, step.result_id, step.tool,
+                                                       "Multiple matching exercises.",
+                                                       Verification.VERIFIED, citations=citations))
+                        raise TurnFailure(FailureKind.AMBIGUOUS, f"Which exercise do you mean, {labels}?")
+                    detail = "Checked the source and revision of each passage."
+                    self._values[step.result_id] = prior
+                    state = Verification.VERIFIED
+                elif step.tool in (Tool.CALCULATOR, Tool.SYMBOLIC):
+                    self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
+                    if isinstance(prior, list):
+                        math = passage_calculation(request.question, step.argument, prior)
+                    elif not step.source_id:
+                        math = parse_calculation(step.argument, explicit=True)
+                    else:
+                        math = None
+                    if not math or math.tool != step.tool:
+                        raise TurnFailure(FailureKind.INVALID, "The requested calculation is unsupported.")
+                    check_next = index + 1 < len(steps) and steps[index + 1].tool == Tool.VERIFY
+                    # Computation and substitution share one child. The check slot
+                    # can include a single correction, never a new planner or retry.
+                    result = calculate(math, request.cancel, allow_correction=check_next)
+                    self._values[step.result_id] = result
+                    detail = result.detail
+                    if not check_next:
+                        detail = result.answer()
+                        state = result.verification
+                    elif result.verification == Verification.CONTRADICTED:
+                        state = Verification.CONTRADICTED
+                    answer = result.answer(concise_requested(request.question),
+                                           exact=exact_requested(request.question))
+                elif step.tool == Tool.VERIFY and isinstance(prior, MathResult):
+                    self.phase("Checking result")
+                    state = Verification.VERIFIED if prior.correction_verified else prior.verification
+                    detail = "\n".join(filter(None, (prior.check, prior.correction)))
+                    if state == Verification.UNCHECKED:
+                        state = Verification.INCONCLUSIVE
+                        detail = "No independent check available for this operation."
+                        answer = f"{answer}\n{detail}"
+                else:
+                    raise TurnFailure(FailureKind.PLAN, "Unsupported dependency in plan.")
+            except TurnFailure as error:
+                if not self.results or self.results[-1].result_id != step.result_id:
+                    self.results.append(ToolResult(request.turn_id, step.result_id, step.tool,
+                                                   str(error), failure=error.kind))
+                raise
+            self.results.append(ToolResult(request.turn_id, step.result_id, step.tool, detail,
+                                           state, citations=citations))
+        request.cancel.check()
+        return answer

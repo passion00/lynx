@@ -1,5 +1,67 @@
 # Performance and reproducibility
 
+## Reasoning evaluation in 0.3.0
+
+Run `.venv/bin/python tools/benchmark_reasoning.py --validate-only` to validate the supplied UTF-8 exam. It checks duplicate JSON fields and IDs, category and language counts, valid fixture basenames, ordered history, allowed tools, scoring fields and finite tolerances. Success produces `VALIDATED 100`. Validation performs no inference or network access.
+
+The fixed suite includes 20 logic, 20 math, 15 programming, 15 memory, 15 tool, 10 Turkish and 5 uncertainty cases. There are 50 prompts per language, 50 numeric checks, 45 exact checks and 5 manual rubrics.
+
+```bash
+model=/path/to/local-model.gguf
+.venv/bin/python tools/benchmark_reasoning.py --gguf "$model" --mode auto --limit 5
+.venv/bin/python tools/benchmark_reasoning.py --gguf "$model" --case tools-07 --case math-03
+.venv/bin/python tools/benchmark_reasoning.py --gguf "$model" --category uncertainty --review
+for mode in instant auto deep; do
+  .venv/bin/python tools/benchmark_reasoning.py --gguf "$model" --mode "$mode" \
+    --context 4096 --seed 17 --repeat 3 --deadline 300
+done
+```
+
+Case and category filters can be repeated. When both are present the selection is their intersection in exam order, before the limit. Each repeat uses the same order. One managed loopback server per run uses the supplied local GGUF, CPU, one slot, a fixed startup seed and no prompt caching. A missing GGUF or binary yields skipped cases. A server startup failure skips remaining cases and returns a nonzero exit status. There is no automatic download or reuse of a live personal session.
+
+Each scenario uses a new temporary home, settings, chat database and optional selected collection. History statements pass through the ordinary fact extractor in order. The question starts in a separate conversation using the same production foreground turn as Chat. Speech and embeddings are off. Only the prompt is submitted as the new user message. Scoring information is held separately. Code examples are text. File commands outside the fixture collection and Wikipedia are unavailable. The default 300-second deadline per case includes setup.
+
+**Read the JSON lines in order.** The first line describes the run, including the model basename, quantization inferred from the name, server revision if reported, context and seed. The following rows give case IDs, selected and effective modes, status, actual successful operations and measurements. The summary gives totals and breakdowns by category and language. Only `--review` on an interactive terminal displays synthetic manual answers and rubrics on standard error.
+
+- Exact checks normalize to NFC and trim surrounding whitespace. Case, punctuation and internal spaces matter. Numeric checks require one finite decimal with a point or comma and permit scientific notation. The absolute tolerance is compared using rational arithmetic.
+- Automatic accuracy is correct divided by automatic scored. Its denominator includes incorrect answers and missing required tool events. A model assertion is never a tool event. Failed, timed-out and skipped cases remain visible outside that denominator. Always report automatic scored and scheduled alongside accuracy. Uncertainty prompts require human review.
+- First visible time ends at the first nonblank content callback or the release of a validated, buffered answer. Elapsed time includes saving the completed answer. Setup, indexing and ordered fact replay are included separately in `including_setup_s`. History calls have their own counter. Template, tokenization and health probes are excluded from generation counts. Token rates and completion counts depend on server usage reports.
+- Linux peak RSS is reported in KiB. The runner value is a high-water mark for the process to date. The largest exited child includes the managed server and parser workers. Neither is an isolated per-case memory delta. Missing measurements are null.
+
+Keep the local model bytes, quantization, llama.cpp revision, context, seed, temperature, prompt order and cache policy fixed across comparisons. Test 8,192 separately with `--context 8192`. A fixed server seed does not ensure identical generations after different numbers of requests. Compare quality and coverage together with timing.
+
+### Local checks and outstanding measurements
+
+The isolated development checkout had Python 3.13.5, PySide6/Qt 6.11.1 and SQLite 3.46.1 with FTS5. It had no server binary or model. An in-memory HTTP transport returned a fixed synthetic answer and no extracted facts. It exercised all 100 scenarios in each mode with real foreground routing, document workers and mathematics. All 15 tool scenarios produced their required successful events in each run.
+
+| Mode at 4,096 tokens | Local answers without generation | Foreground generations | History generations | Turns with a separate Verify action |
+| --- | ---: | ---: | ---: | ---: |
+| Instant | 20 | 80 | 31 | 3 |
+| Auto | 20 | 80 | 31 | 11 |
+| Deep | 20 | 80 | 31 | 20 |
+
+The last column counts explicit verification actions. Some operations also perform checks internally. An action can report a contradiction or an inconclusive result. In each mode the 20 answers produced entirely by the local tools passed their scoring checks. The other 80 cases used a fixed reply. These runs measure routing and deterministic tool behavior. They do not establish model accuracy, memory quality or live speed.
+
+These are medians of three fresh-profile Auto observations with 4,096 context tokens on this development host. The three examples in the [calculator guide](REASONING.md) used real local workers and **zero model generations**. First visible here measures when the shared turn returned the result. No display, speaker or live model was involved.
+
+| Synthetic question | First visible | Answer saved | Including setup |
+| --- | ---: | ---: | ---: |
+| Exact fraction | 0.120 s | 0.120 s | 0.126 s |
+| Turkish km conversion | 0.119 s | 0.120 s | 0.125 s |
+| Cited worksheet correction | 2.303 s | 2.304 s | 2.420 s |
+
+In this sample process the runner peaked at 44,372 KiB and the largest exited child at 67,964 KiB. The greeting, rainbow question and name statement shared with `tools/benchmark.py` each made one foreground generation against the simulated transport. Their synthetic server latency would not estimate model latency. Local symbolic work pays a fresh process and SymPy import cost. Simple rational arithmetic avoids the SymPy import. Buffered source responses delay the first visible word until the final revision check.
+
+Additional offline checks used synthetic data. The rational parser agreed with Python's `Fraction` for 3,000 generated expressions with five operands each. All 484 ordered pairs of canonical unit symbols either recovered the same base quantity or rejected incompatible dimensions. A separate sample of 1,000 prompts varied multilingual history, evidence length, output limits and thinking allowances at 4,096 and 8,192 tokens. The conservative counter kept the full current message and required passage in 919 cases and reported 81 overflows. These checks used no model tokenizer.
+
+The v0.2.1 comparison point is `8da7a70c61212faf25e6f30de1859417ca14ebd5`. For a live comparison, use the same built server and local GGUF with `tools/benchmark.py --source PATH --gguf MODEL --repeat 3` on each prepared version. This shared simple-prompt harness uses an 8,192-token context. Remeasure generation rate, first visible time, total time, calls and memory. Check a greeting, Turkish calculation, cited answer and Stop in the desktop. Live template behavior, comparative latency and physical KDE results remain unmeasured for 0.3.0. The tables below describe earlier releases.
+
+### Collection limit and refresh in 0.3.0
+
+A temporary memory-backed filesystem held 501 small synthetic Markdown worksheets with one exercise and one unique marker each. The production parser workers indexed 500 files and reported one collection-limit skip in 52.84 seconds. A refresh with no changes took 0.41 seconds. After editing one worksheet, its previous hit and citation were unavailable before refresh. The next refresh took 0.51 seconds and reindexed just that worksheet, retaining the other 499.
+
+After reopening the index, 15 lookups for the new marker gave median times of 5.4 ms with FTS5 and 7.5 ms with the lexical scan. Both found the same worksheet. Removing the collection left no matching FTS entry or passage. These checks include permission and freshness checks on small local files. Large PDFs, compressed documents and real storage can have very different costs.
+
 ## Desktop shutdown and rendering in 0.2.1
 
 On Debian 13 with an Intel Core i5-1135G7, Python 3.13.5 and PySide6 6.11.1, the idle exit regression against 0.2.0 (`4d5e572`) hit its external 12-second timeout. With the final worker changes (`39d6a0a`), all 20 consecutive offscreen child processes exited with code zero. Each used a fresh profile, synthetic services, the real Qt event loop and the Home **Exit** button. The child verified cleanup and the parent waited for process exit. Time starts at the click, after startup and scheduler idle.
@@ -101,13 +163,17 @@ Open **Settings → Performance diagnostics**. Measurements stay in memory and e
 
 ## How scheduling and budgeting work
 
-One foreground turn or one background task owns inference. A new turn interrupts a running helper by closing its loopback transport. SQLite work flags preserve unfinished jobs for later. The managed server runs a single slot with a 128 MiB prompt-cache budget. Greetings skip extraction and descriptive titles. Explicit file commands run directly. Likely natural-language filesystem requests can add one foreground routing call.
+One foreground turn or one background task owns inference. A new turn interrupts a running helper by closing its loopback transport. SQLite work flags preserve unfinished jobs for later. The managed desktop server runs a single slot with a 128 MiB prompt-cache budget. Greetings skip extraction and descriptive titles. Explicit file commands run directly. Likely natural-language filesystem requests can add one foreground routing call in Auto or Deep.
+
+The main answer path probes `/apply-template` with fixed synthetic messages and both values of `enable_thinking`. Only a relevant difference in reasoning tags enables template controls. A refused or inconclusive probe leaves the ordinary request compatible with server defaults. For harder Auto turns and explicit Deep, Lynx requests 256 or 512 thinking tokens respectively only if `/props` advertises a separate integer budget. An advertised field does not prove enforcement. With insufficient space it drops the extra allowance first. The application never replaces the user response limit with a small thinking cap. If a server combines reasoning and output, only the turn and context limits can be relied upon. At 13 tokens/s, 256 extra tokens alone would take about 20 seconds. This is an estimate.
 
 Lynx renders the chat template and tokenizes it locally when the server supports `/apply-template` and `/tokenize`. Otherwise it estimates one token per UTF-8 byte plus role and template overhead. Automatic output reservation is a quarter of the window, capped at 2,048 tokens. The desktop allows generation to use the remaining free space. An explicit maximum reserves that many tokens.
 
-The system prompt, current message, selected attachments and requested tool results must fit intact. Ranked facts and recent complete exchanges are fitted next. Older history may be dropped or represented by a stored summary. A very large memory can be skipped to retain smaller useful evidence. Overflow is shown to the user, with the draft and attachments preserved.
+The system prompt, current message, full-text attachments and explicit tool results must fit intact. Passage search instead chooses short excerpts within the measured budget. Ranked facts and recent complete exchanges are fitted next. Older history may be dropped or represented by a stored summary. A very large memory can be skipped to retain smaller useful evidence. Overflow is shown to the user, with the draft and attachments preserved.
 
 ## Offline archive benchmark
+
+`.venv/bin/python tools/benchmark_memory.py` also passed the 0.3.0 development check. Medians for nine synthetic trials were 0.713 ms for indexed Turkish recall, 0.740 ms for specific sidebar search and 16.243 ms for correcting a saved name. These are observations on the isolated development host. No paired baseline was run there.
 
 `tools/benchmark_memory.py` builds a disposable profile with 2,002 synthetic facts, 5,001 messages and 501 conversations. It measures nine operations per case after setup with the same FTS5-enabled SQLite build. This comparison isolates the correction and text-processing changes **within 0.2.0 development**. It uses no language or embedding model.
 

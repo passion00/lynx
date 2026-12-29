@@ -1,0 +1,190 @@
+"""Value objects shared by foreground inference, the desktop and the evaluator."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
+from uuid import uuid4
+
+from lynx_core.model_http import Cancellation
+from lynx_core.settings import LynxSettings
+
+
+def identifier() -> str:
+    return uuid4().hex
+
+
+class Mode(StrEnum):
+    INSTANT = "instant"
+    AUTO = "auto"
+    DEEP = "deep"
+
+
+class Verification(StrEnum):
+    UNCHECKED = "unchecked"
+    VERIFIED = "verified"
+    CONTRADICTED = "contradicted"
+    INCONCLUSIVE = "inconclusive"
+
+
+class FailureKind(StrEnum):
+    CANCELLED = "cancelled"
+    TIMEOUT = "timeout"
+    WORKER = "worker"
+    LIMIT = "limit"
+    INVALID = "invalid"
+    DOMAIN = "domain"
+    UNSUPPORTED = "unsupported"
+    AMBIGUOUS = "ambiguous"
+    MISSING = "missing"
+    DENIED = "denied"
+    STALE = "stale"
+    PLAN = "plan"
+    CONTEXT = "context"
+    MODEL = "model"
+
+
+class TurnFailure(Exception):
+    """Safe to show to a user. Never include raw exceptions, private text or paths."""
+
+    def __init__(self, kind: FailureKind, message: str):
+        super().__init__(message)
+        self.kind = kind
+
+
+class Tool(StrEnum):
+    SEARCH = "search"
+    READ = "read"
+    CALCULATOR = "calculator"
+    SYMBOLIC = "symbolic"
+    VERIFY = "verify"
+    FILE = "file"
+    WIKIPEDIA = "wikipedia"
+
+
+@dataclass(frozen=True)
+class ExerciseChoice:
+    """One follow-up can select a returned basename, never a path or saved passage."""
+    collection_id: str
+    number: str
+    filenames: tuple[str, ...] = field(repr=False)
+    question: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class TurnRequest:
+    prompt: str = field(repr=False)
+    settings: LynxSettings = field(repr=False)
+    conversation_id: int
+    message_id: int | None
+    cancel: Cancellation = field(default_factory=Cancellation, repr=False)
+    attachments: tuple[str, ...] = field(default=(), repr=False)
+    collection_id: str | None = None
+    search_attachments: bool = False
+    turn_id: str = field(default_factory=identifier)
+    choice: ExerciseChoice | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        snapshot = replace(self.settings)
+        snapshot.normalize()
+        object.__setattr__(self, "settings", snapshot)
+        object.__setattr__(self, "attachments", tuple(self.attachments))
+        if self.choice and (
+            self.attachments or self.collection_id != self.choice.collection_id
+            or self.prompt.strip() not in self.choice.filenames
+        ):
+            object.__setattr__(self, "choice", None)
+
+    @property
+    def question(self) -> str:
+        return self.choice.question if self.choice else self.prompt
+
+
+@dataclass(frozen=True)
+class ModeDecision:
+    selected: Mode
+    effective: Mode
+    explanation: str
+    thinking_allowance: int = 0
+
+
+@dataclass(frozen=True)
+class Operation:
+    tool: Tool
+    argument: str = field(default="", repr=False)
+    source_id: str | None = None
+    result_id: str = field(default_factory=identifier)
+
+
+@dataclass(frozen=True)
+class TemporarySource:
+    """Reopen one explicitly attached document in this session only."""
+
+    path: str = field(repr=False)
+    stamp: str
+    digest: str
+    position: int
+
+
+@dataclass(frozen=True)
+class Citation:
+    """A reference to one indexed revision. The cache alone knows the path."""
+
+    turn_id: str
+    collection_id: str
+    revision: str
+    passage_id: int
+    label: str = field(repr=False)
+    handle: str = field(default_factory=identifier)
+    attachment: TemporarySource | None = field(default=None, repr=False)
+    filename: str = field(default="", repr=False)
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    turn_id: str
+    result_id: str
+    tool: Tool
+    detail: str = field(repr=False)
+    verification: Verification = Verification.UNCHECKED
+    failure: FailureKind | None = None
+    citations: tuple[Citation, ...] = ()
+
+    @property
+    def success(self) -> bool:
+        return self.failure is None
+
+
+@dataclass(frozen=True)
+class TurnReport:
+    turn_id: str
+    decision: ModeDecision
+    results: tuple[ToolResult, ...] = ()
+    template_status: str = ""
+    clarification: bool = False
+    choice: ExerciseChoice | None = field(default=None, repr=False)
+
+    @property
+    def citations(self) -> tuple[Citation, ...]:
+        return tuple(
+            citation
+            for result in self.results
+            if result.turn_id == self.turn_id and result.success
+            for citation in result.citations
+            if citation.turn_id == self.turn_id
+        )
+
+    @property
+    def successful_tools(self) -> frozenset[Tool]:
+        return frozenset(
+            r.tool for r in self.results if r.turn_id == self.turn_id and r.success
+        )
+
+    def lookup(self, handle: str) -> Citation | None:
+        return next((c for c in self.citations if c.handle == handle), None)
+
+
+@dataclass(frozen=True)
+class TurnOutput:
+    answer: str = field(repr=False)
+    report: TurnReport

@@ -11,7 +11,7 @@ from typing import Any
 from lynx_core.database import LynxDatabase
 from lynx_core.model_http import Cancelled, check_cancelled
 from lynx_core.model_response import complete_chat
-from lynx_core.settings import load_settings
+from lynx_core.settings import LynxSettings, load_settings
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,10 +56,12 @@ NO_FACTS
 """.strip()
 
 
-def _call_fact_model(user_message: str, max_tokens: int | None = None) -> str:
+def _call_fact_model(
+    user_message: str, max_tokens: int | None = None, *, settings: LynxSettings | None = None
+) -> str:
     """Ask the local model to extract durable facts from one user message."""
 
-    settings = load_settings()
+    settings = settings or load_settings()
     token_limit = max_tokens if max_tokens is not None else settings.fact_extractor_max_tokens
 
     payload = {
@@ -278,7 +280,7 @@ def parse_fact_items(model_output: str) -> list[dict[str, str]]:
 
 
 def extract_fact_items_from_user_message(
-    user_message: str, *, strict: bool = False
+    user_message: str, *, strict: bool = False, settings: LynxSettings | None = None
 ) -> list[dict[str, str]]:
     """Return durable facts extracted from the latest user message."""
 
@@ -286,7 +288,7 @@ def extract_fact_items_from_user_message(
         return []
 
     try:
-        output = _call_fact_model(user_message=user_message)
+        output = _call_fact_model(user_message=user_message, settings=settings)
         return parse_fact_items(output)[:8]
     except Cancelled:
         raise
@@ -310,6 +312,7 @@ def extract_and_store_facts(
     source_message_id: int | None = None,
     *,
     strict: bool = False,
+    settings: LynxSettings | None = None,
 ) -> list[str]:
     """
     Extract durable facts from a user message and save them.
@@ -318,7 +321,7 @@ def extract_and_store_facts(
     database save errors and logs them instead of crashing Lynx.
     """
 
-    items = extract_fact_items_from_user_message(user_message, strict=strict)
+    items = extract_fact_items_from_user_message(user_message, strict=strict, settings=settings)
     saved_facts: list[str] = []
 
     for item in items:

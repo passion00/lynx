@@ -42,11 +42,9 @@ def find_installed_voice_models(
         if identity in seen:
             return
         seen.add(identity)
-        try:
-            relative = path.relative_to(Path.home())
-            models.append(str(Path("~") / relative))
-        except ValueError:
-            models.append(str(path))
+        # Use the resolved path only for identity. Keep the configured
+        # spelling (including ~) and the paths returned by directory discovery.
+        models.append(str(model))
 
     if configured_model:
         add_model(configured_model)
