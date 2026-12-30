@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Callable
 
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
-    QComboBox,
-    QDialog,
     QDialogButtonBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QTableWidget,
@@ -25,20 +21,22 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from lynx_core.panels import Choice, Panel, Prompt, present
+from lynx_core.profile_storage import DB_ERRORS
 from lynx_core.database import LynxDatabase
 from lynx_core.memory_text import fold
 
 CATEGORIES = ["general", "identity", "family", "preference", "project", "technical_context"]
 
 
-class FactEditor(QDialog):
+class FactEditor(Panel):
     def __init__(self, row: dict | None = None, parent: QWidget | None = None):
         super().__init__(parent)
         if parent:
             self.setFont(parent.font())
         self.setWindowTitle("Edit memory" if row else "Add memory")
         self.resize(460, 220)
-        self.category = QComboBox()
+        self.category = Choice()
         self.category.setEditable(True)
         self.category.addItems(CATEGORIES)
         self.category.setCurrentText((row or {}).get("category") or "general")
@@ -54,7 +52,7 @@ class FactEditor(QDialog):
         layout.addRow("Category", self.category)
         layout.addRow("Memory", self.text)
         layout.addRow(buttons)
-        self.text.setFocus()
+        self.initial_focus = self.text
 
     def accept(self) -> None:
         if not self.text.toPlainText().strip():
@@ -63,7 +61,7 @@ class FactEditor(QDialog):
         super().accept()
 
 
-class MemoryManager(QDialog):
+class MemoryManager(Panel):
     def __init__(self, db: LynxDatabase, parent: QWidget | None = None):
         super().__init__(parent)
         if parent:
@@ -78,9 +76,10 @@ class MemoryManager(QDialog):
         self.visible: list[dict] = []
         self.stats = QLabel()
         self.search = QLineEdit()
+        self.initial_focus = self.search
         self.search.setPlaceholderText("Search remembered facts")
         self.search.setClearButtonEnabled(True)
-        self.category = QComboBox()
+        self.category = Choice()
         self.conflicts = QCheckBox("Conflicts only")
         self.conflicts.setToolTip("Review competing values, including superseded facts.")
         filters = QHBoxLayout()
@@ -224,8 +223,8 @@ class MemoryManager(QDialog):
         try:
             update()
             self.refresh()
-        except (sqlite3.Error, ValueError):
-            QMessageBox.warning(self, "Memory Manager", "Could not update this memory.")
+        except (*DB_ERRORS, ValueError):
+            self.detail.setPlainText("Could not update this memory.")
 
     def add(self) -> None:
         self._editor(None)
@@ -236,7 +235,8 @@ class MemoryManager(QDialog):
 
     def _editor(self, row: dict | None) -> None:
         dialog = FactEditor(row, self)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+
+        def save() -> None:
             text = dialog.text.toPlainText()
             category = dialog.category.currentText().strip() or "general"
             if row:
@@ -246,29 +246,24 @@ class MemoryManager(QDialog):
                 self.category.setCurrentIndex(0)
                 self.conflicts.setChecked(False)
                 self._change(lambda: self.db.save_fact(text, category))
-        dialog.deleteLater()
+
+        present(self, dialog, save)
 
     def toggle(self) -> None:
         if row := self.selected():
             self._change(lambda: self.db.set_fact_active(row["id"], not row["is_active"]))
 
     def forget(self) -> None:
-        row = self.selected()
-        if (
-            row
-            and QMessageBox.question(
-                self,
+        if row := self.selected():
+            prompt = Prompt(
                 "Forget memory?",
                 "Permanently delete this memory and its cached embedding? Lynx will disable "
                 "matching duplicate facts and keep other saved facts available. "
                 "To prevent paraphrases from bringing it back, Lynx will exclude all existing chat text "
                 "and summaries from automatic context, including this chat. You can still read and search them.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                "Forget",
             )
-            == QMessageBox.StandardButton.Yes
-        ):
-            self._change(lambda: self.db.forget_fact(row["id"]))
+            present(self, prompt, lambda: self._change(lambda: self.db.forget_fact(row["id"])))
 
     def open_source(self) -> None:
         row = self.selected()

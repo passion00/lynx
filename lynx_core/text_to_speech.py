@@ -7,7 +7,7 @@ import queue
 import re
 import shutil
 import subprocess
-import tempfile
+import os
 import threading
 import wave
 from collections.abc import Callable
@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Protocol
 
 from lynx_core.paths import DATA_DIR
+from lynx_core.permission_manager import get_permission_manager
+from lynx_core.profile_storage import active_session, session_worker
+from lynx_core.session_process import start_child
 from lynx_core.text_normalization import normalize_display_text
 
 
@@ -37,8 +40,11 @@ def find_installed_voice_models(
     seen: set[Path] = set()
 
     def add_model(model: str | Path) -> None:
-        path = Path(model).expanduser()
-        identity = path.resolve(strict=False)
+        try:
+            path = Path(model).expanduser()
+            identity = path.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError):
+            return
         if identity in seen:
             return
         seen.add(identity)
@@ -50,7 +56,7 @@ def find_installed_voice_models(
         add_model(configured_model)
 
     directory = Path(voice_directory).expanduser()
-    if directory.is_dir():
+    if (not active_session() or get_permission_manager().permits_asset(directory, "voices")) and directory.is_dir():
         for model_path in sorted(directory.glob("*.onnx")):
             if Path(str(model_path) + ".json").is_file():
                 add_model(model_path)
@@ -123,17 +129,27 @@ class PiperSynthesizer:
     """Thin adapter around the current OHF Piper Python package."""
 
     def __init__(self, voice_model_path: str | Path):
-        self.voice_model_path = Path(voice_model_path).expanduser()
+        try:
+            self.voice_model_path = Path(voice_model_path).expanduser()
+        except RuntimeError:
+            self.voice_model_path = Path()
         self.voice_config_path = Path(str(self.voice_model_path) + ".json")
         self._voice = None
 
     def availability_error(self) -> str | None:
         if importlib.util.find_spec("piper") is None:
             return "piper-tts is not installed in the Lynx virtual environment"
+        if active_session():
+            manager = get_permission_manager()
+            if self.voice_model_path.suffix.lower() != ".onnx" or not all(
+                manager.permits_asset(path, "voices")
+                for path in (self.voice_model_path, self.voice_config_path)
+            ):
+                return "Choose a shared ONNX voice outside private profile storage."
         if not self.voice_model_path.is_file():
-            return f"Piper voice model not found: {self.voice_model_path}"
+            return "Piper voice model not found."
         if not self.voice_config_path.is_file():
-            return f"Piper voice configuration not found: {self.voice_config_path}"
+            return "Piper voice configuration not found."
         return None
 
     def initialize(self) -> None:
@@ -207,11 +223,9 @@ class SubprocessAudioPlayer:
         error = self.availability_error()
         if error:
             raise RuntimeError(error)
-        process = subprocess.Popen(
+        process = start_child(
             [self.player_path, str(audio_path)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
+            pass_fds=(int(audio_path.name),) if audio_path.parent == Path("/proc/self/fd") else (),
         )
         with self._lock:
             self._process = process
@@ -229,10 +243,8 @@ class SubprocessAudioPlayer:
                     process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
                     pass
-            _, stderr = process.communicate()
             if process.returncode:
-                detail = (stderr or "").strip()
-                raise RuntimeError(detail or f"audio player exited with status {process.returncode}")
+                raise RuntimeError("The audio player could not play this reply.")
         finally:
             with self._lock:
                 if self._process is process:
@@ -265,6 +277,7 @@ class TextToSpeechService:
         audio_player: AudioPlayer | None = None,
         error_callback: Callable[[str], None] | None = None,
     ):
+        self.session = active_session()
         self.volume = volume
         self.length_scale = length_scale
         self.max_speech_chars = max_speech_chars
@@ -349,6 +362,7 @@ class TextToSpeechService:
         with self._lock:
             return self._shutdown or generation != self._generation
 
+    @session_worker
     def _run(self) -> None:
         try:
             self._process_queue()
@@ -360,16 +374,14 @@ class TextToSpeechService:
             request = self._queue.get()
             if request is None:
                 return
-            audio_path: Path | None = None
+            descriptor = None
             try:
                 if self._is_cancelled(request.generation):
                     continue
-                with tempfile.NamedTemporaryFile(
-                    prefix="lynx-tts-",
-                    suffix=".wav",
-                    delete=False,
-                ) as temporary_audio:
-                    audio_path = Path(temporary_audio.name)
+                # Only the chosen player inherits this anonymous file. Even
+                # forced termination cannot leave a WAV on the filesystem.
+                descriptor = os.memfd_create("lynx-audio", os.MFD_CLOEXEC)
+                audio_path = Path("/proc/self/fd") / str(descriptor)
                 cancelled = partial(self._is_cancelled, request.generation)
                 synthesize = self.synthesizer.synthesize
                 if isinstance(self.synthesizer, PiperSynthesizer):
@@ -382,12 +394,12 @@ class TextToSpeechService:
                 )
                 if not cancelled():
                     self.audio_player.play(audio_path, cancelled)
-            except Exception as error:
+            except Exception:
                 if not self._is_cancelled(request.generation):
-                    self._report_error(str(error))
+                    self._report_error("Check the selected voice and audio player.")
             finally:
-                if audio_path is not None:
-                    audio_path.unlink(missing_ok=True)
+                if descriptor is not None:
+                    os.close(descriptor)
 
     def _report_error(self, message: str) -> None:
         if self.error_callback is not None:

@@ -1,5 +1,9 @@
 import atexit
+import getpass
+import os
 import sys
+import warnings
+from contextlib import closing
 
 from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
@@ -13,11 +17,13 @@ from lynx_core.model_server import (
     stop_llama_server,
 )
 from lynx_core.semantic_memory import LocalEmbeddings
+from lynx_core.profile_storage import ProfileError, ProfileSession, protect_process
+from lynx_core.profiles import ProfileStore
+from lynx_core.turn import SYSTEM_PROMPT
 from lynx_core.settings import load_settings
 
 # ===== Lynx configuration =====
 
-SYSTEM_PROMPT = "You are Lynx, a local AI assistant. Answer clearly, directly, and helpfully."
 
 SUMMARY_RETRIEVAL_LIMIT = 30
 SHUTDOWN_SUMMARY_MAX_TOKENS = 250
@@ -64,12 +70,75 @@ def build_messages_for_model(
     ).messages
 
 
+def _password(prompt: str) -> str:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt)
+        except (getpass.GetPassWarning, EOFError):
+            raise ProfileError("A private terminal is required for password entry.") from None
+
+
+def select_profile(store: ProfileStore) -> ProfileSession | None:
+    """Resolve only catalog names until a profile has been explicitly unlocked."""
+    while True:
+        profiles = store.list_profiles()
+        for index, profile in enumerate(profiles, 1):
+            print(f"{index}. {profile.name}" + ("  [locked]" if profile.protected else ""))
+        if store.damaged:
+            print("Some profiles have damaged metadata. Restore from a verified backup.")
+        if store.has_legacy():
+            print("Legacy data found. Use the desktop to adopt it before creating a new profile.")
+        choice = read_user_input("Profile number, [c]reate, [g]uest or [q]uit: ").casefold()
+        try:
+            if choice in {"q", "quit", "kill"}:
+                return None
+            if choice == "g":
+                return store.guest()
+            if choice == "c":
+                if store.has_legacy():
+                    print("Use the desktop to adopt or keep legacy data separately.")
+                    continue
+                name = read_user_input("Name: ")
+                print("An empty password allows anyone to reopen this profile. "
+                      "Losing a password permanently loses access. There is no reset or recovery.")
+                password = _password("Optional password: ")
+                if password and _password("Confirm password: ") != password:
+                    raise ProfileError("Passwords do not match.")
+                profile = store.create(name, password)
+                return store.unlock(profile.identifier, password)
+            if choice.isdecimal() and len(choice) <= 6 and 1 <= int(choice) <= len(profiles):
+                profile = profiles[int(choice) - 1]
+                return store.unlock(profile.identifier, _password("Password: ") if profile.protected else "")
+            print("Select a listed profile or action.")
+        except ProfileError as error:
+            print(error)
+
+
 def main() -> None:
     if "--version" in sys.argv[1:]:
         print(f"Lynx {__version__}")
         return
+    protect_process()
     atexit.register(stop_llama_server)
+    store = ProfileStore()
+    try:
+        while session := select_profile(store):
+            with closing(session), session.bound():
+                try:
+                    if not run_chat():
+                        break
+                finally:
+                    stop_llama_server()
+    except (KeyboardInterrupt, EOFError):
+        print("Lynx stopped.")
+    except ProfileError as error:
+        print(error)
+    except Exception as error:
+        print(f"Lynx stopped ({type(error).__name__}). Check local settings and storage.")
 
+
+def run_chat() -> bool:
     db = None
     conversation_id = None
 
@@ -89,13 +158,19 @@ def main() -> None:
         conversation_id = db.start_conversation(title="Lynx chat")
 
         print(f"\nLynx {__version__} controller started.")
-        print('Type "kill" to exit.')
+        print('Type "kill" to exit or "lock" to return to profiles.')
         print('Type "clear" to clear active memory.')
         print('Type "status" to show active memory status.')
 
         while True:
             user_input = read_user_input()
             command = user_input.lower()
+
+            if command in {"lock", "switch", "logout"}:
+                if sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
+                    # Clear this screen immediately. Scrollback belongs to the terminal.
+                    print("\x1b[2J\x1b[H", end="", flush=True)
+                return True
 
             if command == "kill":
                 print("Summarizing current conversation before shutdown...")
@@ -121,7 +196,7 @@ def main() -> None:
                     print(f"\nWarning: Could not summarize conversation ({type(error).__name__})")
 
                 print("Lynx controller stopped.")
-                break
+                return False
 
             if command == "clear":
                 memory.clear()
@@ -134,7 +209,6 @@ def main() -> None:
                     f"Shutdown summary transcript contains {len(session_messages_for_summary)} messages."
                 )
                 print(f"Current conversation ID: {conversation_id}")
-                print(f"Database path: {db.db_path}")
                 continue
 
             if not user_input:
@@ -184,9 +258,12 @@ def main() -> None:
                 print(f"\nError ({type(error).__name__})")
 
     finally:
-        if db is not None and conversation_id is not None:
-            db.end_conversation(conversation_id)
-            db.close()
+        if db is not None:
+            try:
+                if conversation_id is not None:
+                    db.end_conversation(conversation_id)
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

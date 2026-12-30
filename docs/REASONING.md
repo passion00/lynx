@@ -18,6 +18,33 @@ If two worksheets in the same collection have the same exercise number, reply wi
 
 Use one numbered heading per exercise. Put the equation, candidate and optional initial condition on separate lines or separate them with semicolons. Supply a missing candidate in the question, for example “Check x = 2 for exercise 3 in Algebra.md”. You can also ask “Check exercise 3 in Worksheet.md with y(0) = 3”. If the worksheet specifies a different initial value, Lynx asks which to use. Long exercises split across passages may need a shorter excerpt. Equations embedded in images and layout-dependent PDF notation may need transcription.
 
+## Calculate from labeled records
+
+Use a separate labeled line for each measurement. Add the file or folder to **Sources**, then choose **Use selection**. The table uses a fresh collection for each group of rows.
+
+| Rows, one per line | Request | Result |
+| --- | --- | --- |
+| `Walking distance: 16 km`, `Driving distance: 3 km` | In my notes, what is the total walking distance? | 16 km. Asking for driving gives 3 km. Asking for all distance gives 19 km. |
+| `Monday: 12 km`, `Tuesday: 4 km`, `Wednesday: 9 km` | In my notes, calculate total distance Monday through Wednesday. | 25 km. Asking for Monday and Wednesday alone gives 21 km. |
+| `Monday distance: 12 km`, `Tuesday distance: 4 km` | In my notes, find the total distance in meters, then add 2 m. | Sum 16 km, convert to 16,000 m, add 2 m to get 16,002 m. |
+| `Monday: 12 km`, `Tuesday: 4 km` | In my notes, subtract Tuesday from Monday, then halve the result. | 4 km. Reversing the subtraction changes the sign. |
+| `Pazartesi: 8 km`, `Salı: 6 km`, `Çarşamba: 2 km` | Notlarımda Pazartesi’den Çarşamba’ya kadar toplam mesafeyi hesapla. | 16 km, including Tuesday. |
+| `Sürüş mesafesi: 18 km`, `Yürüyüş mesafesi: 7 km` | Notlarımda toplam yürüyüş mesafesi nedir? | 7 km |
+| `Monday duration: 2 hours`, `Tuesday duration: 4 hours` | In my notes, what is the average distance for Monday and Tuesday? | A request for distance data, without a verified numerical answer. |
+| No collection | Calculate (12-4)/2. | 4. Actions lists the three inputs and subtraction followed by division. |
+
+![Actions showing the selected rows, conversion, addition and separate answer check](images/actions.png)
+
+For a supported aggregate, Lynx identifies the requested quantity, activity, record names, ordered weekday list and units before ranking passages. A simple inclusive range expands to every weekday in that range. A named list selects only its members. A subtraction follows the requested roles even across separate files. With compatible recorded units, a sum, arithmetic mean or signed difference can include a conversion and one complete final instruction. Use “then” or “sonra” with an explicit amount in the result unit, or a dimensionless scale such as “halve the result”. More steps, a range crossing the week boundary, inconsistent units, repeated days or missing measurements can require clarification. Distinct walking entries can contribute to one total. Keep obsolete rows and mixed activities separate.
+
+For these requests, search, reading, calculation and verification fit in four local actions without a planner or answer generation. At verification Lynx rechecks the evidence, binds it to the original question again, and compares the displayed expression, unit and value against the requested calculation. An independent exact calculation in standard units checks the value and any displayed approximation. A changed source or record set can revoke the calculation and its citations. The support is a bounded grammar for labeled data, up to 16 values in three matching passages. Arbitrary prose, inferred dates and spreadsheets are outside that grammar.
+
+Keep one quantity per labeled line. “Monday walking distance” and “Monday driving distance” can contribute to the same day's sum. Two “Monday distance” entries or a total alongside component records can double-count a measurement, so Lynx asks which rows to use. Specify “number only” if you want a bare value. “Walking distance only” filters the activity and keeps the unit.
+
+For distance totals, a label such as `Walking: 3 km` can accompany `Driving distance: 5 km`. Missing, approximate or conflicting measurements can stop a calculation. Use plain digits for whole numbers and a decimal point or decimal comma for fractions. In a record or final operation, `1,500` can mean either one and a half or fifteen hundred. Use `1.5` or `1500` to disambiguate.
+
+Worksheet equations support a solve or substitution with a consistent variable. “Return only the value of x” and “Yalnızca x değerini yaz” keep that variable as part of the check. Ask for additional arithmetic on the solution in a separate calculation.
+
 ## Which mode to use
 
 | Mode | What Lynx does |
@@ -26,9 +53,11 @@ Use one numbered heading per exercise. Put the equation, candidate and optional 
 | **Auto** | Uses English and Turkish patterns without a classifier generation. Greetings, ordinary recall and short transformations take the direct path. Checks, comparisons, proofs and multi-step calculations can select Deep. |
 | **Deep** | Asks for decomposition, relevant assumptions, a possible disproof and remaining uncertainty. The result still depends on the model and evidence. |
 
-Set the persistent default in **Settings → Model settings → Model**. Change the Chat selector to override it for the session. Mode and inputs are captured on Send. Hover over **Actions** or open it to see the decision and any server fallback. A greeting uses one answer generation. A supported calculation can return the local result directly. A model explanation alone never marks a claim verified.
+Set the persistent default in **Settings → Model & reasoning**. Change the Chat selector to override it for the session. Mode and inputs are captured on Send. Hover over **Actions** or open it to see the decision and any server fallback. A greeting uses one answer generation. A supported calculation can return the local result directly. A model explanation alone never marks a claim verified.
 
 ### Reading the checks
+
+The first line of **Actions** gives the answer status. **Search · Complete** and **Calculator · Evaluated** describe intermediate steps.
 
 - **Verified** means that the displayed check succeeded. A verified read confirms the source revision and passage. The document can still contain errors. Look at the calculator, symbolic or verification step for the result of a calculation. A read can succeed even when the next step needs clarification.
 - **Contradicted** means the tested claim failed. A wrong ODE candidate stays contradicted even if a separate correction passes.
@@ -88,9 +117,9 @@ The planner is limited to 192 generated tokens and 45 seconds within a 180-secon
 | DOCX | Paragraph order includes table cells. Up to 512 ZIP entries, 32 MiB expanded, a 200× per-entry ratio and 8 MiB of main XML. The parser limits depth to 64, element count to 100,000 and attributes per element to 128. It rejects macros and DTDs, disables entities and external references, and never unpacks to disk. |
 | Search | Up to 4,000 passages per document, each up to 960 characters. Bilingual lexical ranking uses FTS5 when available. Up to three matching passages enter a turn. Excerpts shorten to fit a maximum of about 800 tokens at 4K. |
 
-Freshness checks cover permission, containment, file identity, metadata and content digest. Hidden paths, credentials, links, private Lynx storage, virtual environments and special files are excluded. The name checks apply to every component below the home directory, including parents of the selection. For external locations they start at the filesystem root. Refresh after edits. A changed source can invalidate an answer while the model is working. A citation opens only through the issuing turn. Consult the [desktop guide](COLD_SIGNAL.md#project-sources) for removal, expiration and plaintext storage.
+Freshness checks cover permission, containment, file identity, metadata and content digest. Hidden paths, credentials, links, private Lynx storage, virtual environments and special files are excluded. The name checks apply to every component below the home directory, including parents of the selection. For external locations they start at the filesystem root. Refresh after edits. A changed source can invalidate an answer while the model is working. A citation opens only through the issuing turn. Consult the [desktop guide](COLD_SIGNAL.md#project-sources) for removal, expiration and profile storage.
 
-Search is lexical. Name the document, exercise or quantity. Simple labeled records support selected sums, means, differences, products and rectangular areas. Name each day or label you want to combine. If more than three passages match a calculation, narrow the request. Each named file needs a current match for the requested field. Keep instructions on separate lines from measurements. A missing or repeated named record can also require clarification.
+Search is lexical. Name the document, exercise or quantity. Simple labeled records support selected sums, means, differences, products and rectangular areas. Name each day or label you want to combine. If more than three passages match a calculation, narrow the request. Each named file needs a current match for the requested field. If two folders or attachments contain the same requested filename, choose a smaller collection or attach just the intended source. Keep instructions on separate lines from measurements. A missing or repeated named record can also require clarification.
 
 General note-taking advice stays in conversation even with a collection selected. To request evidence, ask explicitly, for example “Find the average distance per day for Monday and Tuesday in my notes.” For a signed difference, “subtract Tuesday from Monday” and “Pazartesi’den Salı’yı çıkar” both start with Monday. “Difference between Monday and Tuesday” also follows that order.
 

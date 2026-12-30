@@ -19,8 +19,10 @@ def main(task: str) -> None:
     limit(resource.RLIMIT_FSIZE, 0)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from lynx_core.isolated import DOCUMENT_TYPES, MAX_BYTES, MAX_MATH_BYTES
+    from lynx_core.profile_storage import protect_process
     from lynx_core.turn_types import FailureKind, TurnFailure
 
+    protect_process()
     math = task == "math"
     bound = MAX_MATH_BYTES if math else MAX_BYTES
     try:

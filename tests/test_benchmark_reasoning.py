@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from lynx_core.evaluation import (
-    Case, Scenario, Status, fixture_name, parse_case, score_case, summarize, validate_cases,
+    Case, Scenario, Status, fixture_name, load_cases, parse_case, score_case, summarize, validate_cases,
 )
 from lynx_core.evaluation_runner import Observation, observe, record
 from lynx_core.model_http import CHAT_ROUTE
@@ -201,6 +201,19 @@ class FakeEvaluationTests(unittest.TestCase):
         self.assertNotEqual(self.homes[0], self.homes[-1])
         self.assertTrue(all(not Path(path).exists() for path in self.homes))
         self.assertEqual(os.environ.get("LYNX_DATA_DIR"), original_profile)
+
+    def test_tool_exam_runs_required_operations_and_direct_math_without_inference(self) -> None:
+        cases = [case for case in load_cases(cli.EXAM) if case.category == "tools"]
+        self.assertEqual(len(cases), 15)
+        for case in cases:
+            with self.subTest(case=case.id):
+                before = len(self.sent)
+                observation = observe(case.scenario, self.settings)
+                self.assertIsNone(observation.failure)
+                self.assertTrue(case.requires.issubset(observation.successful))
+                if {Tool.CALCULATOR, Tool.SYMBOLIC} & case.requires:
+                    self.assertEqual(len(self.sent), before)
+                    self.assertEqual(record(case, observation)["status"], Status.CORRECT.value)
 
     def test_scored_source_turn_and_unsupported_model_tool_claim(self) -> None:
         scenario = Scenario("Search the selected project for the demo city.",

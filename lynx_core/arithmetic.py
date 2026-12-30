@@ -87,6 +87,25 @@ def _decimal(tree: Node) -> Decimal:
     return a / b
 
 
+def _steps(tree: Node) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Collect operands and operations in evaluation order from the parsed expression."""
+    names = {"+": "add", "-": "subtract", "*": "multiply", "/": "divide", "^": "power",
+             "pos": "positive", "neg": "negate", "!": "factorial", "%": "percent"}
+    inputs = []
+    operations = []
+
+    def visit(node: Node) -> None:
+        if node.number is not None:
+            inputs.append(str(node.number))
+            return
+        for child in node.args:
+            visit(child)
+        operations.append(names[node.op])
+
+    visit(tree)
+    return tuple(inputs), tuple(operations)
+
+
 def basic(payload: dict) -> dict | None:
     text = payload["expression"]
     if payload["kind"] == MathKind.CONVERT:
@@ -109,8 +128,10 @@ def basic(payload: dict) -> dict | None:
     detail = numeric_detail(text, str(value), number, payload.get("unit", ""))
     if len(detail) > MAX_OUTPUT - 80:
         raise limit("Result exceeds the display limit.")
+    inputs, operations = _steps(tree)
     result = MathResult(
         str(value), detail, Verification.VERIFIED if matched else Verification.INCONCLUSIVE,
         "Decimal recomputation agrees." if matched else "Decimal check lost precision.", number,
+        inputs=inputs, operations=operations,
     )
     return asdict(result)

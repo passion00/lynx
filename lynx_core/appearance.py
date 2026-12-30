@@ -10,6 +10,8 @@ from lynx_core.paths import DATA_DIR, PROJECT_ROOT
 
 ASSETS = PROJECT_ROOT / "assets"
 BUNDLED = ASSETS / "cold-signal.png"
+CUSTOM_WALLPAPER = Path("lynx-custom-wallpaper")
+PRIVATE_WALLPAPER = Path("lynx-profile-wallpaper")
 ACCENT = "#36E5F6"
 
 
@@ -57,7 +59,7 @@ class Appearance:
             return max(low, min(high, item)) if type(item) is int else default
 
         wallpaper = text("wallpaper", 4096)
-        if wallpaper != "bundled" and not Path(wallpaper).is_absolute():
+        if wallpaper not in {"bundled", "custom"} and not Path(wallpaper).is_absolute():
             wallpaper = ""
         accent = text("accent")
         return cls(
@@ -75,8 +77,14 @@ class Appearance:
         """An empty preference follows this profile. 'bundled' always uses the asset."""
         if self.wallpaper == "bundled":
             return BUNDLED
+        if self.wallpaper == "custom":
+            return CUSTOM_WALLPAPER
         if self.wallpaper:
             return Path(self.wallpaper)
+        from lynx_core.profile_storage import active_session
+
+        if session := active_session():
+            return PRIVATE_WALLPAPER if session.contains("appearance", "wallpaper.webp") else BUNDLED
         local = DATA_DIR / "appearance" / "wallpaper.webp"
         try:
             if local.resolve().is_relative_to(DATA_DIR) and local.is_file():

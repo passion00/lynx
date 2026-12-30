@@ -5,9 +5,10 @@ from __future__ import annotations
 import heapq
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+from lynx_core.profile_storage import OPERATIONAL_ERRORS
 from lynx_core.memory_text import fold, tokenize
 from lynx_core.model_http import Cancellation, Cancelled
 from lynx_core.turn_types import Citation
@@ -29,6 +30,18 @@ cevap sonuc kontrol et acikla cozumumu coz icin yapilacak kullan
 txt md pdf docx
 """.split())
 _ALIASES = {
+    "distance": ("mesafe mesafesi mesafesini mesafeyi mesafeleri mesafelerini mesafenin mesafesinin "
+                 "mesafem mesafemi mesafemin mesafelerim mesafelerimi mesafemiz mesafemizi distances"),
+    "walking": "yuruyus yurume yaya yurudugum yurudum walked walk walking",
+    "driving": "surus araba arabayla aracla surdugum drove driven drive driving",
+    "running": "kosu kostugum running ran",
+    "cycling": "bisiklet cycling cycled",
+    "duration": "sure suresi suresini sureyi durations",
+    "time": "zaman zamani",
+    "mass": "kutle kutlesi kutlesini",
+    "weight": "agirlik agirligi agirligini",
+    "temperature": "sicaklik sicakligi sicakligini",
+    "length": "uzunluk uzunlugu uzunlugunu",
     "exercise": "exercises problem problems question questions soru soruyu sorusu alistirma alistirmayi",
     "equation": "denklem denklemi denklemini",
     "example": "ornek ornegi",
@@ -70,6 +83,10 @@ class Passage:
 def exercise_number(text: str) -> str:
     found = _EXERCISE.search(fold(text))
     return (found[1] or found[2]) if found else ""
+
+
+def primary_terms(text: str) -> set[str]:
+    return {_VOCABULARY.get(word, word) for word in tokenize(text) if word not in _IGNORED}
 
 
 def terms(text: str) -> set[str]:
@@ -149,10 +166,12 @@ def ranked_rows(
     require_complete: bool = False,
     require_days: frozenset[str] = frozenset(),
     require_labels: frozenset[str] = frozenset(),
+    row_filter: Callable[[str], bool] | None = None,
+    field_terms: frozenset[str] = frozenset(),
 ) -> list[tuple[float, sqlite3.Row]]:
     question = fold(query[:MAX_QUERY])
     number = exercise_number(question)
-    keywords = sorted(record_keywords(question) if require_complete else terms(question))[:MAX_KEYWORDS]
+    keywords = sorted(field_terms or (record_keywords(question) if require_complete else terms(question)))[:MAX_KEYWORDS]
     names = {
         row[0].rsplit("/", 1)[-1]
         for row in connection.execute("SELECT relative FROM documents WHERE collection_id=?",
@@ -188,6 +207,8 @@ def ranked_rows(
                 continue
             if number and exercise_number(row["text"]) != number:
                 continue
+            if row_filter and not any(row_filter(line) for line in row["text"].splitlines()):
+                continue
             indexed = row["terms"].split()
             if require_days and require_days.isdisjoint(indexed):
                 continue
@@ -218,7 +239,7 @@ def ranked_rows(
             limit, candidates(),
             key=lambda hit: (-hit[0], hit[1]["relative"], hit[1]["position"]),
         )
-    except sqlite3.OperationalError:
+    except OPERATIONAL_ERRORS:
         cancel.check()
         raise
     finally:

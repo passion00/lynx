@@ -10,7 +10,6 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase
@@ -18,7 +17,7 @@ from lynx_core.model_http import Cancellation, Cancelled, ModelError
 from lynx_core.model_response import StreamingResponseParser, stream_chat_completion
 from lynx_core.permission_manager import PermissionManager
 from lynx_core.settings import LynxSettings, save_settings
-from lynx_gui import LynxMainWindow
+from lynx_gui import SessionView
 from tests.local_http import server
 
 
@@ -152,9 +151,9 @@ class StreamingGuiTests(unittest.TestCase):
         with (
             patch("lynx_gui.LynxDatabase", return_value=self.db),
             patch("lynx_gui.TextToSpeechService", return_value=self.tts),
-            patch.object(LynxMainWindow, "start_server_in_background"),
+            patch.object(SessionView, "start_server_in_background"),
         ):
-            self.window = LynxMainWindow()
+            self.window = SessionView()
         self.chat = self.window.active_conversation_id
         self.window.on_server_ready()
         self.window.show()
@@ -214,20 +213,11 @@ class StreamingGuiTests(unittest.TestCase):
         window.home.resume.click()
         self.assertEqual(window.active_conversation_id, self.chat)
 
-        def restyle():
-            dialog = self.app.activeModalWidget()
-            try:
-                dialog.accent.setText("#FCB470")
-                dialog.size_slider.setValue(112)
-                dialog.apply.click()
-            finally:
-                if dialog.isVisible():
-                    dialog.reject()
-
-        QTimer.singleShot(0, restyle)
         window.appearance_action.trigger()
-        # The offscreen plugin has no window manager to reactivate the parent.
-        window.activateWindow()
+        dialog = window.pages.current.content
+        dialog.accent.setText("#FCB470")
+        dialog.size_slider.setValue(112)
+        dialog.apply.click()
         self.wait(window.isActiveWindow)
         self.assertEqual(window.settings.appearance.accent, "#FCB470")
         self.assertIs(window.tts_service, self.tts)

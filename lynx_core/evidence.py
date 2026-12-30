@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
 
 from lynx_core.calculation import (
-    MathKind, MathRequest, equation_variable, math_text, parse_calculation, stated_variable,
+    MathKind, MathRequest, MathResult, equation_variable, math_text, numeric_detail, parse_calculation,
+    stated_variable,
 )
 from lynx_core.document_search import (
-    WEEKDAYS, Passage, exercise_number, named_files, record_keywords, record_query, record_terms, terms,
+    WEEKDAYS, Passage, exercise_number, named_files, primary_terms, record_keywords, record_query,
+    record_terms, terms,
 )
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fact_key, fold, tokenize
+from lynx_core.record_selection import (
+    GROUPED_NUMBER, UNCERTAIN, RecordScope, expand_range, record_scope, separate_step,
+)
 from lynx_core.turn_types import FailureKind, TurnFailure
 from lynx_core.units import AREA_UNITS, UNITS, Unit, fold_units
 
@@ -98,7 +104,19 @@ def requested_task(prompt: str) -> str:
     if exercise_number(text) and _MATH.search(text) or re.search(
         r"\b(?:equation|ode|denklem\w*|solution|cozum\w*)\b", text
     ):
+        # A worksheet equation is one bounded solve or substitution. It
+        # cannot supply a verified intermediate answer for further arithmetic.
+        if re.search(
+            r"\b(?:then|after that|sonra|ardindan)\b(?!\s+(?:check|verify|explain|kontrol|acikla)\b)|"
+            r"(?:\b(?:and|ve)\b|[,.?;])\s*(?:add|subtract|multiply|divide|double|halve|round|"
+            r"square|convert|sonuc\w*|ekle|cikar|carp|bol|yuvarla|cevir)\b|"
+            r"\b(?:result|answer|value|solution)\s*(?:plus|minus|times|divided|[+*/-])", text,
+        ):
+            raise _question("Which single equation or substitution should I check before further operations?")
         return "equation"
+    follow = None
+    if _MATH.search(text) or re.search(r"\b(?:minus|add|eksi)\b", text):
+        text, follow = separate_step(text)
     if re.search(
         r"\b(?:result|answer|value) (?:plus|minus|times|divided|multiplied|[+*/-])|"
         r"\bsonuc(?:a|tan|u)\s+[-+]?\d",
@@ -114,11 +132,13 @@ def requested_task(prompt: str) -> str:
             ("sum", r"sum|total|add|toplam\w*"),
         ) if re.search(rf"\b(?:{pattern})\b", text)
     }
+    if follow and not operations.intersection({"sum", "mean", "difference"}):
+        raise _question("Which total, mean or difference should the final operation follow?")
     if len(operations) > 1:
         raise _question("Which single operation should I apply to the records?")
     # A rate can imply a product in a count question. It never changes
     # an explicit operation such as an average per day into multiplication.
-    if operations <= {"sum"} and re.search(r"\b(each|per|her)\b", text) and _MATH.search(text):
+    if not follow and operations <= {"sum"} and re.search(r"\b(each|per|her)\b", text) and _MATH.search(text):
         return "product"
     if operations:
         return operations.pop()
@@ -231,18 +251,32 @@ def record_targets(query: str, task: str) -> frozenset[str]:
     return frozenset()
 
 
+def selection(query: str, task: str) -> RecordScope | None:
+    if task not in {"sum", "mean", "difference", "convert"}:
+        return None
+    if task == "difference" and re.search(r"\bsubtract\b", query) and not re.search(r"\bfrom\b", query):
+        raise _question("Which value should I subtract from which other value?")
+    return record_scope(query, record_targets(query, task))
+
+
 def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[str]:
+    scope = selection(query, task)
     keywords = record_keywords(query)
     labels = record_targets(query, task)
-    days = keywords & WEEKDAYS
+    days = set(scope.days) if scope else keywords & WEEKDAYS
     contributed = set()
     lines = []
     requested: set[tuple[str, str]] = set()
     matched: list[tuple[str, str]] = []
+    dated: dict[str, list[set[str]]] = {}
+    subtotals = False
     for passage in passages:
         for row in passage.text.splitlines():
             line = fold_units(row).replace("−", "-")
-            if not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
+            if scope:
+                if not scope.matches(row):
+                    continue
+            elif not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
                 continue
             # A named row such as "Panel B" cannot answer a request for "Panel A".
             label = re.match(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|]", line.strip())
@@ -259,21 +293,50 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 continue
             if _INSTRUCTION.search(line):
                 raise _question("Which record gives the measurement separately from the instructions?")
-            lines.append(line)
+            if scope and (len(_NUMBER.findall(_ROW_NUMBER.sub("", line.strip()))) != 1
+                          or re.search(r"\b(?:pending|missing|unavailable|eksik|yok)\b", line)):
+                raise _question("Which single measurement belongs to each record?")
+            if scope:
+                if UNCERTAIN.search(line):
+                    raise _question("Which current, confirmed measurements should I use?")
+                if GROUPED_NUMBER.search(line):
+                    raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
+                prefix = scope.prefix(row)
+                if re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", fold(prefix)):
+                    raise _question("Which separate measurement belongs to each requested label?")
+                if re.search(r"\b(?:total|subtotal|toplam\w*)\b", fold(prefix)):
+                    subtotals = True
+                key = primary_terms(prefix)
+                if row_days := key & WEEKDAYS:
+                    # "Monday" and "Monday distance" can describe the very
+                    # same measurement. Walking and driving are distinct.
+                    fields = key - WEEKDAYS - {scope.quantity}
+                    other = dated.setdefault(next(iter(row_days)), [])
+                    if len(row_days) != 1 or any(fields <= old or old <= fields for old in other):
+                        raise _question("Which single current measurement belongs to each day and field?")
+                    other.append(fields)
+            lines.append(row.strip())
             contributed.add(passage.citation.filename)
+    if subtotals and len(lines) > 1:
+        raise _question("Which individual records should I use without double-counting a total?")
     if named - contributed:
         raise _question("Which labeled value should I use from each named file?")
     if set(matched) != requested or len(matched) != len(requested):
         raise _question("Which passage gives one record for every requested label?")
     if labels:
         found = [name for row in lines for name in record_terms(row) & labels]
-        if set(found) != labels or len(found) != len(labels):
+        if set(found) != labels or len(found) != len(labels) or len(lines) != len(labels):
             raise _question("Which passage gives one record for every requested label?")
     if days:
         found = [day for row in lines for day in terms(row) & days]
-        if (set(found) != days or len(found) != len(days)
+        if (set(found) != days or len(found) != len(lines)
+                or task != "sum" and len(lines) != len(days)
                 or any(len(_NUMBER.findall(row)) != 1 for row in lines)):
+            if scope and scope.quantity:
+                raise scope.missing()
             raise _question("Which passage gives one value for each requested day?")
+        if scope:
+            lines.sort(key=lambda row: next(i for i, day in enumerate(scope.days) if day in terms(row)))
     return lines
 
 
@@ -289,6 +352,7 @@ def _subtraction(prompt: str, lines: list[str]) -> list[str]:
 
     labels = []
     for row in lines:
+        row = fold(row)
         prefix = re.split(r"[:|=]", row, maxsplit=1)[0]
         if prefix == row:
             prefix = _NUMBER.split(row, maxsplit=1)[0]
@@ -343,7 +407,7 @@ def _measurements(
     labels = set()
     for row in lines:
         # A numeric row identifier is not one of the measurements.
-        row = _ROW_NUMBER.sub("", row.strip())
+        row = _ROW_NUMBER.sub("", fold_units(row.strip()).replace("−", "-"))
         if task == "difference" and len(_NUMBER.findall(row)) != 1:
             raise _question("Which two labeled values should I subtract?")
         for match in _NUMBER.finditer(row):
@@ -372,7 +436,8 @@ def measurement_query(prompt: str, task: str) -> tuple[str, Unit | None, Unit | 
     """Return the search text and any source and target unit constraints."""
     if task not in {"sum", "difference", "mean", "product", "convert", "area"}:
         return prompt, None, None
-    text = fold_units(prompt.replace("²", "^2"))
+    base, _ = separate_step(prompt.replace("²", "^2"))
+    text = expand_range(re.sub(r"\bin total\b", " ", base), task)
     source = None
     targets: set[Unit] = set()
 
@@ -461,11 +526,40 @@ def _area(lines: list[str], expected: Unit | None, target: Unit | None) -> MathR
     return MathRequest(MathKind.NUMERIC, expression, unit=target.symbol + "²")
 
 
-def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> MathRequest:
+@dataclass(frozen=True)
+class EvidenceCalculation:
+    request: MathRequest = field(repr=False)
+    inputs: tuple[str, ...] = field(default=(), repr=False)
+    operations: tuple[str, ...] = field(default=(), repr=False)
+    expected: Fraction | None = field(default=None, repr=False)
+
+    def confirms(self, result: MathResult) -> bool:
+        """Bind the text shown to the user to the checked value, expression and unit."""
+        if self.expected is None:
+            return True
+        if result.correction or result.correction_verified:
+            return False
+        # Numeric-only replies can show just the approximation. Check that
+        # representation too, with a bounded exponent and 12 significant digits.
+        if result.decimal:
+            if self.expected.denominator == 1:
+                if result.decimal != str(self.expected):
+                    return False
+            elif (not re.fullmatch(r"-?\d{1,32}(?:\.\d{1,32})?(?:e[+-]?\d{1,3})?", result.decimal, re.I)
+                  or abs(Fraction(result.decimal) - self.expected) > abs(self.expected) / 10**11):
+                return False
+        expression, unit = self.request.expression, self.request.unit
+        if self.request.kind == MathKind.CONVERT:
+            expression, unit = expression.rsplit(" ", 1)
+        return (result.value == str(self.expected)
+                and result.detail == numeric_detail(expression, result.value, result.decimal, unit))
+
+
+def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> EvidenceCalculation:
     if requested_task(prompt) not in ("", "unknown", task):
         raise _question("Which operation should I use? The proposed calculation differs from the request.")
     if task == "equation":
-        return _equation(prompt, passages)
+        return EvidenceCalculation(_equation(prompt, passages), operations=(task,))
     if task == "expression":
         expressions = [
             match[1] for passage in passages for line in passage.text.splitlines()
@@ -473,24 +567,34 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Math
         ]
         if len(expressions) != 1:
             raise _question("Which labeled expression should I calculate?")
-        return MathRequest(MathKind.NUMERIC, expressions[0])
+        return EvidenceCalculation(MathRequest(MathKind.NUMERIC, expressions[0]),
+                                   tuple(expressions), (task,))
     query, expected, target = measurement_query(prompt, task)
     named, _ = named_files(query, {p.citation.filename for p in passages if p.citation.filename})
     fields = record_query(query, named)
     lines = _matching_lines(fields, task, passages, named)
     if task == "area":
-        return _area(lines, expected, target)
+        math = _area([fold_units(row) for row in lines], expected, target)
+        return EvidenceCalculation(math, tuple(lines), (task,))
     if task == "difference":
         lines = _subtraction(fields, lines)
     implicit_product = task == "product" and not re.search(rf"\b(?:{_PRODUCT})\b", fields)
     values, unit = _measurements(lines, task, implicit_product=implicit_product)
     if expected and unit != expected:
         raise _question("Which source unit should I use? The records and requested unit differ.")
+    scope = selection(fields, task)
+    if scope and scope.dimension and (not unit or unit.dimension != scope.dimension):
+        raise scope.missing()
     if task == "convert":
         if len(values) != 1 or not unit or not target:
             raise _question("Which single labeled quantity and target unit should I use?")
-        return MathRequest(MathKind.CONVERT, f"{values[0]} {unit.symbol} {target.symbol}")
-    if not 2 <= len(values) <= 16 or task in ("difference", "product") and len(values) != 2:
+        if unit.dimension != target.dimension:
+            raise _question("Which target unit measures the same dimension as the values?")
+        math = MathRequest(MathKind.CONVERT, f"{values[0]} {unit.symbol} {target.symbol}")
+        standard = unit.to_standard(literal(values[0].replace(",", ".")))
+        return EvidenceCalculation(math, tuple(lines), (f"convert {unit.symbol} → {target.symbol}",),
+                                   (standard - target.offset) / target.factor)
+    if not 1 <= len(values) <= 16 or task in ("difference", "product") and len(values) != 2:
         raise _question("Which values in the selected passages should I combine?")
     if task == "product" and unit:
         raise _question("Which two dimensions should I use to calculate an area?")
@@ -500,7 +604,42 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Math
         expression = {"sum": " + ", "product": " * ", "difference": " - "}[task].join(values)
     else:
         raise _question("Which calculation should I apply to the passages?")
-    return _aggregate(task, expression, unit, target)
+    math = _aggregate(task, expression, unit, target)
+    operations = [task]
+    # Compute the expected value from the bound records in standard units,
+    # independently of the expression dispatched to the arithmetic worker.
+    numbers = [literal(value.replace(",", ".")) for value in values]
+    if unit:
+        numbers = [unit.to_standard(number) for number in numbers]
+    if task == "difference":
+        value = numbers[0] - numbers[1]
+    elif task == "product":
+        value = numbers[0] * numbers[1]
+    else:
+        value = sum(numbers, Fraction())
+        if task == "mean":
+            value /= len(numbers)
+    result_unit = target or unit
+    if unit and result_unit:
+        if result_unit != unit:
+            operations.append(f"convert {unit.symbol} → {result_unit.symbol}")
+        if task != "difference":
+            value -= result_unit.offset
+        value /= result_unit.factor
+    _, follow = separate_step(prompt)
+    if follow:
+        op, amount, label = follow.bind(result_unit)
+        operations.append(label)
+        math = replace(math, expression=f"({math.expression}) {op} ({follow.amount})")
+        if op == "+":
+            value += amount
+        elif op == "-":
+            value -= amount
+        elif op == "*":
+            value *= amount
+        else:
+            value /= amount
+    return EvidenceCalculation(math, tuple(lines), tuple(operations), value)
 
 
 def memory_conflict(memory: str, passages: list[Passage]) -> str:

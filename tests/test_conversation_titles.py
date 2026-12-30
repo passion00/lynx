@@ -21,7 +21,7 @@ from lynx_core.conversation_titles import (
 )
 from lynx_core.database import LynxDatabase
 from lynx_core.settings import LynxSettings
-from lynx_gui import LynxMainWindow, SendMessageWorker
+from lynx_gui import SessionView, SendMessageWorker
 
 
 class FakeResponse:
@@ -209,9 +209,9 @@ class TitleMessagingTests(unittest.TestCase):
                     "lynx_gui.load_settings",
                     return_value=LynxSettings(tts_enabled=False),
                 ),
-                patch.object(LynxMainWindow, "start_server_in_background"),
+                patch.object(SessionView, "start_server_in_background"),
             ):
-                window = LynxMainWindow()
+                window = SessionView()
 
             window.on_answer_ready(
                 "Here is a workstation plan.",

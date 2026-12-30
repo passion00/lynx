@@ -1,5 +1,15 @@
 # Performance and reproducibility
 
+## Profiles in 0.4.0
+
+The current release uses a per-profile SQLCipher database. Unlock validates the database and derives a key using Argon2id with 64 MiB of memory. The desktop runs authentication, staged copies, migration and backups on a separate storage worker. Full integrity checks and backups read the database and can take longer as the archive grows. Allow enough local space for encrypted staged copies. See [security](PROFILE_SECURITY.md) and [migration](MIGRATION.md).
+
+A local synthetic check walked a flat folder of 500 small Markdown files three times through the profile-backed document manifest. Each walk retained exactly 1,002 encrypted discovery audit events, a decision and an outcome per file and one pair for the folder. Median elapsed time fell from 2.534 s with individual connections to 0.412 s with read-only discovery batches of up to 128 events. These are local wall times during development, excluding parsing, indexing and inference. Read audit records in an unfinished batch can be lost on a crash. A playground write still requires its own committed audit decision first.
+
+An additional check ran the [synthetic archive workload](#offline-archive-benchmark) inside a password-protected profile with FTS5. Median times for nine trials were 1.153 ms for Turkish name recall, 9.196 ms for a specific sidebar search, 80.627 ms for 100 broad matches and 19.128 ms for a correction. One local backup of the 5,070,848-byte database took 0.489 s and restore took 0.562 s. Both copies retained 501 conversations and 5,001 messages and recalled the corrected fact. These measurements used disposable local storage during testing. They exclude model inference and do not predict physical disk latency.
+
+The offline suites exercise the production foreground turn with real local workers, FTS5 and scan fallback, encrypted profiles, synthetic files and loopback fixtures. **Validate-only** checks the exam format. No live model speed or benchmark score follows from it. See [current checks](../PROJECT_STATUS.md) for results. The following versioned measurements were collected during earlier development and remain historical.
+
 ## Reasoning evaluation in 0.3.0
 
 Run `.venv/bin/python tools/benchmark_reasoning.py --validate-only` to validate the supplied UTF-8 exam. It checks duplicate JSON fields and IDs, category and language counts, valid fixture basenames, ordered history, allowed tools, scoring fields and finite tolerances. Success produces `VALIDATED 100`. Validation performs no inference or network access.
@@ -144,17 +154,18 @@ The three prompts run in this order for each repetition.
 2. `In one short sentence, what is a rainbow?`
 3. `My cat is named Luna. Reply with the name only.`
 
-Run the separate managed-server check with the model already selected in Lynx.
+Run the separate managed-server check with an existing cached default model or supply a local GGUF.
 
 ```bash
 .venv/bin/python tools/benchmark.py --managed-smoke
+.venv/bin/python tools/benchmark.py --managed-smoke --gguf /path/to/local-model.gguf
 ```
 
-It copies the inference settings into a temporary profile, chooses a free local port and checks startup, deferred extraction with provenance, automatic titling, English and Turkish cross-chat recall, live cancellation, recovery after stopping the managed server, temporary attachment reading and shutdown. It expects a chat model that can follow the synthetic instructions. It never loads private chats or plays audio.
+It creates a disposable profile from default settings, chooses a free local port and checks startup, deferred extraction with provenance, automatic titling, English and Turkish cross-chat recall, live cancellation, recovery after stopping the managed server, temporary attachment reading and shutdown. It expects a chat model that can follow the synthetic instructions. It never loads private chats or plays audio.
 
 ## Reading the diagnostics
 
-Open **Settings → Performance diagnostics**. Measurements stay in memory and exclude prompts, tokens as text, file paths and answers.
+Open **Settings → Diagnostics**. Measurements stay in memory and exclude prompts, tokens as text, file paths and answers.
 
 - **First visible text** runs from Send to the first nonblank assistant content inserted into the conversation. The final reply is used if the server supplies a single chunk.
 - **Total response time** runs from Send through saving and displaying the completed reply. The harness observes the Send control becoming available. **Idle** additionally waits for deferred work.
@@ -163,7 +174,7 @@ Open **Settings → Performance diagnostics**. Measurements stay in memory and e
 
 ## How scheduling and budgeting work
 
-One foreground turn or one background task owns inference. A new turn interrupts a running helper by closing its loopback transport. SQLite work flags preserve unfinished jobs for later. The managed desktop server runs a single slot with a 128 MiB prompt-cache budget. Greetings skip extraction and descriptive titles. Explicit file commands run directly. Likely natural-language filesystem requests can add one foreground routing call in Auto or Deep.
+One foreground turn or one background task owns inference. A new turn interrupts a running helper by closing its loopback transport. SQLite work flags preserve unfinished jobs for later. The desktop runs one offline server slot for the unlocked session. The profile launch uses `--cache-ram 0` and chat sends `cache_prompt: false`. Lock or exit stops the managed process before another profile can open. Greetings skip extraction and descriptive titles. Explicit file commands run directly. Likely natural-language filesystem requests can add one foreground routing call in Auto or Deep.
 
 The main answer path probes `/apply-template` with fixed synthetic messages and both values of `enable_thinking`. Only a relevant difference in reasoning tags enables template controls. A refused or inconclusive probe leaves the ordinary request compatible with server defaults. For harder Auto turns and explicit Deep, Lynx requests 256 or 512 thinking tokens respectively only if `/props` advertises a separate integer budget. An advertised field does not prove enforcement. With insufficient space it drops the extra allowance first. The application never replaces the user response limit with a small thinking cap. If a server combines reasoning and output, only the turn and context limits can be relied upon. At 13 tokens/s, 256 extra tokens alone would take about 20 seconds. This is an estimate.
 

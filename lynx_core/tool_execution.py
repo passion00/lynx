@@ -14,7 +14,10 @@ from lynx_core.document_search import (
     MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, record_query, terms,
 )
 from lynx_core.document_store import DocumentStore
-from lynx_core.evidence import measurement_query, passage_calculation, record_targets, requested_task
+from lynx_core.evidence import (
+    EvidenceCalculation, measurement_query, passage_calculation, record_targets, requested_task, selection,
+)
+from lynx_core.memory_text import fold
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
@@ -87,7 +90,17 @@ class Actions:
             raise TurnFailure(FailureKind.MISSING, "Choose a collection in Sources.")
         complete = bool(task)
         query, _, _ = measurement_query(query, task)
-        fields = record_query(query) if complete else query
+        filenames = tuple(Path(path).name for path in request.attachments) if store.temporary else (
+            store.filenames(request.collection_id) if complete and request.collection_id else ()
+        )
+        named, _ = named_files(query, set(filenames))
+        if complete and named:
+            matches_by_name = [fold(name) for name in filenames if name in named]
+            if len(matches_by_name) != len(set(matches_by_name)):
+                raise TurnFailure(FailureKind.AMBIGUOUS,
+                                  "Several files match that filename. Choose a unique file or smaller collection.")
+        fields = record_query(query, named) if complete else query
+        scope = selection(fields, task)
         days = WEEKDAYS.intersection(terms(fields)) if task in {
             "sum", "mean", "difference", "product", "area", "convert",
         } else frozenset()
@@ -96,7 +109,9 @@ class Actions:
         def matches(collection_id: str) -> list[Passage]:
             try:
                 return store.search(collection_id, query, request.turn_id, request.cancel,
-                                    require_complete=complete, require_days=days, require_labels=labels)
+                                    require_complete=complete, require_days=days, require_labels=labels,
+                                    row_filter=scope.matches if scope else None,
+                                    field_terms=frozenset(scope.keywords) if scope else frozenset())
             except TurnFailure as error:
                 if not complete or error.kind != FailureKind.STALE:
                     raise
@@ -123,6 +138,8 @@ class Actions:
             hits = matches(request.collection_id)
         else:
             raise TurnFailure(FailureKind.MISSING, "Which collection should I use?")
+        if not hits and scope:
+            raise scope.missing()
         if not hits:
             raise TurnFailure(FailureKind.MISSING,
                               "No current matching passage. Which file or search terms should I use?")
@@ -130,6 +147,8 @@ class Actions:
         # temporary attachment has its own index and may cover only one name.
         question = query if request.choice else request.question
         _, covered = named_files(question, {item.citation.filename for item in hits})
+        if not covered and scope and named:
+            raise TurnFailure(FailureKind.MISSING, "Which labeled value should I use from each named file?")
         if not covered:
             raise TurnFailure(FailureKind.MISSING,
                               "Some named files have no current match. Which files should I use?")
@@ -159,6 +178,8 @@ class Actions:
         seen = set()
         answer = ""
         request = self.request
+        bound: EvidenceCalculation | None = None
+        task = ""
         for index, step in enumerate(steps):
             request.cancel.check()
             key = step.tool, " ".join(step.argument.split())
@@ -167,7 +188,7 @@ class Actions:
             seen.add(key)
             prior = self._values.get(step.source_id)
             state = Verification.UNCHECKED
-            citations = ()
+            citations = inputs = operations = ()
             try:
                 if step.tool == Tool.SEARCH:
                     self.phase("Searching notes")
@@ -203,7 +224,9 @@ class Actions:
                 elif step.tool in (Tool.CALCULATOR, Tool.SYMBOLIC):
                     self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
                     if isinstance(prior, list):
-                        math = passage_calculation(request.question, step.argument, prior)
+                        bound = passage_calculation(request.question, step.argument, prior)
+                        math = bound.request
+                        inputs, operations = bound.inputs, bound.operations
                     elif not step.source_id and step.argument != request.question:
                         validate_expression(step.argument, request.question)
                         math = MathRequest(MathKind.NUMERIC, step.argument)
@@ -214,9 +237,13 @@ class Actions:
                     if not math or math.tool != step.tool:
                         raise TurnFailure(FailureKind.INVALID, "The requested calculation is unsupported.")
                     check_next = index + 1 < len(steps) and steps[index + 1].tool == Tool.VERIFY
+                    if bound and not check_next:
+                        raise TurnFailure(FailureKind.PLAN, "A document calculation needs a final check.")
                     # Computation and substitution share one child. The check slot
                     # can include a single correction, never a new planner or retry.
                     result = calculate(math, request.cancel, allow_correction=check_next)
+                    if not bound:
+                        inputs, operations = result.inputs, result.operations
                     self._values[step.result_id] = result
                     detail = result.detail
                     if not check_next:
@@ -231,6 +258,18 @@ class Actions:
                     self.revalidate()
                     state = Verification.VERIFIED if prior.correction_verified else prior.verification
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
+                    if bound:
+                        current = passage_calculation(request.question, task, self.passages)
+                        if current != bound or not current.confirms(prior):
+                            previous = self.results[-1]
+                            self.results[-1] = ToolResult(
+                                request.turn_id, previous.result_id, previous.tool,
+                                "Discarded an inconsistent calculation.", failure=FailureKind.AMBIGUOUS,
+                            )
+                            raise TurnFailure(FailureKind.AMBIGUOUS,
+                                              "I could not confirm the records, units and requested steps.")
+                        if bound.expected is not None:
+                            detail += "\nRechecked the selected records, units and operations."
                     if state == Verification.UNCHECKED:
                         state = Verification.INCONCLUSIVE
                         detail = "No independent check available for this operation."
@@ -243,6 +282,6 @@ class Actions:
                                                    str(error), failure=error.kind))
                 raise
             self.results.append(ToolResult(request.turn_id, step.result_id, step.tool, detail,
-                                           state, citations=citations))
+                                           state, citations=citations, inputs=inputs, operations=operations))
         request.cancel.check()
         return answer

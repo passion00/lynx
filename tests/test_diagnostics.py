@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication
 from lynx_core.database import LynxDatabase
 from lynx_core.diagnostics import Diagnostics
 from lynx_core.settings import LynxSettings, save_settings
-from lynx_gui import LynxMainWindow
+from lynx_gui import SessionView
 from tests.local_http import server
 
 
@@ -110,9 +110,9 @@ class GuiSchedulingTests(unittest.TestCase):
                 with (
                     patch("lynx_core.appearance.DATA_DIR", root),
                     patch("lynx_gui.LynxDatabase", return_value=db),
-                    patch.object(LynxMainWindow, "start_server_in_background"),
+                    patch.object(SessionView, "start_server_in_background"),
                 ):
-                    window = LynxMainWindow()
+                    window = SessionView()
                 try:
                     window.on_server_ready()
                     self.wait(extracting.is_set)
@@ -180,9 +180,9 @@ class GuiSchedulingTests(unittest.TestCase):
                 with (
                     patch("lynx_core.appearance.DATA_DIR", path),
                     patch("lynx_gui.LynxDatabase", return_value=db),
-                    patch.object(LynxMainWindow, "start_server_in_background"),
+                    patch.object(SessionView, "start_server_in_background"),
                 ):
-                    window = LynxMainWindow()
+                    window = SessionView()
                 try:
                     window.on_server_ready()
                     first = window.active_conversation_id

@@ -1,10 +1,10 @@
 """
 settings.py
 
-Persistent Lynx settings stored in the local data directory.
+Profile settings, with explicit JSON paths for standalone fixtures.
 
-These settings are intentionally simple and human-editable. The GUI can change
-most of them. Model-server settings require a server restart before they apply.
+Desktop preferences live in the session database. Model server settings require
+a server restart before they apply.
 """
 
 from __future__ import annotations
@@ -13,14 +13,16 @@ import ipaddress
 import json
 import math
 import tempfile
+from contextlib import closing
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from lynx_core.appearance import Appearance
 from lynx_core.paths import DATA_DIR
+from lynx_core.profile_storage import DB_ERRORS, ProfileError, active_session, in_profile_storage
 
-SETTINGS_PATH = DATA_DIR / "settings.json"
+SETTINGS_PATH: Path | None = None
 
 
 @dataclass
@@ -148,10 +150,18 @@ def clamp_float(value: Any, minimum: float, maximum: float, default: float) -> f
     return max(minimum, min(maximum, parsed))
 
 
-def _read_settings(path: Path) -> dict:
-    if not path.exists():
+def _read_settings(path: Path | None) -> dict:
+    session = active_session()
+    if session:
+        if path is not None:
+            raise ProfileError("Use the unlocked profile's settings.")
+        raw = json.loads(session.read("settings", "desktop") or b"{}")
+    elif path is not None and in_profile_storage(path.resolve()):
+        raise ProfileError("Unlock the profile to access preferences.")
+    elif path is None or not path.exists():
         return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Expected a settings object")
     return raw
@@ -161,7 +171,9 @@ def load_settings(path: Path | None = None) -> LynxSettings:
     """Read without mutating a running application's settings or replacing malformed files."""
     try:
         return LynxSettings.from_dict(_read_settings(path or SETTINGS_PATH))
-    except (OSError, ValueError):
+    except (*DB_ERRORS, OSError, ValueError):
+        if active_session():
+            raise ProfileError("Could not read private preferences.") from None
         return LynxSettings()
 
 
@@ -171,16 +183,31 @@ def save_settings(settings: LynxSettings, path: Path | None = None) -> None:
     _save_fields(path or SETTINGS_PATH, settings.to_dict())
 
 
-def save_appearance(appearance: Appearance, path: Path | None = None) -> None:
+def save_appearance(appearance: Appearance, path: Path | None = None, *,
+                    wallpaper: bytes | None = None) -> None:
     """Update only desktop appearance, including when editing an older profile."""
-    _save_fields(path or SETTINGS_PATH, {"appearance": asdict(Appearance.from_value(appearance))})
+    _save_fields(path or SETTINGS_PATH, {"appearance": asdict(Appearance.from_value(appearance))},
+                 wallpaper=wallpaper)
 
 
-def _save_fields(destination: Path, updates: dict) -> None:
+def _save_fields(destination: Path | None, updates: dict, *, wallpaper: bytes | None = None) -> None:
     values = _read_settings(destination)
     if isinstance(values.get("appearance"), dict) and "appearance" in updates:
         updates["appearance"] = {**values["appearance"], **updates["appearance"]}
     values.update(updates)
+    if session := active_session():
+        try:
+            with closing(session.connect()) as db, db:
+                if wallpaper is not None:
+                    db.execute("INSERT OR REPLACE INTO lynx_objects VALUES('appearance','custom',?)",
+                               (wallpaper,))
+                db.execute("INSERT OR REPLACE INTO lynx_objects VALUES('settings','desktop',?)",
+                           (json.dumps(values, ensure_ascii=False).encode(),))
+        except DB_ERRORS:
+            raise OSError("Could not save private preferences.") from None
+        return
+    if destination is None:
+        raise ProfileError("Unlock a profile before saving preferences.")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=destination.parent, delete=False

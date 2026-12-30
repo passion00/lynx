@@ -9,10 +9,10 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QPainter, QTextLayout
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QSlider
 
 from lynx_core.appearance import ACCENT, BUNDLED, Appearance, readable_accent
 from lynx_core.appearance_dialog import AppearanceDialog
@@ -26,7 +26,7 @@ from lynx_core.settings import (
     save_settings,
     server_restart_required,
 )
-from lynx_gui import LynxMainWindow, ModelSettingsDialog
+from lynx_gui import SessionView, ModelSettingsDialog
 
 
 class SettingsTests(unittest.TestCase):
@@ -139,6 +139,7 @@ class AppearanceTests(unittest.TestCase):
         self.enterContext(
             patch("lynx_core.cold_signal.get_permission_manager", return_value=self.policy)
         )
+        self.enterContext(patch("lynx_core.panels.get_permission_manager", return_value=self.policy))
         self.local = self.root / "appearance" / "wallpaper.webp"
         self.local.parent.mkdir()
 
@@ -147,7 +148,7 @@ class AppearanceTests(unittest.TestCase):
         image.fill(QColor("#4488EE"))
         self.assertTrue(image.save(str(path)))
 
-    def window(self) -> LynxMainWindow:
+    def window(self) -> SessionView:
         db = LynxDatabase(self.root / "test.db")
         self.addCleanup(db.close)
         chat = db.start_conversation("Sample")
@@ -155,9 +156,9 @@ class AppearanceTests(unittest.TestCase):
         db.save_message(chat, "assistant", "İyi günler.")
         with (
             patch("lynx_gui.LynxDatabase", return_value=db),
-            patch.object(LynxMainWindow, "start_server_in_background"),
+            patch.object(SessionView, "start_server_in_background"),
         ):
-            window = LynxMainWindow()
+            window = SessionView()
         self.addCleanup(window.deleteLater)
         self.addCleanup(window.hide)
         self.addCleanup(window.scheduler.shutdown)
@@ -168,24 +169,16 @@ class AppearanceTests(unittest.TestCase):
         self.app.processEvents()
         return window
 
-    def edit(self, window: LynxMainWindow, callback) -> None:
-        errors = []
-
-        def exercise() -> None:
-            dialog = self.app.activeModalWidget()
-            try:
-                self.assertIsInstance(dialog, AppearanceDialog)
-                callback(dialog)
-            except Exception as error:
-                errors.append(error)
-            finally:
-                if dialog and dialog.isVisible():
-                    dialog.reject()
-
-        QTimer.singleShot(0, exercise)
+    def edit(self, window: SessionView, callback) -> None:
         window.appearance_action.trigger()
-        if errors:
-            raise errors[0]
+        self.app.processEvents()
+        dialog = window.pages.current.content
+        self.assertIsInstance(dialog, AppearanceDialog)
+        self.assertTrue(dialog.isVisible())
+        self.assertIsNone(self.app.activeModalWidget())
+        callback(dialog)
+        if window.pages.current:
+            window.pages.clear_panels()
 
     def test_profile_default_explicit_bundle_and_symlink_containment(self) -> None:
         self.assertEqual(Appearance().wallpaper_path(), BUNDLED)
@@ -325,11 +318,10 @@ class AppearanceTests(unittest.TestCase):
 
         def change(dialog):
             for path in (bad, image):
-                with patch(
-                    "lynx_core.appearance_dialog.QFileDialog.getOpenFileName",
-                    return_value=(str(path), ""),
-                ):
-                    dialog.browse.click()
+                dialog.browse.click()
+                picker = win.pages.current
+                picker.path.setText(str(path))
+                picker.choose.click()
                 if path == bad:
                     self.assertIn("Cannot use", dialog.notice.text())
                     self.assertEqual(dialog.wallpaper.currentData(), "")
@@ -341,11 +333,11 @@ class AppearanceTests(unittest.TestCase):
             dialog.accept()
             self.assertFalse(dialog.apply.isEnabled())
             self.assertTrue(dialog.isVisible())
-            with patch(
-                "lynx_core.appearance_dialog.QColorDialog.getColor",
-                return_value=QColor("#F7CC6D"),
-            ):
-                dialog.swatch.click()
+            dialog.swatch.click()
+            chooser = win.pages.current
+            for slider, value in zip(chooser.findChildren(QSlider), (247, 204, 109), strict=True):
+                slider.setValue(value)
+            chooser.accept()
             QTest.qWait(80)
             self.assertTrue(dialog.apply.isEnabled())
             self.assertEqual(win.desktop.look.accent, "#F7CC6D")

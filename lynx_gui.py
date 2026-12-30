@@ -2,9 +2,8 @@
 
 import html
 import logging
-import sqlite3
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -14,21 +13,15 @@ from PySide6.QtGui import QAction, QImage, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QComboBox,
-    QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
-    QFileDialog,
     QFormLayout,
-    QInputDialog,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidgetItem,
-    QMainWindow,
-    QMenu,
-    QMessageBox,
     QSpinBox,
-    QTabWidget,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -37,7 +30,7 @@ from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.appearance import Appearance
 from lynx_core.appearance_dialog import AppearanceDialog
-from lynx_core.cold_signal import typeface
+from lynx_core.cold_signal import Artwork, typeface
 from lynx_core.context_budget import (
     conservative_tokens,
     response_reserve,
@@ -66,6 +59,10 @@ from lynx_core.model_server import (
     start_llama_server,
     stop_llama_server,
 )
+from lynx_core.panels import Choice, Pages, Panel, PathPicker, Prompt, SettingsPage, button, note, present
+from lynx_core.profile_storage import DB_ERRORS, ProfileError, active_session, protect_process, session_worker
+from lynx_core.preferences_ui import FilePermissions, General, information
+from lynx_core.profile_ui import ProfileWindow
 from lynx_core.reasoning import TemplateOptions
 from lynx_core.semantic_memory import validate_endpoint
 from lynx_core.settings import (
@@ -167,17 +164,20 @@ def search_label(hit: Match, query: str, viewport: QWidget) -> QLabel:
     return label
 
 
-class ModelSettingsDialog(QDialog):
-    """Small GUI dialog for editing Lynx model settings."""
+class ModelSettingsDialog(Panel):
+    """One settings pane with validation shared by all model and service options."""
 
-    def __init__(self, settings: LynxSettings, parent=None):
+    categories = ("Model & reasoning", "Voice", "Memory", "Server")
+
+    def __init__(self, settings: LynxSettings, parent=None, *, category: str | None = None):
         super().__init__(parent)
         self._original = settings
+        self.category = category
         if parent:
             self.setFont(parent.font())
 
         self.setWindowTitle("Lynx Model Settings")
-        self.setModal(True)
+        self.save = None
 
         self.model_name_input = QLineEdit(settings.model_name)
 
@@ -216,10 +216,11 @@ class ModelSettingsDialog(QDialog):
         self.fact_extractor_tokens_input.setSingleStep(32)
         self.fact_extractor_tokens_input.setValue(settings.fact_extractor_max_tokens)
 
-        self.tts_voice_model_input = QComboBox()
+        self.tts_voice_model_input = Choice()
+        self.tts_voice_model_input.setAccessibleName("Piper voice model")
         self.tts_voice_model_input.setEditable(True)
         self.tts_voice_model_input.setSizeAdjustPolicy(
-            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            Choice.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.tts_voice_model_input.setMinimumContentsLength(18)
         self.tts_voice_model_input.addItems(
@@ -243,7 +244,8 @@ class ModelSettingsDialog(QDialog):
         self.tts_max_speech_chars_input.setRange(200, 20_000)
         self.tts_max_speech_chars_input.setSingleStep(200)
         self.tts_max_speech_chars_input.setValue(settings.tts_max_speech_chars)
-        self.tts_enabled = settings.tts_enabled
+        self.speech = QCheckBox("Read completed answers aloud")
+        self.speech.setChecked(settings.tts_enabled)
 
         self.host_input = QLineEdit(settings.host)
 
@@ -270,12 +272,15 @@ class ModelSettingsDialog(QDialog):
         self.semantic_input.setChecked(settings.semantic_enabled)
         self.embedding_endpoint_input = QLineEdit(settings.embedding_endpoint)
         self.embedding_model_input = QLineEdit(settings.embedding_model)
-        tabs = QTabWidget()
+        self.tabs = QStackedWidget()
 
         def tab(name: str) -> QFormLayout:
             page = QWidget()
-            tabs.addTab(page, name)
-            return QFormLayout(page)
+            page.setAccessibleName(name)
+            self.tabs.addWidget(page)
+            form = QFormLayout(page)
+            form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            return form
 
         form_layout = tab("Model")
         voice_layout = tab("Voice")
@@ -284,25 +289,37 @@ class ModelSettingsDialog(QDialog):
         memory_layout.addRow(self.semantic_input)
         memory_layout.addRow("Loopback endpoint", self.embedding_endpoint_input)
         memory_layout.addRow("Embedding model", self.embedding_model_input)
-        note = QLabel(
+        description = QLabel(
             "Optional. Sends queries and active facts to a local embedding service you run. "
             "Lynx stores vectors locally and uses keyword matching if it is unavailable."
         )
-        note.setWordWrap(True)
-        memory_layout.addRow(note)
+        description.setWordWrap(True)
+        memory_layout.addRow(description)
         self.semantic_input.toggled.connect(self.embedding_endpoint_input.setEnabled)
         self.semantic_input.toggled.connect(self.embedding_model_input.setEnabled)
         self.embedding_endpoint_input.setEnabled(settings.semantic_enabled)
         self.embedding_model_input.setEnabled(settings.semantic_enabled)
 
-        form_layout.addRow("Cached model or GGUF path", self.model_name_input)
+        model_files = QHBoxLayout()
+        self.model_name_input.setAccessibleName("Cached model or GGUF path")
+        model_files.addWidget(self.model_name_input, 1)
+        self.model_browse = button("Browse…", lambda: self._browse("models"))
+        self.model_browse.setAccessibleName("Browse for a local GGUF")
+        model_files.addWidget(self.model_browse)
+        form_layout.addRow("Cached model or GGUF path", model_files)
         form_layout.addRow("Context size (-c):", self.context_size_input)
         form_layout.addRow("GPU layers (-ngl):", self.gpu_layers_input)
         form_layout.addRow("Default reasoning", self.mode_input)
         form_layout.addRow("Temperature:", self.temperature_input)
         form_layout.addRow("Max response tokens:", self.max_response_tokens_input)
         form_layout.addRow("Fact extractor tokens:", self.fact_extractor_tokens_input)
-        voice_layout.addRow("Piper voice model:", self.tts_voice_model_input)
+        voice_layout.addRow(self.speech)
+        voices = QHBoxLayout()
+        voices.addWidget(self.tts_voice_model_input, 1)
+        self.voice_browse = button("Browse…", lambda: self._browse("voices"))
+        self.voice_browse.setAccessibleName("Browse for a Piper voice")
+        voices.addWidget(self.voice_browse)
+        voice_layout.addRow("Piper voice model", voices)
         voice_layout.addRow("Voice volume:", self.tts_volume_input)
         voice_layout.addRow("Voice length scale:", self.tts_length_scale_input)
         voice_layout.addRow("Max speech characters:", self.tts_max_speech_chars_input)
@@ -316,33 +333,48 @@ class ModelSettingsDialog(QDialog):
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Apply")
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout()
-        layout.addWidget(tabs)
-        self.resize(530, 380)
+        self.heading = note()
+        self.heading.setObjectName("pageHeading")
+        if category:
+            self.heading.setText(category.upper())
+            self.tabs.setCurrentIndex(self.categories.index(category))
+        layout.addWidget(self.heading)
+        layout.addWidget(self.tabs)
+        self.notice = note()
+        layout.addWidget(self.notice)
         layout.addWidget(self.buttons)
         self.setLayout(layout)
 
+    def _browse(self, asset: str) -> None:
+        model = asset == "models"
+        picker = PathPicker("Choose a local GGUF" if model else "Choose a Piper voice", asset=asset)
+        selected = self.model_name_input.setText if model else self.tts_voice_model_input.setCurrentText
+        present(self, picker, lambda: selected(picker.paths[0]))
+
     def accept(self) -> None:
-        try:
-            validate_host(self.host_input.text().strip())
-        except ValueError:
-            QMessageBox.warning(
-                self, "Local model", "Set the loopback host to 127.0.0.1 or ::1."
-            )
+        if self.category in (None, "Server"):
+            try:
+                validate_host(self.host_input.text().strip())
+            except ValueError:
+                self.notice.setText("Set the loopback host to 127.0.0.1 or ::1.")
+                return
+        if (self.category in (None, "Model & reasoning")
+                and self.max_response_tokens_input.value() >= self.context_size_input.value()):
+            self.notice.setText("Leave some context space for the prompt.")
             return
-        if self.max_response_tokens_input.value() >= self.context_size_input.value():
-            QMessageBox.warning(self, "Context", "Leave some context space for the prompt.")
-            return
-        if self.semantic_input.isChecked():
+        if self.category in (None, "Memory") and self.semantic_input.isChecked():
             try:
                 validate_endpoint(self.embedding_endpoint_input.text().strip())
             except ValueError:
-                QMessageBox.warning(self, "Local embeddings", "Use a loopback URL with a port.")
+                self.notice.setText("Use a loopback URL with a port.")
                 return
-        super().accept()
+        if self.save is None or self.save(self):
+            super().accept()
 
     def get_settings(self) -> LynxSettings:
         def exact(box: QDoubleSpinBox, original: float) -> float:
@@ -364,7 +396,7 @@ class ModelSettingsDialog(QDialog):
             semantic_enabled=self.semantic_input.isChecked(),
             embedding_endpoint=self.embedding_endpoint_input.text().strip(),
             embedding_model=self.embedding_model_input.text().strip(),
-            tts_enabled=self.tts_enabled,
+            tts_enabled=self.speech.isChecked(),
             tts_voice_model=self.tts_voice_model_input.currentText().strip(),
             tts_volume=exact(self.tts_volume_input, self._original.tts_volume),
             tts_length_scale=exact(self.tts_length_scale_input, self._original.tts_length_scale),
@@ -407,11 +439,13 @@ class StartServerWorker(QObject):
 
     def __init__(self, scheduler: InferenceScheduler, *, restart: bool = False):
         super().__init__()
+        self.session = active_session()
         self.scheduler = scheduler
         self.restart = restart
         self.cancel = Cancellation()
 
     @Slot()
+    @session_worker
     def run(self) -> None:
         try:
             with self.scheduler.foreground(self.cancel):
@@ -465,6 +499,7 @@ class SendMessageWorker(QObject):
         self.current_message_id = current_message_id
         self.attachment_paths = list(attachment_paths or [])
         self.should_generate_title = should_generate_title
+        self.session = active_session()
         self.scheduler = scheduler
         self.settings = replace(settings or load_settings())
         self.diagnostics = diagnostics or Diagnostics()
@@ -479,6 +514,7 @@ class SendMessageWorker(QObject):
         )
 
     @Slot()
+    @session_worker
     def run(self) -> None:
         try:
             gate = (
@@ -532,60 +568,83 @@ class ShutdownWorker(QObject):
         tts: TextToSpeechService | None,
     ):
         super().__init__()
+        self.session = active_session()
         self.scheduler = scheduler
         self.conversation_id = conversation_id
         self.summarize = summarize
+        self.cleanup_ok = True
         self.tts = tts
         self.cancel = Cancellation(scheduler.on_request)
 
     @Slot()
+    @session_worker
     def run(self) -> None:
         try:
             self.scheduler.shutdown()
+        except Exception:
+            self.cleanup_ok = False
+        try:
             if self.tts:
-                try:
-                    self.tts.shutdown()
-                except Exception as error:
-                    logging.getLogger(__name__).warning(
-                        "Voice cleanup failed (%s)", type(error).__name__
-                    )
+                self.tts.shutdown()
+        except Exception:
+            self.cleanup_ok = False
+        try:
             with closing(LynxDatabase(self.scheduler.db_path)) as db:
-                try:
-                    if self.summarize:
-                        self.summarizing.emit(True)
+                if self.summarize and self.cleanup_ok:
+                    self.summarizing.emit(True)
+                    try:
                         with inference_scope(self.cancel):
                             summarize_and_store_current_conversation(
                                 db=db,
                                 conversation_id=self.conversation_id,
                                 max_summary_tokens=250,
                             )
-                finally:
-                    self.summarizing.emit(False)
-                    db.end_conversation(self.conversation_id)
-        except (Cancelled, OSError, ValueError):
-            pass
-        except Exception as error:
-            logging.getLogger(__name__).warning(
-                "Shutdown summary failed (%s)", type(error).__name__
-            )
-        finally:
-            try:
-                stop_llama_server()
-            finally:
-                self.finished.emit()
+                    except (Cancelled, OSError, ValueError):
+                        pass
+                    except Exception as error:
+                        logging.getLogger(__name__).warning(
+                            "Shutdown summary failed (%s)", type(error).__name__
+                        )
+                    finally:
+                        self.summarizing.emit(False)
+                db.end_conversation(self.conversation_id)
+        except Exception:
+            self.cleanup_ok = False
+        try:
+            stop_llama_server()
+        except Exception:
+            self.cleanup_ok = False
+        self.finished.emit()
 
 
-class LynxMainWindow(QMainWindow):
-    def __init__(self):
-        super().__init__()
+class SessionView(QWidget):
+    """All private widgets and jobs belong to this one unlock."""
+
+    cleaned = Signal(bool)
+
+    def __init__(self, shell: ProfileWindow | None = None):
+        super().__init__(shell)
+        self.shell = shell
+        self.setObjectName("session")
+        self.cleanup_ok = True
 
         self.setWindowTitle(f"Lynx {__version__}")
-        self.setMinimumSize(720, 460)
+        if not shell:
+            self.setMinimumSize(720, 460)
         self.resize(900, min(650, self.screen().availableGeometry().height() - 36))
 
+        # Until the startup worker is handed off, there is no view on which
+        # the shell can run normal asynchronous shutdown. Unwind locally.
+        with ExitStack() as opening:
+            opening.callback(self.deleteLater)
+            self._build_workspace(opening)
+            opening.pop_all()
+
+    def _build_workspace(self, opening: ExitStack) -> None:
         self.settings = load_settings()
         self.diagnostics = Diagnostics()
         self.db = LynxDatabase()
+        opening.callback(self.db.close)
         self.active_conversation_id, self._can_resume = self.db.desktop_conversation()
 
         # Build only bounded context at launch. The first visit to Chat lays
@@ -627,12 +686,16 @@ class LynxMainWindow(QMainWindow):
             extract=extract_and_store_facts,
             title=generate_semantic_title,
         )
+        opening.callback(self.scheduler.shutdown)
         self.tts_service: TextToSpeechService | None = None
 
         self.message_spans: dict[int, tuple[int, int]] = {}
         self.desktop = Desktop(self.settings.appearance)
         self.setFont(typeface(Appearance(), 15))
-        self.setCentralWidget(self.desktop)
+        self.pages = Pages(self.desktop)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.pages)
         self.home = self.desktop.home
         self.chat = self.desktop.chat
         self.footer = self.desktop.footer
@@ -641,6 +704,8 @@ class LynxMainWindow(QMainWindow):
         self.preview_context()
         self.refresh_conversation_sidebar()
         self.configure_tts(self.settings, show_unavailable=True)
+        if self.tts_service:
+            opening.callback(self.tts_service.shutdown)
         self.footer.set_model(self.settings.model_name)
         self.footer.set_status("Starting…", busy=True)
         self.set_input_enabled(False)
@@ -660,6 +725,7 @@ class LynxMainWindow(QMainWindow):
         self.mode_selector.select_mode(self.settings.reasoning_mode)
         self.sources_button = self.chat.sources
         self.sources_dialog = SourcesDialog(self)
+        self.sources_dialog.hide()
         self.sources_dialog.requested.connect(self._launch_source_job)
         self.sources_dialog.selected.connect(self._source_selected)
         self.sources_dialog.stop_requested.connect(self._stop_index)
@@ -668,26 +734,21 @@ class LynxMainWindow(QMainWindow):
         self.chat.actions.clicked.connect(self.show_actions)
         self.chat.transcript.source_clicked.connect(self.open_citation)
 
-        self.settings_menu = QMenu(self)
-        self.appearance_action = self.settings_menu.addAction("Appearance…")
-        self.appearance_action.triggered.connect(self.open_appearance_dialog)
-        self.model_action = self.settings_menu.addAction("Model settings…")
-        self.model_action.triggered.connect(self.open_model_settings_dialog)
-        self.settings_menu.addSeparator()
-        self.memory_action = self.settings_menu.addAction("Memory Manager…")
-        self.memory_action.setShortcut("Ctrl+M")
-        self.memory_action.triggered.connect(self.open_memory_manager)
-        self.addAction(self.memory_action)
-        self.settings_menu.addAction("Performance diagnostics…", self.show_diagnostics)
-        self.sources_action = self.settings_menu.addAction("Sources…")
-        self.sources_action.setShortcut("Ctrl+Shift+S")
-        self.sources_action.triggered.connect(self.open_sources)
-        self.addAction(self.sources_action)
-        self.settings_menu.addAction("Autonomous file tools", self.show_file_tool_help)
-        self.exit_action = QAction("Exit", self)
-        self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
-        self.exit_action.triggered.connect(self.request_shutdown)
-        self.addAction(self.exit_action)
+        def action(label: str, callback, shortcut: str = "") -> QAction:
+            item = QAction(label, self)
+            if shortcut:
+                item.setShortcut(shortcut)
+            item.triggered.connect(callback)
+            self.addAction(item)
+            return item
+
+        self.appearance_action = action("Appearance", self.open_appearance_dialog)
+        self.model_action = action("Model settings", self.open_model_settings_dialog)
+        self.memory_action = action("Memory Manager", self.open_memory_manager, "Ctrl+M")
+        self.sources_action = action("Sources", self.open_sources, "Ctrl+Shift+S")
+        if not self.shell:
+            self.exit_action = action("Exit", self.request_shutdown)
+            self.exit_action.setShortcuts(["Ctrl+Q", "Alt+F4"])
 
         self.chat_screen = self.chat.transcript
         self.thinking_label = self.chat.thinking_label
@@ -770,17 +831,54 @@ class LynxMainWindow(QMainWindow):
         self.chat.menu.setChecked(True)
 
     def show_settings(self) -> None:
-        button = self.home.settings if self.desktop.at_home else self.chat.settings
-        self.settings_menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+        self._settings("General")
+
+    def _settings(self, category: str) -> None:
+        if not self.shutting_down:
+            self.pages.clear_panels()
+            self.pages.present(SettingsPage(self._category, category))
+
+    def _category(self, name: str) -> Panel:
+        model = ModelSettingsDialog.categories
+        if self._turn and name in (*model, "Memory Manager"):
+            return information(name, "Finish or stop generation to edit these settings.")
+        if name in model:
+            editor = ModelSettingsDialog(load_settings(), self, category=name)
+            editor.save = self._apply_settings
+            return editor
+        if name == "Appearance":
+            return self._appearance()
+        if name == "Diagnostics":
+            return self._diagnostics()
+        if name == "Memory Manager":
+            return self._memory_editor()
+        if name == "Sources":
+            self.sources_dialog.submit(SourceJob(SourceAction.LIST))
+            return self.sources_dialog
+        if name == "Privacy & security":
+            if self.shell:
+                return self.shell.security_panel()
+            return information(name, "Profile controls are available after sign-in.")
+        if name == "Files & permissions":
+            return FilePermissions()
+        if name == "About":
+            return information(
+                name, f"Lynx  {__version__}\nCold Signal  ·  Local desktop assistant\n\n"
+                "Qwen3 runs locally through llama.cpp. Piper speech and local embeddings are optional. "
+                "Explicit Wikipedia requests send the requested topic online. "
+                "Review sources and checks in Actions."
+            )
+        return General(self.settings, self._general_saved)
+
+    def _general_saved(self, settings: LynxSettings) -> None:
+        self.settings = settings
 
     @Slot()
     def open_sources(self) -> None:
-        if self.shutting_down:
-            return
-        self.sources_dialog.show()
-        self.sources_dialog.raise_()
-        self.sources_dialog.activateWindow()
-        self.sources_dialog.submit(SourceJob(SourceAction.LIST))
+        if not self.shutting_down:
+            self.pages.clear_panels()
+            self.pages.present(self.sources_dialog)
+            self.sources_dialog.submit(SourceJob(SourceAction.LIST))
 
     @Slot(object)
     def _launch_source_job(self, job: SourceJob) -> None:
@@ -825,7 +923,7 @@ class LynxMainWindow(QMainWindow):
         report = self._reports[next(reversed(self._reports))]
         dialog = DetailsDialog(report, self)
         dialog.open_source.connect(self.open_citation)
-        dialog.show()
+        self.pages.present(dialog)
 
     def _report_for(self, handle: str) -> TurnReport | None:
         return next((report for report in self._reports.values() if report.lookup(handle)), None)
@@ -852,17 +950,19 @@ class LynxMainWindow(QMainWindow):
         report = self._report_for(excerpt.handle)
         if report:
             citation = report.lookup(excerpt.handle)
-            ExcerptDialog(citation.label, excerpt.text, self).show()
+            self.pages.present(ExcerptDialog(citation.label, excerpt.text, self))
         else:
             self._excerpt_error("This source link has expired.")
 
     @Slot(str)
     def _excerpt_error(self, message: str) -> None:
         if not self.shutting_down:
-            ExcerptDialog("Source unavailable", message, self).show()
+            self.pages.present(ExcerptDialog("Source unavailable", message, self))
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape and not self.shutting_down:
+            if self.pages.back():
+                return
             if self.desktop.at_home:
                 if self.home.resume.isEnabled():
                     self.show_chat()
@@ -884,7 +984,10 @@ class LynxMainWindow(QMainWindow):
         self.thinking_panel.setVisible(visible)
 
     def show_diagnostics(self) -> None:
-        dialog = QDialog(self)
+        self._settings("Diagnostics")
+
+    def _diagnostics(self) -> Panel:
+        dialog = Panel(self)
         dialog.setFont(self.font())
         dialog.setWindowTitle("Performance diagnostics")
         layout = QVBoxLayout(dialog)
@@ -905,18 +1008,11 @@ class LynxMainWindow(QMainWindow):
         timer.timeout.connect(update)
         update()
         timer.start()
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.show()
+        dialog.finished.connect(timer.stop)
+        return dialog
 
     def show_file_tool_help(self) -> None:
-        self.show_chat()
-        self.append_system_message(
-            "Autonomous file tools: read file: /path/to/file | inspect file: /path/to/file | "
-            "list directory: /path/to/folder | ls: /path/to/folder | "
-            "search files: pattern in /path/to/root | search text: query in /path/to/root | "
-            "write playground: relative/path.txt <<< content. "
-            "File tools are read-only outside the project playground. Playground writes create new files only and refuse overwrites."
-        )
+        self._settings("Files & permissions")
 
     def _preview_appearance(self, look: Appearance, image: QImage) -> None:
         if look.accent != self.desktop.look.accent:
@@ -924,38 +1020,35 @@ class LynxMainWindow(QMainWindow):
         self.desktop.configure(look, image)
 
     def open_appearance_dialog(self) -> None:
-        if self.shutting_down:
-            return
+        self._settings("Appearance")
+
+    def _appearance(self) -> AppearanceDialog:
         original = self.desktop.look
         image = self.desktop.art.image
         dialog = AppearanceDialog(original, image, self)
         dialog.preview_changed.connect(self._preview_appearance)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.settings = replace(self.settings, appearance=dialog.value())
-        else:
-            self._preview_appearance(original, image)
-        dialog.deleteLater()
+
+        def finish(saved: int) -> None:
+            if saved:
+                self.settings = replace(self.settings, appearance=dialog.value())
+            else:
+                self._preview_appearance(original, image)
+
+        dialog.finished.connect(finish)
+        return dialog
 
     def open_model_settings_dialog(self) -> None:
-        if self.shutting_down or self._turn:
-            return
+        self._settings("Model & reasoning")
 
-        old_settings = load_settings()
-        dialog = ModelSettingsDialog(old_settings, self)
-        try:
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                return
-            new_settings = dialog.get_settings()
-        finally:
-            dialog.deleteLater()
+    def _apply_settings(self, dialog: ModelSettingsDialog) -> bool:
+        old_settings = dialog._original
+        new_settings = dialog.get_settings()
         needs_restart = server_restart_required(old_settings, new_settings)
         try:
             save_settings(new_settings)
-        except (OSError, ValueError):
-            self.append_error_message(
-                "Settings could not be saved. Check the local settings file."
-            )
-            return
+        except (OSError, ValueError, ProfileError):
+            dialog.notice.setText("Settings could not be saved. Check storage permissions and space.")
+            return False
         self.settings = new_settings
         if old_settings.reasoning_mode != new_settings.reasoning_mode:
             self.mode_selector.select_mode(new_settings.reasoning_mode)
@@ -974,6 +1067,7 @@ class LynxMainWindow(QMainWindow):
                 self._cancel.cancel()
             else:
                 self.restart_server_in_background()
+        return True
 
     def configure_tts(
         self,
@@ -1036,6 +1130,8 @@ class LynxMainWindow(QMainWindow):
             self.tts_service.stop()
 
     def on_tts_error(self, message: str) -> None:
+        if self.shutting_down:
+            return
         self.voice_enabled = False
         self.voice_toggle_button.setChecked(False)
         self._update_voice_button()
@@ -1073,11 +1169,41 @@ class LynxMainWindow(QMainWindow):
             worker.deleteLater()
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
-                self.db.close()
+                try:
+                    self.db.close()
+                except (*DB_ERRORS, ProfileError, OSError):
+                    self.cleanup_ok = False
                 self._shutdown_complete = True
-                QApplication.quit()
+                if self.shell:
+                    self._discard_session()
+                    self.cleaned.emit(self.cleanup_ok and worker.cleanup_ok)
+                else:
+                    QApplication.quit()
             else:
                 self._start_shutdown()
+
+    def _discard_session(self) -> None:
+        """Drop references before returning to the catalog, even with deferred Qt deletion."""
+        self.input_box.clear()
+        self.thinking_panel.clear()
+        self.chat_screen.clear()
+        self.conversation_search.clear()
+        self.conversation_list.clear()
+        self.attachment_list.clear()
+        self.selected_file_paths.clear()
+        self.sources_dialog.items.clear()
+        self.sources_dialog.active = self.sources_dialog.pending = None
+        self._source_selected(None)
+        self._reports.clear()
+        self._choice = self._turn = None
+        self._streamed.clear()
+        self.message_spans.clear()
+        self.session_messages_for_summary.clear()
+        self.memory.clear()
+        self.settings = LynxSettings()
+        self.desktop.look = self.desktop.footer.look = Appearance()
+        self.desktop.art = Artwork()
+        self.tts_service = None
 
     def restart_server_in_background(self) -> None:
         if self._cancel or self.shutting_down:
@@ -1183,6 +1309,8 @@ class LynxMainWindow(QMainWindow):
             return
         if chat != self.active_conversation_id:
             self.load_conversation(chat)
+        if self.chat.history_only:
+            self.chat.menu.setChecked(False)
         self.show_chat()
         message_id = item.data(Qt.ItemDataRole.UserRole + 1)
         if message_id:
@@ -1219,37 +1347,28 @@ class LynxMainWindow(QMainWindow):
             return
         current = self.db.get_conversation(chat)
         if current:
-            title, accepted = QInputDialog.getText(
-                self,
-                "Rename conversation",
-                "Title",
-                text=current["title"],
-            )
-            if accepted and title.strip():
+            prompt = Prompt("Rename conversation", "Title", "Rename", current["title"])
+
+            def rename() -> None:
                 self.db.update_conversation_title(
-                    chat,
-                    title,
-                    title_source="manual",
-                    preserve_manual=False,
+                    chat, prompt.entry.text(), title_source="manual", preserve_manual=False,
                 )
                 self.refresh_conversation_sidebar()
+
+            present(self, prompt, rename)
 
     def delete_conversation(self) -> None:
         chat = self._selected_chat()
         if not chat or self._turn or self.shutting_down:
             return
-        if (
-            QMessageBox.question(
-                self,
-                "Delete conversation?",
-                "Permanently delete the selected conversation, its messages and summaries? "
-                "Saved facts remain in Memory Manager without a source link.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
-            )
-            != QMessageBox.StandardButton.Yes
-        ):
-            return
+        prompt = Prompt(
+            "Delete conversation?",
+            "Permanently delete this conversation, messages and summaries? "
+            "Saved facts remain in Memory Manager without a source link.", "Delete",
+        )
+        present(self, prompt, lambda: self._delete(chat))
+
+    def _delete(self, chat: int) -> None:
         self.db.delete_conversation(chat)
         self._completed_chats.discard(chat)
         if self.active_conversation_id == chat:
@@ -1262,10 +1381,19 @@ class LynxMainWindow(QMainWindow):
     def open_memory_manager(self) -> None:
         if self._turn or self.shutting_down:
             return
+        self.pages.clear_panels()
+        self.pages.present(self._memory_editor())
+
+    def _memory_editor(self) -> MemoryManager:
         dialog = MemoryManager(self.db, self)
         self.tts_events.memory_changed.connect(dialog.refresh)
-        dialog.exec()
+        dialog.finished.connect(lambda: self._after_memory(dialog))
+        return dialog
+
+    def _after_memory(self, dialog: MemoryManager) -> None:
         self.tts_events.memory_changed.disconnect(dialog.refresh)
+        if self.shutting_down:
+            return
         if dialog.source_target:
             self.show_chat()
             chat, message = dialog.source_target
@@ -1280,7 +1408,6 @@ class LynxMainWindow(QMainWindow):
         self.memory = build_active_memory_from_history(messages)
         self.session_messages_for_summary = self.memory.get_messages()[1:]
         self.preview_context()
-        dialog.deleteLater()
 
     def _ensure_history(self) -> None:
         if self._history_pending:
@@ -1381,14 +1508,10 @@ class LynxMainWindow(QMainWindow):
         self.footer.set_context(f"CONTEXT   {prefix}{used:,} / {window:,}", note, used / window)
 
     def browse_files(self) -> None:
-        file_paths, _ = QFileDialog.getOpenFileNames(
-            self,
-            "Attach files to the next message",
-            str(Path.home()),
-        )
-        if not file_paths:
-            return
+        picker = PathPicker("Attach files to the next message", multiple=True)
+        present(self, picker, lambda: self._attach(picker.paths))
 
+    def _attach(self, file_paths: list[str]) -> None:
         available_slots = ATTACHMENT_MAX_FILES - len(self.selected_file_paths)
         new_paths = [path for path in file_paths if path not in self.selected_file_paths]
         accepted_paths = new_paths[:available_slots]
@@ -1455,7 +1578,7 @@ class LynxMainWindow(QMainWindow):
         self.stop_generation_button.setVisible(bool(self._turn))
 
     def _focus_draft(self) -> None:
-        if not self.desktop.at_home and not self.chat.menu.isChecked():
+        if not self.pages.current and not self.desktop.at_home and not self.chat.menu.isChecked():
             self.input_box.setFocus()
 
     def start_server_in_background(self) -> None:
@@ -1500,7 +1623,7 @@ class LynxMainWindow(QMainWindow):
         chat = self.active_conversation_id
         try:
             message_id = self.db.save_message(chat, "user", text)
-        except sqlite3.Error:
+        except DB_ERRORS:
             self.diagnostics.finish(interrupted=True)
             self.append_error_message("Could not store this message. Check database access.")
             return
@@ -1653,7 +1776,7 @@ class LynxMainWindow(QMainWindow):
                 self.db.update_conversation_title(chat, generated_title)
             if extract or title:
                 self.scheduler.wake()
-        except (sqlite3.Error, ValueError):
+        except (*DB_ERRORS, ValueError):
             self.append_error_message("Could not save the assistant response.")
         self.refresh_conversation_sidebar()
         if chat == self.active_conversation_id:
@@ -1722,7 +1845,19 @@ class LynxMainWindow(QMainWindow):
     def request_shutdown(self) -> None:
         if self.shutting_down:
             return
+        if self.shell:
+            self.shell.request_exit()
+            return
+        self.shutdown(locking=False)
+
+    def shutdown(self, *, locking: bool) -> None:
+        if self.shutting_down:
+            if locking:
+                self._summarize_on_close = False
+                self.skip_summary()
+            return
         self.shutting_down = True
+        self.pages.clear_panels()
         self.context_timer.stop()
         self.search_timer.stop()
         self.set_input_enabled(False)
@@ -1734,9 +1869,14 @@ class LynxMainWindow(QMainWindow):
         self.retry_button.hide()
         self.footer.set_status("Stopping workers…", busy=True)
         self._summarize_on_close = (
-            self._cancel is None and self.active_conversation_id in self._completed_chats
+            not locking and self._cancel is None and self.active_conversation_id in self._completed_chats
         )
         self.scheduler.request_shutdown()
+        if locking:
+            try:
+                self.stop_voice()
+            except Exception:
+                self.cleanup_ok = False
         for worker in self._threads.values():
             if isinstance(worker, SourceWorker):
                 worker.cancel.cancel()
@@ -1788,15 +1928,21 @@ class LynxMainWindow(QMainWindow):
         self.request_shutdown()
 
 
+class LynxMainWindow(ProfileWindow):
+    def __init__(self, store=None):
+        super().__init__(SessionView, store)
+
+
 def main() -> None:
     if "--version" in sys.argv[1:]:
         print(f"Lynx {__version__}")
         return
+    protect_process()
     app = QApplication(sys.argv)
     app.setApplicationName("Lynx")
     app.setApplicationVersion(__version__)
     window = LynxMainWindow()
-    window.show()
+    window.showFullScreen()
     sys.exit(app.exec())
 
 

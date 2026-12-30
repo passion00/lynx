@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import stat
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from lynx_core.permission_manager import (
     PermissionManager,
     get_permission_manager,
 )
+from lynx_core.profile_storage import DB_ERRORS
 from lynx_core.turn_types import FailureKind
 
 
@@ -129,11 +131,21 @@ def _safe_stat(path: Path):
         return None
 
 
-def _read_regular_file(path: Path, limit: int) -> bytes:
+def read_regular_file(path: Path, limit: int) -> bytes:
     """Bound the actual read even if the file changes after the initial stat."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    parent = os.open("/", flags | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(path.name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
     with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("Only regular files are supported")
         data = stream.read(limit + 1)
         if len(data) > limit:
@@ -164,48 +176,59 @@ def read_text_file_content(
         )
     path = decision.resolved_target
 
-    if not path.exists():
-        manager.record_outcome(decision, "failed", "not_found")
-        return TextFileReadResult(path=path, error=f"File does not exist: {path}")
+    note = manager.private_note(path)
+    if note is not None:
+        data = manager.session.read("playground", note)
+        path = Path("playground") / note
+        if data is None or len(data) > max_bytes:
+            manager.record_outcome(decision, "failed", "not_found_or_oversized")
+            return TextFileReadResult(path=path, error="Private note missing or too large.")
+        size = len(data)
+    else:
+        if not path.exists():
+            manager.record_outcome(decision, "failed", "not_found")
+            return TextFileReadResult(path=path, error=f"File does not exist: {path}")
 
-    if path.is_dir():
-        manager.record_outcome(decision, "failed", "not_a_file")
-        return TextFileReadResult(
-            path=path,
-            error=f"Path is a directory, not a file: {path}",
-        )
+        if path.is_dir():
+            manager.record_outcome(decision, "failed", "not_a_file")
+            return TextFileReadResult(
+                path=path,
+                error=f"Path is a directory, not a file: {path}",
+            )
 
-    stat_result = _safe_stat(path)
-    if stat_result is None or not path.is_file():
-        manager.record_outcome(decision, "failed", "stat_failed")
-        return TextFileReadResult(path=path, error=f"Could not stat file: {path}")
+        stat_result = _safe_stat(path)
+        if stat_result is None or not path.is_file():
+            manager.record_outcome(decision, "failed", "stat_failed")
+            return TextFileReadResult(path=path, error=f"Could not stat file: {path}")
 
-    if stat_result.st_size > max_bytes:
-        manager.record_outcome(decision, "failed", "size_limit")
-        return TextFileReadResult(
-            path=path,
-            size_bytes=stat_result.st_size,
-            error=(
-                f"Refused to read file larger than {_human_size(max_bytes)}: "
-                f"{path} ({_human_size(stat_result.st_size)})"
-            ),
-        )
+        if stat_result.st_size > max_bytes:
+            manager.record_outcome(decision, "failed", "size_limit")
+            return TextFileReadResult(
+                path=path,
+                size_bytes=stat_result.st_size,
+                error=(
+                    f"Refused to read file larger than {_human_size(max_bytes)}: "
+                    f"{path} ({_human_size(stat_result.st_size)})"
+                ),
+            )
 
-    try:
-        data = _read_regular_file(path, max_bytes)
-    except OSError as error:
-        manager.record_outcome(decision, "failed", "read_failed")
-        return TextFileReadResult(
-            path=path,
-            size_bytes=stat_result.st_size,
-            error=f"Could not read file {path}: {error}",
-        )
+        try:
+            data = read_regular_file(path, max_bytes)
+        except OSError as error:
+            manager.record_outcome(decision, "failed", "read_failed")
+            return TextFileReadResult(
+                path=path,
+                size_bytes=stat_result.st_size,
+                error=f"Could not read file {path}: {error}",
+            )
+
+        size = stat_result.st_size
 
     if b"\x00" in data[:4096]:
         manager.record_outcome(decision, "failed", "binary_file")
         return TextFileReadResult(
             path=path,
-            size_bytes=stat_result.st_size,
+            size_bytes=size,
             error=f"Refused to display likely-binary file: {path}",
         )
 
@@ -222,7 +245,7 @@ def read_text_file_content(
             manager.record_outcome(decision, "failed", "character_limit")
             return TextFileReadResult(
                 path=path,
-                size_bytes=stat_result.st_size,
+                size_bytes=size,
                 error=(
                     f"Attachment {path.name} has {len(text):,} characters; "
                     f"maximum allowed is {max_chars:,} characters. Path: {path}"
@@ -239,7 +262,7 @@ def read_text_file_content(
     return TextFileReadResult(
         path=path,
         content=text,
-        size_bytes=stat_result.st_size,
+        size_bytes=size,
         truncated=truncated,
         had_decode_errors=had_decode_errors,
     )
@@ -334,6 +357,39 @@ def load_attachment_context(
     )
 
 
+def _private_listing(manager: PermissionManager, decision: PermissionDecision, *,
+                     pattern: str = "", query: str = "") -> str | None:
+    folder = manager.private_note(decision.resolved_target)
+    if folder is None:
+        return None
+    prefix = "" if folder == "." else folder + "/"
+    limit = MAX_SEARCH_RESULTS if pattern or query else MAX_LIST_ENTRIES
+    results = []
+    with closing(manager.session.connect()) as db:
+        rows = db.execute(
+            "SELECT name, length(content) FROM lynx_objects WHERE category='playground' "
+            "AND substr(name, 1, ?)=? ORDER BY name LIMIT ?", (len(prefix), prefix, MAX_WALK_DIRS),
+        )
+        for name, size in rows:
+            check_cancelled()
+            if pattern and pattern not in name.lower():
+                continue
+            if query:
+                if size > MAX_TEXT_SEARCH_FILE_BYTES:
+                    continue
+                text = db.execute("SELECT content FROM lynx_objects WHERE category='playground' "
+                                  "AND name=?", (name,)).fetchone()[0].decode(errors="replace")
+                for number, line in enumerate(text.splitlines(), 1):
+                    if query in line.lower():
+                        results.append(f"playground/{name}:{number}: {line[:240]}")
+                        break
+            else:
+                results.append("playground/" + name)
+            if len(results) >= limit:
+                break
+    return _finish(manager, decision, "\n".join(results) or "No matching private notes.")
+
+
 def list_directory(
     path_text: str,
     *,
@@ -348,6 +404,8 @@ def list_directory(
         return _denied_message(decision)
     path = decision.resolved_target
 
+    if (listing := _private_listing(manager, decision)) is not None:
+        return listing
     if not path.exists():
         return _finish(manager, decision, f"Directory does not exist: {path}", status="failed", detail="not_found")
 
@@ -355,7 +413,7 @@ def list_directory(
         return _finish(manager, decision, f"Path is not a directory: {path}", status="failed", detail="not_a_directory")
 
     try:
-        entries = list(path.iterdir())
+        entries = [item for item in path.iterdir() if manager.is_read_path_permitted(item)]
     except Exception as error:
         return _finish(manager, decision, f"Could not list directory {path}: {error}", status="failed", detail="list_failed")
 
@@ -403,6 +461,8 @@ def search_file_names(
         return _denied_message(decision)
     root = decision.resolved_target
 
+    if (listing := _private_listing(manager, decision, pattern=pattern)) is not None:
+        return listing
     if not root.exists():
         return _finish(manager, decision, f"Search root does not exist: {root}", status="failed", detail="not_found")
 
@@ -475,6 +535,8 @@ def search_text_files(
         return _denied_message(decision)
     root = decision.resolved_target
 
+    if (listing := _private_listing(manager, decision, query=query_lower)) is not None:
+        return listing
     if not root.exists():
         return _finish(manager, decision, f"Search root does not exist: {root}", status="failed", detail="not_found")
 
@@ -508,7 +570,7 @@ def search_text_files(
                 continue
 
             try:
-                data = _read_regular_file(file_path, MAX_TEXT_SEARCH_FILE_BYTES)
+                data = read_regular_file(file_path, MAX_TEXT_SEARCH_FILE_BYTES)
             except OSError:
                 continue
 
@@ -601,8 +663,11 @@ def write_playground_file(
     if not decision.allowed:
         return _denied_message(decision)
     target = decision.resolved_target
+    note = manager.private_note(target)
+    if note is not None:
+        target = Path("playground") / note
 
-    if target.exists():
+    if note is None and target.exists():
         return _finish(
             manager,
             decision,
@@ -612,7 +677,12 @@ def write_playground_file(
         )
 
     try:
-        _create_playground_file(manager.playground_dir, target, content)
+        if note is not None:
+            manager.session.put("playground", note, content.encode())
+        else:
+            _create_playground_file(manager.playground_dir, target, content)
+    except DB_ERRORS:
+        return _finish(manager, decision, "Could not create the private note.", status="failed")
     except FileExistsError:
         return _finish(
             manager,

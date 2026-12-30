@@ -11,6 +11,7 @@ from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from time import monotonic
 
+from lynx_core.profile_storage import active_session
 from lynx_core.settings import LynxSettings, validate_host
 
 CHAT_ROUTE = "/v1/chat/completions"
@@ -133,9 +134,20 @@ def open_response(
             recover()
             cancel.check()
             connection.connect()
+        # Recheck ownership after connecting (including crash recovery), before
+        # sending any prompt, tokens or metadata to a potentially reused port.
+        session = active_session()
+        headers = {"Content-Type": "application/json", "Connection": "close"}
+        if session and (route != "/health" or payload is not None):
+            if (not session.model_alive or not session.model_token
+                    or not session.model_alive(settings.host, settings.port)):
+                raise ModelError("No active local model for this profile. Check the server and retry.")
+            headers["Authorization"] = "Bearer " + session.model_token
         sock = connection.sock
         cancel.attach(sock)
         sock.settimeout(timeout)
+        if route == CHAT_ROUTE and payload is not None:
+            payload = {**payload, "cache_prompt": False}
         body = (
             json.dumps(payload, ensure_ascii=False).encode("utf-8")
             if payload is not None
@@ -147,7 +159,7 @@ def open_response(
             "POST" if body is not None else "GET",
             route,
             body,
-            {"Content-Type": "application/json", "Connection": "close"},
+            headers,
         )
         with connection.getresponse() as response:
             if response.status != 200:

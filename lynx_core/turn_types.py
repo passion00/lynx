@@ -149,6 +149,8 @@ class ToolResult:
     verification: Verification = Verification.UNCHECKED
     failure: FailureKind | None = None
     citations: tuple[Citation, ...] = ()
+    inputs: tuple[str, ...] = field(default=(), repr=False)
+    operations: tuple[str, ...] = field(default=(), repr=False)
 
     @property
     def success(self) -> bool:
@@ -163,6 +165,17 @@ class TurnReport:
     template_status: str = ""
     clarification: bool = False
     choice: ExerciseChoice | None = field(default=None, repr=False)
+
+    @property
+    def answer_verification(self) -> Verification:
+        """Current sources alone never certify an answer or a clarification."""
+        if self.clarification or not self.results:
+            return Verification.UNCHECKED
+        last = self.results[-1]
+        if (last.turn_id != self.turn_id or not last.success
+                or last.tool not in (Tool.VERIFY, Tool.SYMBOLIC, Tool.CALCULATOR)):
+            return Verification.UNCHECKED
+        return last.verification
 
     @property
     def citations(self) -> tuple[Citation, ...]:

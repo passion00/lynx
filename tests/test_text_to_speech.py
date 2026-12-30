@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from time import monotonic, sleep
 import tempfile
 import threading
 import unittest
@@ -12,6 +13,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase
+from lynx_core.model_http import CHAT_ROUTE, ModelError
+from lynx_core.model_response import ModelResponse
 from lynx_core.settings import LynxSettings, load_settings, save_settings
 from lynx_core.text_to_speech import (
     CODE_BLOCK_OMITTED,
@@ -20,7 +23,8 @@ from lynx_core.text_to_speech import (
     find_installed_voice_models,
     normalize_text_for_speech,
 )
-from lynx_gui import LynxMainWindow, ModelSettingsDialog
+from lynx_gui import SessionView, ModelSettingsDialog
+from tests.local_http import server
 
 
 class FakeSynthesizer:
@@ -316,9 +320,9 @@ class GuiVoiceRoutingTests(unittest.TestCase):
             patch("lynx_gui.LynxDatabase", return_value=database),
             patch("lynx_gui.load_settings", return_value=settings),
             patch("lynx_gui.TextToSpeechService", return_value=fake_tts),
-            patch.object(LynxMainWindow, "start_server_in_background"),
+            patch.object(SessionView, "start_server_in_background"),
         ):
-            window = LynxMainWindow()
+            window = SessionView()
         return temporary_directory, database, window, fake_tts
 
     def test_settings_dialog_selects_an_installed_voice(self) -> None:
@@ -460,27 +464,55 @@ class GuiVoiceRoutingTests(unittest.TestCase):
 
     def test_sending_new_request_clears_thinking_panel(self) -> None:
         temporary, database, window, _ = self.make_window(voice_enabled=False)
-        fake_thread = Mock()
-        fake_thread.started.connect = Mock()
-        fake_thread.finished.connect = Mock()
-        fake_worker = Mock()
-        fake_worker.finished.connect = Mock()
-        fake_worker.error.connect = Mock()
-        fake_worker.attachment_notice.connect = Mock()
-        fake_worker.reasoning_update.connect = Mock()
+        release = threading.Event()
+        deferred = []
+
+        def background(handler, payload):
+            if handler.path == CHAT_ROUTE:
+                deferred.append(handler.path)
+                handler.respond({"choices": [{"message": {"content": "NO_FACTS"}}]})
+            else:
+                handler.respond({}, 404)
+
+        def generate(*args, **kwargs):
+            kwargs["on_reasoning_delta"]("New reasoning")
+            release.wait(3)
+            return ModelResponse("New reasoning", "Completed")
+
+        def wait_for(predicate):
+            until = monotonic() + 5
+            while not predicate() and monotonic() < until:
+                self.application.processEvents()
+                sleep(0.002)
+            self.assertTrue(predicate())
+
         try:
+            # Saving a completed turn wakes the real extraction and title
+            # scheduler. Its own thread reads settings outside the foreground
+            # patches and must use this test's loopback service as well.
+            self.enterContext(patch("lynx_core.settings.SETTINGS_PATH", Path(temporary.name) / "settings.json"))
+            window.settings.port = self.enterContext(server(background))
+            save_settings(window.settings)
             window.thinking_panel.setPlainText("Old reasoning")
             window.input_box.setText("A new typed request")
             with (
-                patch("lynx_gui.QThread", return_value=fake_thread),
-                patch("lynx_gui.SendMessageWorker", return_value=fake_worker),
+                patch("lynx_gui.ask_model", side_effect=generate),
+                patch("lynx_core.context_budget.request_json", side_effect=ModelError()),
+                patch("lynx_core.reasoning.request_json", side_effect=ModelError()),
             ):
                 window.send_message()
-            self.assertEqual(window.thinking_panel.toPlainText(), "")
-            fake_worker.reasoning_update.connect.assert_called_once_with(
-                window.on_reasoning_update
-            )
+                self.assertEqual(window.thinking_panel.toPlainText(), "")
+                wait_for(lambda: window.thinking_panel.toPlainText() == "New reasoning")
+                release.set()
+                wait_for(lambda: not window._threads and window.scheduler.idle)
+                self.assertIn(CHAT_ROUTE, deferred)
+                self.assertFalse(database.connection.execute(
+                    "SELECT 1 FROM messages WHERE needs_facts OR needs_title"
+                ).fetchone())
         finally:
+            release.set()
+            wait_for(lambda: not window._threads)
+            window.scheduler.shutdown()
             window.deleteLater()
             database.close()
             temporary.cleanup()

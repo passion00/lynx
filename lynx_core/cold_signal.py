@@ -6,7 +6,7 @@ from functools import lru_cache
 from math import cos, pi, sin
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QBuffer, QIODevice, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -22,7 +22,9 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 
-from lynx_core.appearance import ASSETS, BUNDLED, Appearance
+from lynx_core.appearance import ASSETS, BUNDLED, CUSTOM_WALLPAPER, PRIVATE_WALLPAPER, Appearance
+from lynx_core.file_tools import read_regular_file
+from lynx_core.profile_storage import DB_ERRORS, ProfileError, active_session
 from lynx_core.permission_manager import PermissionKind, get_permission_manager
 
 INK = "#061119"
@@ -235,16 +237,30 @@ def symbol(painter: QPainter, name: str, rect: QRectF, color: str) -> None:
     painter.restore()
 
 
-def load_artwork(path: Path) -> QImage:
+def read_wallpaper(path: Path) -> bytes:
+    if path in (PRIVATE_WALLPAPER, CUSTOM_WALLPAPER):
+        if session := active_session():
+            name = "custom" if path == CUSTOM_WALLPAPER else "wallpaper.webp"
+            return session.read("appearance", name) or b""
+        return b""
+    decision = get_permission_manager().check(PermissionKind.READ, path, "wallpaper")
+    if not decision.allowed or decision.resolved_target != path:
+        return b""
+    return read_regular_file(path, 48 * 1024 * 1024)
+
+
+def load_artwork(path: Path, data: bytes | None = None) -> QImage:
     try:
-        if path != BUNDLED:
-            decision = get_permission_manager().check(PermissionKind.READ, path, "wallpaper")
-            if not decision.allowed:
+        if path == BUNDLED:
+            reader = QImageReader(str(path))
+        else:
+            data = read_wallpaper(path) if data is None else data
+            if not data or len(data) > 48 * 1024 * 1024:
                 return QImage()
-            path = decision.resolved_target
-        if not path.is_file() or path.stat().st_size > 48 * 1024 * 1024:
-            return QImage()
-        reader = QImageReader(str(path))
+            buffer = QBuffer()
+            buffer.setData(data)
+            buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+            reader = QImageReader(buffer)
         if bytes(reader.format()).lower() not in (b"png", b"jpeg", b"webp", b"bmp"):
             return QImage()
         size = reader.size()
@@ -252,7 +268,7 @@ def load_artwork(path: Path) -> QImage:
             return QImage()
         reader.setAutoTransform(True)
         return reader.read()
-    except (OSError, ValueError, RuntimeError):
+    except (*DB_ERRORS, ProfileError, OSError, ValueError, RuntimeError):
         return QImage()
 
 

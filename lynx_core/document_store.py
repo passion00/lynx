@@ -16,9 +16,13 @@ from lynx_core.document_access import DocumentAccess, Entry, Root, unavailable
 from lynx_core.document_search import (
     MAX_CANDIDATES, MAX_HITS, MAX_KEYWORDS, MAX_QUERY, Passage, index_text, named_files, ranked_rows, terms,
 )
-from lynx_core.isolated import run_isolated
+from lynx_core.isolated import DOCUMENT_TYPES, run_isolated
+from lynx_core.memory_text import fold
 from lynx_core.model_http import Cancellation
 from lynx_core.paths import DATA_DIR
+from lynx_core.profile_storage import (
+    OPERATIONAL_ERRORS, ProfileError, active_session, in_profile_storage,
+)
 from lynx_core.permission_manager import PermissionManager, get_permission_manager
 from lynx_core.turn_types import (
     Citation,
@@ -104,10 +108,21 @@ class DocumentStore:
         use_fts: bool = True, temporary: bool = False,
     ):
         self.temporary = temporary
+        self._manifests: dict[str, tuple[int, frozenset[str], dict[str, str]]] = {}
         self.access = DocumentAccess(manager or get_permission_manager(),
                                      path.parent if path else DATA_DIR)
-        path = path or DATA_DIR / "sources" / "index.sqlite3"
-        if not temporary:
+        session = active_session()
+        if temporary:
+            self.connection = sqlite3.connect(":memory:", timeout=2)
+            self.connection.row_factory = sqlite3.Row
+        elif session:
+            if path is not None:
+                raise ProfileError("Cannot open an external index in this profile.")
+            self.connection = session.connect()
+        else:
+            if (path is None or path.resolve().is_relative_to(DATA_DIR / "profiles")
+                    or in_profile_storage(path.resolve())):
+                raise ProfileError("Unlock a profile before opening sources.")
             path.parent.mkdir(exist_ok=True, parents=True, mode=0o700)
             # Create privately even if the profile pre-dates the Sources feature.
             if path.parent.is_symlink():
@@ -120,8 +135,8 @@ class DocumentStore:
                     raise TurnFailure(FailureKind.DENIED, "The index requires a private regular file.")
             finally:
                 os.close(descriptor)
-        self.connection = sqlite3.connect(":memory:" if temporary else path, timeout=2)
-        self.connection.row_factory = sqlite3.Row
+            self.connection = sqlite3.connect(path, timeout=2)
+            self.connection.row_factory = sqlite3.Row
         self.fts_enabled = False
         try:
             self.connection.execute("PRAGMA foreign_keys=ON")
@@ -130,7 +145,7 @@ class DocumentStore:
             self.connection.executescript(_SCHEMA)
             if use_fts:
                 self._fts()
-        except sqlite3.Error:
+        except BaseException:
             self.close()
             raise
 
@@ -151,7 +166,7 @@ class DocumentStore:
                         "INSERT INTO source_fts(source_fts, rank) VALUES('secure-delete', 1)"
                     )
             self.fts_enabled = True
-        except sqlite3.OperationalError as error:
+        except OPERATIONAL_ERRORS as error:
             if "no such module" not in str(error):
                 raise
             # A cache made on an FTS build may be reopened without that module.
@@ -341,11 +356,33 @@ class DocumentStore:
         ).fetchone():
             raise unavailable()
 
+    def _manifest(
+        self, collection: sqlite3.Row, cancel: Cancellation, names: frozenset[str] = frozenset(),
+    ) -> dict[str, str]:
+        """Detect newly added or replaced files, including previously unranked ones."""
+        manifest = {}
+        with self.access.manager.discovery_audit():
+            for entry in self.access.discover(_root(collection), cancel):
+                if entry.reason and (not entry.relative or "limit" in entry.reason.lower()):
+                    raise unavailable()
+                path = Path(entry.relative)
+                if path.suffix.lower()[1:] in DOCUMENT_TYPES and (not names or fold(path.name) in names):
+                    manifest[entry.relative] = entry.stamp
+        return manifest
+
+    def filenames(self, collection_id: str) -> tuple[str, ...]:
+        # Identical basenames can occur in different subdirectories.
+        return tuple(Path(row[0]).name for row in self.connection.execute(
+            "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
+        ))
+
     def search(
         self, collection_id: str, query: str, turn_id: str, cancel: Cancellation,
         *, limit: int = MAX_HITS, require_complete: bool = False,
         require_days: frozenset[str] = frozenset(),
         require_labels: frozenset[str] = frozenset(),
+        row_filter: Callable[[str], bool] | None = None,
+        field_terms: frozenset[str] = frozenset(),
     ) -> list[Passage]:
         cancel.check()
         collection = self._current(collection_id)
@@ -362,10 +399,22 @@ class DocumentStore:
             if not selected or not covered or selected & missing:
                 raise unavailable()
         epoch = collection["epoch"]
+        if require_complete and (collection["directory"] or self.temporary):
+            known = dict(self.connection.execute(
+                "SELECT relative, stamp FROM documents WHERE collection_id=?", (collection_id,)
+            ))
+            selected, _ = named_files(query, {Path(name).name for name in known})
+            # A new file with the same basename makes a previously unique
+            # selection ambiguous. Changes to unrelated names stay out of scope.
+            scope = frozenset(fold(name) for name in selected)
+            current = self._manifest(collection, cancel, scope)
+            if any(known.get(name) != stamp for name, stamp in current.items() if stamp or scope):
+                raise unavailable()
+            self._manifests[collection_id] = epoch, scope, current
         limit = min(MAX_HITS, max(1, limit))
         ranked = ranked_rows(self.connection, collection_id, query, self.fts_enabled, cancel,
                              require_complete=require_complete, require_days=require_days,
-                             require_labels=require_labels)
+                             require_labels=require_labels, row_filter=row_filter, field_terms=field_terms)
         hits: list[Passage] = []
         checked: dict[str, bool] = {}
         seen = set()
@@ -411,8 +460,17 @@ class DocumentStore:
                 raise unavailable()
             if passage.epoch is not None:
                 epochs.add((passage.citation.collection_id, passage.epoch))
+        if self.temporary and epochs:
+            # Each attachment is its own collection. A file with no initial
+            # hits can gain a matching row before the answer is checked.
+            epochs.update((key, manifest[0]) for key, manifest in self._manifests.items())
         for collection_id, epoch in epochs:
-            self._current(collection_id, epoch)
+            collection = self._current(collection_id, epoch)
+            if collection_id in self._manifests:
+                original, scope, current = self._manifests[collection_id]
+                if original != epoch or self._manifest(collection, cancel, scope) != current:
+                    raise unavailable()
+                self._current(collection_id, epoch)
 
     def read(self, citation: Citation, turn_id: str, cancel: Cancellation) -> str:
         cancel.check()

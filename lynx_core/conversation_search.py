@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from lynx_core.profile_storage import OPERATIONAL_ERRORS
 from lynx_core.memory_text import fold
 
 
@@ -81,7 +82,7 @@ def ensure_search_index(connection: sqlite3.Connection, enabled: bool = True) ->
                         AFTER {event} ON {table} BEGIN {statements} END
                     """)
         return True
-    except sqlite3.OperationalError as error:
+    except OPERATIONAL_ERRORS as error:
         if not any(word in str(error).lower() for word in ("fts5", "tokenizer", "trigram")):
             raise
         # A previously indexed database may be opened by a build without FTS.

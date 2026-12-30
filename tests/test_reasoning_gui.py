@@ -5,22 +5,24 @@ from __future__ import annotations
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QPlainTextEdit
 
 from lynx_core.database import LynxDatabase
+from lynx_core.profiles import ProfileStore
 from lynx_core.model_http import ModelError, check_cancelled
 from lynx_core.model_response import ModelResponse
 from lynx_core.permission_manager import PermissionManager
 from lynx_core.settings import LynxSettings, load_settings, save_settings
 from lynx_core.source_dialog import DetailsDialog, ExcerptDialog, SourceAction, SourceJob
 from lynx_core.turn_types import Mode
-from lynx_gui import LynxMainWindow, ModelSettingsDialog
+from lynx_gui import SessionView, ModelSettingsDialog
 
 
 class ReasoningGuiTests(unittest.TestCase):
@@ -44,8 +46,11 @@ class ReasoningGuiTests(unittest.TestCase):
         self.notes.mkdir()
         self.path = self.notes / "İstanbul uzun çalışma belgesi örneği.txt"
         self.path.write_text("Çizim dersi İzmir'de yapılacak.\n", encoding="utf-8")
+        store = ProfileStore(self.profile)
+        identity = store.create("Demo")
+        session = self.enterContext(closing(store.unlock(identity.identifier)))
+        self.enterContext(session.bound())
         self.manager = PermissionManager(home_dir=self.home, audit_path=self.profile / "audit.jsonl")
-        self.enterContext(patch("lynx_core.settings.SETTINGS_PATH", self.profile / "settings.json"))
         self.enterContext(patch("lynx_core.appearance.DATA_DIR", self.profile))
         self.enterContext(patch("lynx_core.document_store.DATA_DIR", self.profile))
         self.enterContext(patch("lynx_core.document_store.get_permission_manager", return_value=self.manager))
@@ -60,11 +65,11 @@ class ReasoningGuiTests(unittest.TestCase):
         self.title = self.enterContext(patch("lynx_gui.generate_semantic_title"))
         self.title.return_value.title = "Synthetic"
         save_settings(LynxSettings(reasoning_mode="auto", tts_enabled=True))
-        self.db = LynxDatabase(self.profile / "chat.db")
+        self.db = LynxDatabase()
         self.addCleanup(self.db.close)
         with (patch("lynx_gui.LynxDatabase", return_value=self.db),
-              patch.object(LynxMainWindow, "start_server_in_background")):
-            self.window = LynxMainWindow()
+              patch.object(SessionView, "start_server_in_background")):
+            self.window = SessionView()
         self.addCleanup(self.close_window)
         self.window.on_server_ready()
         self.window.show()
@@ -86,9 +91,11 @@ class ReasoningGuiTests(unittest.TestCase):
         win.sources_button.click()
         dialog = win.sources_dialog
         self.wait(lambda: not dialog.busy)
-        with (patch("lynx_core.source_dialog.QFileDialog.getExistingDirectory", return_value=str(self.notes)),
-              patch("lynx_core.source_dialog.QInputDialog.getText", return_value=("İş projesi", True))):
-            dialog.add_folder.click()
+        dialog.add_folder.click()
+        win.pages.current.path.setText(str(self.notes))
+        win.pages.current.choose.click()
+        win.pages.current.entry.setText("İş projesi")
+        win.pages.current.confirm.click()
         self.wait(lambda: not dialog.busy)
         self.assertTrue(win.collection_id, dialog.notice.text())
         self.assertEqual(dialog.items.count(), 1)
@@ -112,11 +119,11 @@ class ReasoningGuiTests(unittest.TestCase):
         self.assertEqual(load_settings().reasoning_mode, "auto")
         self.assertEqual(win.input_box.text(), "Merhaba")
         self.assertEqual(win.settings.reasoning_mode, "auto")
-        with (patch.object(ModelSettingsDialog, "exec", return_value=QDialog.DialogCode.Accepted),
-              patch.object(ModelSettingsDialog, "get_settings",
-                           return_value=LynxSettings(reasoning_mode="deep", tts_enabled=True)),
-              patch.object(win, "restart_server_in_background") as restart):
+        with patch.object(win, "restart_server_in_background") as restart:
             win.open_model_settings_dialog()
+            editor = win.pages.current.content
+            editor.mode_input.select_mode("deep")
+            editor.accept()
         restart.assert_not_called()
         self.assertEqual(load_settings().reasoning_mode, "deep")
         self.assertEqual(win.mode_selector.currentText(), "Deep")
@@ -177,8 +184,9 @@ class ReasoningGuiTests(unittest.TestCase):
         win.open_sources()
         dialog = win.sources_dialog
         self.wait(lambda: not dialog.busy)
-        with patch("lynx_core.source_dialog.QInputDialog.getText", return_value=("Matematik", True)):
-            dialog.rename.click()
+        dialog.rename.click()
+        win.pages.current.entry.setText("Matematik")
+        win.pages.current.confirm.click()
         self.wait(lambda: not dialog.busy)
         self.assertEqual(dialog.active.name, "Matematik")
         dialog.disable.click()
@@ -261,7 +269,8 @@ class ReasoningGuiTests(unittest.TestCase):
     def test_long_untrusted_excerpt_label_and_unicode_highlight(self) -> None:
         label = "<img src='file:///absent'>" + "Ö" * 180 + ".txt"
         dialog = ExcerptDialog(label, "İzmir\r\nTest 🌱", self.window)
-        dialog.show()
+        self.window.resize(720, 460)
+        self.window.pages.present(dialog)
         self.app.processEvents()
         excerpt = dialog.findChild(QPlainTextEdit)
         self.assertIn("🌱", excerpt.textCursor().selectedText())
@@ -291,6 +300,7 @@ class ReasoningGuiTests(unittest.TestCase):
         self.assertTrue(win.chat.actions.isEnabled())
         win.chat.actions.click()
         self.assertTrue(win.findChild(DetailsDialog).isVisible())
+        win.pages.back()
         report = next(iter(win._reports.values()))
         citation = report.citations[0]
         self.assertIn(citation.label, win.chat_screen.toPlainText())

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 · Local profiles · 2026-12-31
+
+- Preserve activity filters, labeled records, explicit days and inclusive weekday ranges in English and Turkish document calculations. Apply conversion and a final operation in order. Recheck selected records, units, source revisions and displayed results. Show inputs and operations in **Actions** with distinct answer and source checks.
+- Keep the requested variable when a symbolic question asks for just its value. Ask for clarification on ambiguous measurements and unsupported worksheet steps.
+- Open the Cold Signal desktop fullscreen at a profile picker. Add a persistent restore button, F11, Ctrl+L and inline navigation for Settings, file selection, confirmations, source excerpts and account controls. Preserve the active chat during navigation.
+- Isolate personal profiles, explicitly designated Testing profiles and temporary Guest sessions. Require the desktop and terminal to select and unlock before reading private content. Stop services, release handles and discard session state on switch.
+- Use independent random SQLCipher keys protected with Argon2id and AES-GCM. Keep managed indexes, preferences, private assets, notes, audits and backups inside encrypted storage. Use anonymous memory for playback and a separate managed llama.cpp process for each login.
+- Add authenticated backup, restore into a new profile and optional adoption of 0.2.1 and 0.3.0 data. Original plaintext files remain until verified, deliberate cleanup. Password loss is permanent. Profiles with an empty password are freely accessible.
+
+Install the new [pinned dependencies](requirements.txt). Read [migration and restore](docs/MIGRATION.md), [profile security](docs/PROFILE_SECURITY.md), [desktop controls](docs/COLD_SIGNAL.md) and [calculation limits](docs/REASONING.md) before upgrading. The default model remains Qwen3 4B Q4_K_M on CPU.
+
 ## 0.3.0 · Intelligence & Reasoning · 2026-12-29
 
 - Add Instant, Auto and Deep to the Cold Signal desktop. Use Auto for existing and new profiles by default. Send captures the session choice, selected collection and attachments. **Actions** explains the choice and any server fallback.

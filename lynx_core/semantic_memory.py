@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import math
-import sqlite3
 import struct
 from collections.abc import Callable
 from contextlib import closing
@@ -14,6 +13,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from lynx_core.profile_storage import DB_ERRORS
 from lynx_core.database import LynxDatabase
 from lynx_core.model_http import check_cancelled
 from lynx_core.settings import LynxSettings
@@ -109,7 +109,7 @@ class LocalEmbeddings:
             KeyError,
             TypeError,
             OSError,
-            sqlite3.Error,
+            *DB_ERRORS,
             OverflowError,
             RecursionError,
             struct.error,

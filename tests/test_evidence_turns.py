@@ -296,6 +296,55 @@ class EvidenceTurns(unittest.TestCase):
                                      for step in report.results))
         self.generate.assert_not_called()
 
+    def test_named_file_requires_one_current_match_even_in_separate_folders(self) -> None:
+        self.index_files(**{"Route.md": "Walking distance: 2 km"})
+        question = "In my notes, find the total walking distance in Route.md."
+        backup = self.folder / "earlier"
+        backup.mkdir()
+        for self.fts in (False, True):
+            for filename in ("Route.md", "ROUTE.md"):
+                with self.subTest(fts=self.fts, filename=filename):
+                    other = backup / filename
+                    other.write_text("Walking distance: 5 km")
+                    self.assertFalse(self.store.refresh(self.collection).issues)
+                    paths = str(self.folder / "Route.md"), str(other)
+                    for options in ({}, dict(selected=False, attachments=paths, search_attachments=True)):
+                        result = self.ask(question, **options)
+                        self.assertTrue(result.report.clarification, result.answer)
+                        self.assert_no_calculation(result.report)
+                        self.assertNotIn("=", result.answer)
+                        self.assertIn("filename", result.answer)
+                    other.unlink()
+                    self.assertFalse(self.store.refresh(self.collection).issues)
+        self.assert_calculated(self.ask(question), "= 2 km", "Route.md")
+        self.generate.assert_not_called()
+
+    def test_new_namesake_before_final_check_invalidates_only_the_named_scope(self) -> None:
+        self.index_files(**{"Route.md": "Walking distance: 2 km"})
+        question = "In my notes, find the total walking distance in Route.md."
+        nested = self.folder / "subfolder"
+        nested.mkdir()
+        for self.fts in (True, False):
+            with self.subTest(fts=self.fts):
+                added = nested / "Extra.md"
+
+                def create(phase: str) -> None:
+                    if phase == "Checking result":
+                        added.write_text("Walking distance: 7 km")
+
+                self.hooks.phase = create
+                self.assert_calculated(self.ask(question), "= 2 km", "Route.md")
+                added = nested / "route.md"
+                with self.assertRaises(TurnFailure) as failure:
+                    self.ask(question)
+                self.assertEqual(failure.exception.kind, FailureKind.STALE)
+                report = self.turn.report()
+                self.assert_no_calculation(report)
+                self.assertFalse(report.citations)
+                self.assertFalse(any(step.inputs or "=" in step.detail for step in report.results))
+                added.unlink()
+        self.generate.assert_not_called()
+
     def test_temporary_operands_must_remain_current_until_verification(self) -> None:
         source = self.folder / "trip.txt"
         source.write_text("First distance: 9 km\nLast distance: 5 km")
@@ -312,6 +361,24 @@ class EvidenceTurns(unittest.TestCase):
         self.assert_no_calculation(self.turn.report())
         self.assertFalse(self.turn.report().citations)
         self.assertEqual(self.store.collections()[0].count, 0)
+        self.generate.assert_not_called()
+
+    def test_initially_unmatched_attachment_must_still_be_current_at_verification(self) -> None:
+        foot, road = self.folder / "foot.md", self.folder / "road.md"
+        foot.write_text("Walking distance: 9 km")
+        road.write_text("Driving distance: 3 km")
+
+        def edit(phase: str) -> None:
+            if phase == "Checking result":
+                road.write_text("Walking distance: 1 km")
+
+        self.hooks.phase = edit
+        with self.assertRaises(TurnFailure) as failure:
+            self.ask("Find the total walking distance in my notes.", selected=False,
+                     attachments=(str(foot), str(road)), search_attachments=True)
+        self.assertEqual(failure.exception.kind, FailureKind.STALE)
+        self.assert_no_calculation(self.turn.report())
+        self.assertFalse(self.turn.report().citations)
         self.generate.assert_not_called()
 
     def test_subtract_from_binds_roles_independently_of_row_and_file_order(self) -> None:

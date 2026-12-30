@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -12,13 +11,15 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QListWidget,
-    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QDialogButtonBox, QHBoxLayout, QLabel, QListWidget,
+    QListWidgetItem, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
+from lynx_core.panels import Panel, PathPicker, Prompt, present
+from lynx_core.profile_storage import DB_ERRORS, active_session, session_worker
 from lynx_core.document_store import Collection, DocumentStore
 from lynx_core.model_http import Cancellation, Cancelled
-from lynx_core.turn_types import TurnFailure, TurnReport
+from lynx_core.turn_types import Tool, TurnFailure, TurnReport, Verification
 
 
 class SourceAction(StrEnum):
@@ -64,6 +65,7 @@ class SourceWorker(QObject):
 
     def __init__(self, job: SourceJob):
         super().__init__()
+        self.session = active_session()
         self.job = job
         self.cancel = Cancellation()
 
@@ -89,6 +91,7 @@ class SourceWorker(QObject):
         return Library(store.collections(), added)
 
     @Slot()
+    @session_worker
     def run(self) -> None:
         try:
             job = self.job
@@ -104,7 +107,7 @@ class SourceWorker(QObject):
             self.error.emit("Indexing stopped. Refresh to finish any remaining documents.")
         except TurnFailure as error:
             self.error.emit(str(error))
-        except (OSError, sqlite3.Error, ValueError):
+        except (OSError, *DB_ERRORS, ValueError):
             self.error.emit("Sources unavailable. Check access to the local index.")
         except Exception:
             self.error.emit("Source operation failed. Try refreshing the collection.")
@@ -118,9 +121,9 @@ def _note(text: str) -> QLabel:
     return label
 
 
-def _close(dialog: QDialog) -> QDialogButtonBox:
+def _close(dialog: Panel) -> QDialogButtonBox:
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-    buttons.rejected.connect(dialog.close)
+    buttons.rejected.connect(dialog.reject)
     return buttons
 
 
@@ -143,7 +146,8 @@ def status(collection: Collection) -> str:
     return f"{files} · {issues} · {when} UTC"
 
 
-class SourcesDialog(QDialog):
+class SourcesDialog(Panel):
+    persistent = True
     requested = Signal(object)
     selected = Signal(object)
     stop_requested = Signal()
@@ -157,6 +161,7 @@ class SourcesDialog(QDialog):
         self.select_added = False
         self.pending: SourceJob | None = None
         self.items = QListWidget()
+        self.initial_focus = self.items
         self.items.setAccessibleName("Named document collections")
         self.items.currentRowChanged.connect(self._selection)
         self.items.itemActivated.connect(self._use)
@@ -179,7 +184,7 @@ class SourcesDialog(QDialog):
         self.none = _button("Use none", self._none)
         layout = QVBoxLayout(self)
         layout.addWidget(_note(
-            "Only selected files and folders are indexed. The local cache contains plaintext. "
+            "Only selected files and folders are indexed in this profile. "
             "Removing a collection deletes its index. Quotes in chat history remain searchable."
         ))
         top = QHBoxLayout()
@@ -226,30 +231,25 @@ class SourcesDialog(QDialog):
         if self.current() and self.use.isEnabled():
             self.active = self.current()
             self.selected.emit(self.active)
-            self.close()
+            self.reject()
 
     def _none(self) -> None:
         self.select_added = False
         self.active = None
         self.selected.emit(None)
-        self.close()
+        self.reject()
 
     def _add(self, folder: bool) -> None:
-        options = QFileDialog.Option.DontResolveSymlinks
-        if folder:
-            path = QFileDialog.getExistingDirectory(
-                self, "Select project folder", str(Path.home()), options | QFileDialog.Option.ShowDirsOnly
-            )
-        else:
-            path, _ = QFileDialog.getOpenFileName(
-                self, "Select document", str(Path.home()), "Documents (*.txt *.md *.pdf *.docx)",
-                options=options,
-            )
-        if not path:
-            return
-        name, accepted = QInputDialog.getText(self, "New collection", "Name", text=Path(path).name[:80])
-        if accepted:
-            self.submit(SourceJob(SourceAction.ADD, name=name, path=Path(path)))
+        picker = PathPicker("Select project folder" if folder else "Select document", folder=folder)
+
+        def choose() -> None:
+            path = Path(picker.paths[0])
+            prompt = Prompt("New collection", "Name", "Add", path.name[:80])
+            present(self, prompt, lambda: self.submit(
+                SourceJob(SourceAction.ADD, name=prompt.entry.text(), path=path)
+            ))
+
+        present(self, picker, choose)
 
     def _change(self, action: SourceAction, name: str = "") -> None:
         if current := self.current():
@@ -260,19 +260,17 @@ class SourcesDialog(QDialog):
             self._change(SourceAction.DISABLE if current.enabled else SourceAction.ENABLE)
 
     def _remove(self) -> None:
-        if self.current() and QMessageBox.question(
-            self, "Remove collection?", "Delete the local index for this collection? "
-            "Original documents and chat history will remain.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes:
-            self._change(SourceAction.REMOVE)
+        if current := self.current():
+            prompt = Prompt("Remove collection?", "Delete the local index for this collection? "
+                            "Original documents and chat history will remain.", "Remove")
+            present(self, prompt, lambda: self.submit(SourceJob(SourceAction.REMOVE, current.id)))
 
     def _rename(self) -> None:
         if current := self.current():
-            name, accepted = QInputDialog.getText(self, "Rename collection", "Name", text=current.name)
-            if accepted:
-                self._change(SourceAction.RENAME, name)
+            prompt = Prompt("Rename collection", "Name", "Rename", current.name)
+            present(self, prompt, lambda: self.submit(
+                SourceJob(SourceAction.RENAME, current.id, prompt.entry.text())
+            ))
 
     def submit(self, job: SourceJob) -> None:
         if self.busy:
@@ -334,13 +332,12 @@ class SourcesDialog(QDialog):
         self._next()
 
 
-class DetailsDialog(QDialog):
+class DetailsDialog(Panel):
     open_source = Signal(str)
 
     def __init__(self, report: TurnReport, parent: QWidget):
         super().__init__(parent)
         self.setWindowTitle("Answer details")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.resize(550, 380)
         layout = QVBoxLayout(self)
         layout.addWidget(_note(report.decision.explanation + " " + report.template_status))
@@ -348,10 +345,23 @@ class DetailsDialog(QDialog):
         detail.setAccessibleName("Operations and checks")
         detail.setReadOnly(True)
         detail.setTabChangesFocus(True)
-        lines = []
+        lines = [f"Answer  ·  {report.answer_verification.title()}"]
         for step, result in enumerate(report.results, 1):
-            state = result.failure or result.verification
-            lines.append(f"{step}   {result.tool.title()}  ·  {state.title()}\n{result.detail}")
+            state = (result.failure or result.verification).title()
+            if result.success and result.verification == Verification.UNCHECKED:
+                if result.tool == Tool.SEARCH:
+                    state = "Complete"
+                elif step < len(report.results) and report.results[step].tool == Tool.VERIFY:
+                    state = "Evaluated"
+            label = "Read · Source revision" if result.tool == Tool.READ else result.tool.title()
+            lines.append(f"{step}   {label}  ·  {state}\n{result.detail}")
+            if result.inputs:
+                if report.citations:
+                    lines.append("Selected records\n" + "\n".join(result.inputs))
+                else:
+                    lines.append("Inputs  ·  " + ", ".join(result.inputs))
+            if result.operations:
+                lines.append("Steps  ·  " + " → ".join(result.operations))
         detail.setPlainText("\n\n".join(lines) if lines else "No tool actions.")
         layout.addWidget(detail, 1)
         for citation in report.citations:
@@ -363,11 +373,10 @@ class DetailsDialog(QDialog):
         layout.addWidget(_close(self))
 
 
-class ExcerptDialog(QDialog):
+class ExcerptDialog(Panel):
     def __init__(self, label: str, text: str, parent: QWidget):
         super().__init__(parent)
         self.setWindowTitle("Source excerpt")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.resize(560, 330)
         layout = QVBoxLayout(self)
         title = _note(self.fontMetrics().elidedText(label, Qt.TextElideMode.ElideMiddle, 510))

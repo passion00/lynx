@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase, generate_conversation_title
 from lynx_core.settings import LynxSettings
-from lynx_gui import LynxMainWindow, build_active_memory_from_history
+from lynx_gui import SessionView, build_active_memory_from_history
 
 
 class ConversationHistoryTests(unittest.TestCase):
@@ -190,9 +190,9 @@ class ConversationSidebarTests(unittest.TestCase):
                     "lynx_gui.load_settings",
                     return_value=LynxSettings(tts_enabled=False),
                 ),
-                patch.object(LynxMainWindow, "start_server_in_background"),
+                patch.object(SessionView, "start_server_in_background"),
             ):
-                window = LynxMainWindow()
+                window = SessionView()
 
             self.assertEqual(window.active_conversation_id, second_id)
 

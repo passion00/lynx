@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-import sqlite3
 from typing import Any
 
+from lynx_core.profile_storage import DB_ERRORS
 from lynx_core.database import LynxDatabase
 from lynx_core.model_http import Cancelled, check_cancelled
 from lynx_core.model_response import complete_chat
@@ -339,7 +339,7 @@ def extract_and_store_facts(
                 source_conversation_id=conversation_id,
                 source_message_id=source_message_id,
             )
-        except (sqlite3.Error, ValueError) as error:
+        except (*DB_ERRORS, ValueError) as error:
             if strict:
                 raise
             LOGGER.warning("Saving fact failed (%s)", type(error).__name__)

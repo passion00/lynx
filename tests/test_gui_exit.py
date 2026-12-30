@@ -24,6 +24,7 @@ def _run_window(action: str) -> int:
     import lynx_gui
     from lynx_core import model_server
     from lynx_core.database import LynxDatabase
+    from lynx_core.profiles import ProfileStore
     from lynx_core.model_http import check_cancelled
     from lynx_core.settings import LynxSettings, save_settings
     from lynx_core.text_to_speech import TextToSpeechService
@@ -71,6 +72,14 @@ def _run_window(action: str) -> int:
         if completed or action in {"stream", "background"}:
             settings.port = stack.enter_context(server(respond))
         stack.callback(release.set)
+        store = ProfileStore()
+        profile = store.create("Test")
+        session = stack.enter_context(closing(store.unlock(profile.identifier)))
+        stack.enter_context(session.bound())
+        if completed or action in {"stream", "background"}:
+            # This fixture owns exactly one synthetic loopback server, until stack exit.
+            session.model_alive = lambda host, port: (host, port) == ("127.0.0.1", settings.port)
+            session.model_token = os.urandom(32).hex()
         save_settings(settings)
         if action in {"background", "history"}:
             with closing(LynxDatabase()) as db:
@@ -111,7 +120,7 @@ def _run_window(action: str) -> int:
         )
         if action == "deadline":
             stack.enter_context(patch("lynx_gui.SUMMARY_DEADLINE_MS", 350))
-        window = lynx_gui.LynxMainWindow()
+        window = lynx_gui.SessionView()
         close_db = window.db.close
         if action == "cleanup":
             # finished() is emitted before native cleanup. Simulate a finalizer
@@ -179,6 +188,7 @@ def _run_window(action: str) -> int:
                     return
                 window.chat.home.click()
                 window.show_diagnostics()
+                window.pages.back()
             if action == "skip":
                 window.chat.home.click()
             if not window.desktop.at_home and action != "shortcut":

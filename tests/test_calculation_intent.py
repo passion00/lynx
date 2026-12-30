@@ -194,6 +194,38 @@ class CalculationIntentTests(unittest.TestCase):
             self.assertEqual(caught.exception.kind, kind)
         self.generate.assert_not_called()
 
+    def test_number_only_equation_answers_keep_the_requested_variable(self) -> None:
+        for prompt, label, expected in (
+            ("Solve 8t − 2 = 14. Return only the value of t.", "t", "2"),
+            ("Use symbolic math to solve 3y + 12 = 0. Give the value of y only.", "y", "-4"),
+            ("Sembolik matematik aracını kullanarak 2z + 17 = 5 denklemini çöz. "
+             "Yalnızca z değerini yaz.", "z", "-6"),
+            ("Hesapla 3x + 2 = 5. Sadece x değerini ver.", "x", "1"),
+        ):
+            with self.subTest(prompt=prompt):
+                parsed = parse_calculation(prompt)
+                self.assertIsNotNone(parsed)
+                self.assertEqual(parsed.variable, label)
+                self.assertEqual(parsed, parse_calculation(prompt, explicit=True))
+                outcome = self.ask(prompt)
+                self.assertEqual(outcome.answer, expected)
+                self.assertEqual(outcome.report.answer_verification, Verification.VERIFIED)
+                self.assertIn(Tool.SYMBOLIC, outcome.report.successful_tools)
+        for prompt in (
+            "Solve 5z = 10. Return only the value of x.",
+            "Solve 5t = 15 for t. Return only the value of y.",
+            "4x + 1 = 13 denklemini çöz. Yalnızca z değerini yaz.",
+        ):
+            with self.subTest(prompt=prompt):
+                outcome = self.ask(prompt)
+                self.assertTrue(outcome.report.clarification)
+                self.assertFalse(outcome.report.successful_tools)
+                self.assertNotEqual(outcome.report.answer_verification, Verification.VERIFIED)
+        for other in ("Calculate 7+3. Return only the value of y.",
+                      "Solve 3x = 6. Return only the value of x if it is odd."):
+            self.assertIsNone(parse_calculation(other))
+        self.generate.assert_not_called()
+
     def test_equation_and_derivative_bind_the_requested_variable(self) -> None:
         for prompt in ("solve y^2 = 1 for x", "d/dx: y^2"):
             with self.subTest(prompt=prompt):

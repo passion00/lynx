@@ -9,7 +9,6 @@ from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
-    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,6 +34,7 @@ from lynx_core.cold_signal import (
     typeface,
     wordmark,
 )
+from lynx_core.panels import Choice
 from lynx_core.transcript import Transcript
 from lynx_core.turn_types import Mode
 
@@ -43,7 +43,7 @@ LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 STRONG = Qt.FocusPolicy.StrongFocus
 
 
-class ModeSelector(QComboBox):
+class ModeSelector(Choice):
     """Keep the stored mode independent of the translated display labels."""
 
     def __init__(self, parent: QWidget | None = None):
@@ -378,29 +378,46 @@ class HistoryPanel(QFrame):
         self.memory = QPushButton("Memory Manager")
         self.exit = QPushButton("Exit")
         layout = QVBoxLayout(self)
-        layout.addWidget(self.new_chat)
+        self.header = QHBoxLayout()
+        self.header.addWidget(self.new_chat)
+        layout.addLayout(self.header)
         layout.addWidget(self.search)
         layout.addWidget(self.conversations, 1)
-        actions = QHBoxLayout()
-        actions.addWidget(self.rename)
-        actions.addWidget(self.delete)
-        layout.addLayout(actions)
+        self.actions = QHBoxLayout()
+        self.actions.addWidget(self.rename)
+        self.actions.addWidget(self.delete)
+        layout.addLayout(self.actions)
         layout.addWidget(self.memory)
         layout.addWidget(self.exit)
+        self.compact = False
         self.hide()
+
+    def set_compact(self, compact: bool) -> None:
+        if compact == self.compact:
+            return
+        self.compact = compact
+        layout = self.layout()
+        for control, row in ((self.memory, self.header), (self.exit, self.actions)):
+            old, new = (layout, row) if compact else (row, layout)
+            old.removeWidget(control)
+            new.addWidget(control)
+        margin = 6 if compact else 9
+        layout.setContentsMargins(margin, margin, margin, margin)
+        layout.setSpacing(4 if compact else 6)
 
 
 class ChatPage(QWidget):
     def __init__(self):
         super().__init__()
         self.look = Appearance()
+        self.header_bottom = 0
         self.history = HistoryPanel(self)
         self.menu = IconButton("menu", "Conversations", self)
         self.menu.setCheckable(True)
         self.home = IconButton("logo", "Home", self)
         self.mode = ModeSelector(self)
         self.mode.setAccessibleName("Reasoning mode for this session")
-        self.mode.setToolTip("Session override. Set the default in Model settings.")
+        self.mode.setToolTip("Session override. Set the default in Model & reasoning.")
         self.sources = QPushButton("Sources", self)
         self.sources.setAccessibleName("Select and manage local sources")
         self.source_name = ""
@@ -464,18 +481,26 @@ class ChatPage(QWidget):
 
     def _arrange_content(self) -> None:
         w, h = self.width(), self.height()
-        top = round(0.165 * h)
+        top = max(self.header_bottom + 8, round(0.165 * h))
         bottom = round(0.873 * h)
         side = round(w * 0.083)
         left = side
+        self.content.setVisible(self.history.isHidden() or not self.history_only)
         if not self.history.isHidden():
-            panel = max(235, min(round(0.26 * w), 370))
+            self.history.set_compact(self.history_only)
             x = round(0.037 * w)
-            self.history.setGeometry(x, round(0.121 * h), panel, bottom - round(0.121 * h))
+            panel = w - 2 * x if self.history_only else max(235, min(round(0.26 * w), 370))
+            top = max(self.header_bottom + 6, round(0.121 * h))
+            self.history.setGeometry(x, top, panel, bottom - top)
+            if self.history_only:
+                return
             left = x + panel + 16
             side = x
-            top = round(0.121 * h)
         self.content.setGeometry(left, top, w - left - side, bottom - top)
+
+    @property
+    def history_only(self) -> bool:
+        return self.width() < 610 or self.height() < 365
 
     def resizeEvent(self, event) -> None:
         self._arrange_content()
@@ -497,12 +522,13 @@ class ChatPage(QWidget):
         for button in (self.menu, self.home, self.voice, self.settings):
             button.look = look
             button.update()
-        y = round(0.052 * h)
         edge = max(32, round(53 * scale))
+        y = max(edge // 2 + 2, round(0.052 * h))
+        gap = max(6, round(14 * scale))
         right = w - round(0.032 * w)
         self.menu.setGeometry(round(0.033 * w), y - edge // 2, edge, edge)
         self.home.setGeometry(
-            round(0.08 * w) - 5,
+            max(self.menu.geometry().right() + gap, round(0.08 * w) - 5),
             y - round(12.5 * scale) - 6,
             round(174 * scale) + 10,
             round(25 * scale) + 12,
@@ -513,15 +539,25 @@ class ChatPage(QWidget):
         local_width = self.local.fontMetrics().horizontalAdvance("LOCAL MODE") + round(38 * scale)
         self.local.setGeometry(right - round(3.4 * edge) - local_width, y - round(20 * scale),
                                local_width, round(40 * scale))
+        self.local.setVisible(self.local.x() > self.home.geometry().right() + gap)
         left = self.home.geometry().right() + round(35 * scale)
-        gap = max(6, round(14 * scale))
         room = self.local.x() - left - 4 * gap
         font = typeface(look, min(19, max(12, 20 * scale * look.font_scale / 100)))
         metrics = QFontMetrics(font)
         height = max(28, round(46 * scale))
         mode_width = metrics.horizontalAdvance("Instant") + 36
         action_width = metrics.horizontalAdvance("Actions · 4") + 16
-        source_width = min(round(265 * scale), room - mode_width - action_width)
+        self.header_bottom = max(round(0.091 * h), y + edge // 2 + 1)
+        if room - mode_width - action_width < metrics.horizontalAdvance("Sources") + 18:
+            # Keep all three turn controls reachable when the title and two
+            # icon groups use most of the first row at high display scaling.
+            left = self.menu.x()
+            room = right - left - 2 * gap
+            y = self.header_bottom + height // 2 + 3
+            self.header_bottom = y + height // 2 + 5
+            source_width = room - mode_width - action_width
+        else:
+            source_width = min(round(265 * scale), room - mode_width - action_width)
         for control, width in ((self.mode, mode_width), (self.sources, source_width),
                                (self.actions, action_width)):
             control.setFont(font)
@@ -534,7 +570,7 @@ class ChatPage(QWidget):
         self.transcript.configure(look, scale)
         self.thinking.setFixedHeight(round(0.119 * h))
         self.thinking.setFont(typeface(look, max(14, 18 * scale)))
-        self.attachments.setFixedHeight(round(0.094 * h))
+        self.attachments.setFixedHeight(max(44, round(0.094 * h)))
         self.composer.arrange(look, scale)
         self.update()
 
@@ -542,7 +578,7 @@ class ChatPage(QWidget):
         p = QPainter(self)
         p.setPen(QColor(self.look.accent))
         w, h = self.width(), self.height()
-        p.drawLine(QPointF(w * 0.037, h * 0.091), QPointF(w * 0.963, h * 0.091))
+        p.drawLine(QPointF(w * 0.037, self.header_bottom), QPointF(w * 0.963, self.header_bottom))
         x = self.voice.x() - self.voice.width() * 0.5
         p.drawLine(QPointF(x, h * 0.037), QPointF(x, h * 0.067))
 
@@ -716,20 +752,20 @@ class StatusStrip(QWidget):
         self.bars.setGeometry(
             round(w * 0.038), round(h / 2 - 15 * s), round(44 * s), round(28 * s)
         )
-        left = round(w * 0.079)
+        left = max(round(w * 0.079), self.bars.geometry().right() + 6)
         right = round(w * 0.963)
         action = self.skip if not self.skip.isHidden() else self.retry
         active = not action.isHidden()
-        self.hints.setVisible(self.home and not active)
+        self.hints.setVisible(self.home and not active and w >= 480)
         self.context.setVisible(not self.home and not active)
-        self.meter.setVisible(not self.home and not active)
+        self.meter.setVisible(not self.home and not active and w >= 480)
         if active:
             button = action.sizeHint()
             right -= button.width()
             action.setGeometry(
                 right, (h - button.height()) // 2, button.width(), button.height()
             )
-        elif self.home:
+        elif not self.hints.isHidden():
             width = (
                 metrics.horizontalAdvance("NAVIGATE")
                 + metrics.horizontalAdvance("SELECT")
@@ -738,9 +774,10 @@ class StatusStrip(QWidget):
             )
             right -= width
             self.hints.setGeometry(right, round(h / 2 - 17 * s), width, round(34 * s))
-        else:
-            right -= round(140 * s)
-            self.meter.setGeometry(right, round(h / 2 - 8 * s), round(140 * s), round(16 * s))
+        elif not self.home:
+            if not self.meter.isHidden():
+                right -= round(140 * s)
+                self.meter.setGeometry(right, round(h / 2 - 8 * s), round(140 * s), round(16 * s))
             width = metrics.horizontalAdvance(self.context.text()) + 4
             right -= width + round(26 * s)
             self.context.setGeometry(right, 0, width, h)
@@ -821,8 +858,28 @@ class Desktop(QWidget):
 def style_sheet(look: Appearance) -> str:
     QDir.setSearchPaths("lynxicons", [str(ASSETS)])
     return """
-        QMainWindow, QDialog, QMessageBox, QWidget#history, QMenu {
+        QWidget#panelFrame, QWidget#history, QMainWindow, QWidget#chrome, QWidget#session {
             background: #071822; color: #EAF6FC;
+        }
+        QScrollArea, QScrollArea > QWidget, QScrollArea > QWidget > QWidget {
+            background: transparent;
+        }
+        QLabel#pageHeading { color: ACCENT; font-weight: bold; padding: 8px; }
+        QWidget#chrome QPushButton { padding: 3px 10px; }
+        QListWidget#categories { padding: 3px; border: none; }
+        QListWidget#categories::item { padding: 9px 6px; }
+        QListWidget#categories::item:selected { color: ACCENT; background: #103C4F; }
+        QListWidget#profiles {
+            border: none; border-radius: 0; padding: 0; background: transparent;
+        }
+        QListWidget#profiles::item { padding: 9px; background: rgba(10,34,50,190); }
+        QListWidget#profiles::item:selected { background: #134355; color: ACCENT; }
+        QListWidget#profiles:focus::item:selected { border-left: 3px solid ACCENT; }
+        QWidget#panelFrame {
+            background: #071822; color: #EAF6FC;
+        }
+        QWidget#profileForm {
+            background: #0A202C; border: 1px solid #30505F; border-radius: 8px;
         }
         QLabel, QCheckBox { color: #EAF6FC; }
         QLineEdit, QListWidget, QTableWidget, QPlainTextEdit, QTextEdit#thinking,
@@ -843,11 +900,7 @@ def style_sheet(look: Appearance) -> str:
         QWidget#history { border: 1px solid #30505F; border-radius: 6px; }
         QListWidget::item { padding: 5px; }
         QListWidget::item:selected { background-color: #185369; color: white; }
-        QMenu { border: 1px solid #315465; padding: 5px; }
-        QMenu::item { padding: 8px 24px 8px 16px; }
-        QMenu::separator { height: 1px; background: #30505F; margin: 5px; }
-        QTabWidget::pane { border: 1px solid #325467; background-color: #0A1D28; }
-        QTabBar::tab, QHeaderView::section, QPushButton {
+        QHeaderView::section, QPushButton {
             background: #103041; border: 1px solid #345467; padding: 6px 10px;
             color: #EAF6FC; border-radius: 4px;
         }
@@ -870,9 +923,9 @@ def style_sheet(look: Appearance) -> str:
         QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
             image: url(lynxicons:chevron-up.svg); width: 11px; height: 7px;
         }
-        QPushButton:hover, QTabBar::tab:hover { background: #174359; }
-        QPushButton:disabled, QMenu::item:disabled, QLineEdit:disabled { color: #7B929F; }
-        QTabBar::tab:selected, QPushButton:pressed, QPushButton:default, QMenu::item:selected {
+        QPushButton:hover { background: #174359; }
+        QPushButton:disabled, QLineEdit:disabled { color: #7B929F; }
+        QPushButton:pressed, QPushButton:default {
             background-color: ACCENT; color: #061119; border-color: ACCENT;
         }
         QPushButton:focus, QLineEdit:focus, QListWidget:focus, QComboBox:focus,
@@ -883,5 +936,5 @@ def style_sheet(look: Appearance) -> str:
         QScrollBar::handle:vertical { background: #486573; min-height: 20px; border-radius: 3px; }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-        QToolTip { background-color: #0F2937; color: #EAF6FC; border: 1px solid #446373; }
+        QLabel#hint { background: #0F2937; color: #EAF6FC; border: 1px solid #446373; padding: 6px; }
     """.replace("ACCENT", look.accent)

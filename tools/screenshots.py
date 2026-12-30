@@ -1,40 +1,49 @@
-"""Capture a synthetic desktop using the bundled wallpaper and no local services."""
+"""Capture the real single-window desktop with synthetic inputs and offline transports."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
 from contextlib import closing
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from unittest.mock import patch
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def capture(folder: Path, width: int, height: int, *, reasoning: bool = False) -> None:
-    # The caller sets the profile before Qt or any Lynx module is imported.
+def capture(folder: Path, width: int, height: int, *, reasoning: bool = False,
+            fullscreen: bool = False) -> None:
+    # Set the profile before Qt or any Lynx module is imported.
     sys.path.insert(0, str(ROOT))
-    from PySide6.QtCore import QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QWidget
+    from PySide6.QtWidgets import QApplication
 
     from lynx_core.appearance import BUNDLED
     from lynx_core.database import LynxDatabase
+    from lynx_core.model_http import ModelError
+    from lynx_core.profiles import ProfileStore
     from lynx_core.settings import LynxSettings, save_settings
-    from lynx_core.source_dialog import DetailsDialog, ExcerptDialog, SourceAction, SourceJob
+    from lynx_core.source_dialog import SourceAction, SourceJob
     from lynx_gui import LynxMainWindow
 
     app = QApplication([])
     app.setCursorFlashTime(0)
-    save_settings(LynxSettings(user_name="Ada", context_size=8192, tts_enabled=True))
-    # Use a fixed date for the fictional memories so captures are reproducible.
+    store = ProfileStore()
+    profile = store.create("Ada")
+    store.create("İpek", uuid4().hex)
+    store.create("Testing", testing=True)
     with (
+        closing(store.unlock(profile.identifier)) as session,
+        session.bound(),
         closing(LynxDatabase()) as db,
         patch("lynx_core.memory_store._now", return_value="2026-12-28T10:30:00.000000"),
     ):
+        save_settings(LynxSettings(user_name="Ada", context_size=8192, tts_enabled=True))
         for title, category, text in (
             ("Balcony garden", "project", "I grow mint and basil on the balcony."),
             ("Books", "preference", "I like reading science fiction."),
@@ -45,7 +54,6 @@ def capture(folder: Path, width: int, height: int, *, reasoning: bool = False) -
             chat = db.start_conversation(title)
             message = db.save_message(chat, "user", text)
             db.save_fact(text, category, chat, message)
-
         chat = db.start_conversation("Miso’s favorite spot")
         for role, text in (
             ("user", "Where does Miso like to sleep?"),
@@ -55,123 +63,151 @@ def capture(folder: Path, width: int, height: int, *, reasoning: bool = False) -
         ):
             db.save_message(chat, role, text)
 
-    errors: list[Exception] = []
+    def wait(predicate) -> None:
+        deadline = monotonic() + 20
+        while monotonic() < deadline:
+            app.processEvents()
+            if predicate():
+                return
+            sleep(0.005)
+        raise TimeoutError("Synthetic UI operation did not finish")
 
-    def shot(name: str, widget: QWidget) -> None:
+    def shot(name: str) -> None:
         QTest.qWait(75)
-        if not widget.isVisible() or not widget.grab().save(str(folder / f"{name}.png")):
+        if [widget for widget in app.topLevelWidgets() if widget.isVisible()] != [shell]:
+            raise RuntimeError("Expected exactly one visible window")
+        frame = shell.grab()
+        if fullscreen:
+            if not shell.isFullScreen() or shell.size() != app.primaryScreen().size():
+                raise RuntimeError("Window does not fill the synthetic display")
+            # Qt rounds logical dimensions up for some fractional scale factors.
+            frame = frame.copy(0, 0, width, height)
+        if not frame.save(str(folder / f"{name}.png")):
             raise RuntimeError(f"Could not capture {name}")
 
-    def modal(name: str) -> None:
-        dialog = app.activeModalWidget()
-        try:
-            shot(name, dialog)
-        except Exception as error:
-            errors.append(error)
-        finally:
-            if dialog:
-                dialog.close()
-
     def capture_tools() -> None:
-        def wait_for(predicate) -> None:
-            deadline = monotonic() + 15
-            while not predicate():
-                if monotonic() >= deadline:
-                    raise TimeoutError("Synthetic turn did not complete")
-                QTest.qWait(10)
-
         notes = Path.home() / "Worksheets"
         notes.mkdir()
-        document = notes / "Diferansiyel denklemler · İstanbul çalışma grubu · Örnek çalışma sayfası.md"
-        document.write_text("Exercise 3: y′ + 2y = x\nÇözümüm: y = C exp(−2x) + x/2", encoding="utf-8")
+        document = notes / "Walking log.md"
+        document.write_text("Monday distance: 12 km\nTuesday distance: 4 km\n", encoding="utf-8")
         window.start_new_conversation()
+        window.open_sources()
         dialog = window.sources_dialog
-        dialog.show()
-        dialog.submit(SourceJob(SourceAction.ADD, name="MAT219 · Çalışma notları", path=notes))
-        wait_for(lambda: not dialog.busy)
-        shot("sources", dialog)
+        wait(lambda: not dialog.busy)
+        dialog.submit(SourceJob(SourceAction.ADD, name="Walking log", path=notes))
+        wait(lambda: not dialog.busy)
+        shot("sources")
         dialog.use.click()
-        window.activateWindow()
-        window.input_box.setText("MAT219 notlarımda soru 3 için çözümümü kontrol et ve hatayı açıkla.")
+        window.input_box.setText("In my notes, find the total distance in meters, then add 2 m.")
         window.send_message()
-        wait_for(lambda: not window._turn and not window._threads)
+        wait(lambda: not window._turn and not window._threads)
         report = next(iter(window._reports.values()))
-        if not report.citations or len(report.results) != 4:
-            raise RuntimeError("Expected four completed actions and a source")
-        shot("reasoning", window)
+        if not report.citations or report.answer_verification != "verified":
+            raise RuntimeError("Expected a verified answer with a source")
+        shot("reasoning")
         window.show_actions()
-        details = window.findChild(DetailsDialog)
-        shot("actions", details)
-        details.close()
+        shot("actions")
+        window.pages.back()
         window.open_citation(report.citations[0].handle)
-        wait_for(lambda: not window._threads)
-        excerpt = window.findChild(ExcerptDialog)
-        shot("excerpt", excerpt)
-        excerpt.close()
+        wait(lambda: not window._threads)
+        shot("excerpt")
+        window.pages.back()
         window.selected_file_paths = [str(document)]
         window.refresh_attachment_list()
         window.chat.search_attachments.setChecked(True)
-        window.input_box.setText("İkinci sorunun çözümünü de göster.")
-        shot("attachments", window)
+        window.input_box.setText("Toplam mesafeyi kilometre olarak göster.")
+        shot("attachments")
 
-    def run() -> None:
-        if window._threads or not window.scheduler.idle:
-            QTimer.singleShot(25, run)
-            return
+    with (
+        patch("lynx_gui.start_llama_server"),
+        patch("lynx_gui.TextToSpeechService") as piper,
+        patch("lynx_gui.summarize_and_store_current_conversation"),
+        patch("lynx_gui.ask_model", side_effect=AssertionError("Unexpected model call")),
+        patch("lynx_core.context_budget.request_json", side_effect=ModelError()),
+        patch("lynx_core.reasoning.request_json", side_effect=ModelError()),
+    ):
+        piper.return_value.availability_error.return_value = None
+        shell = LynxMainWindow(store)
+        if fullscreen:
+            shell.showFullScreen()
+        else:
+            shell.showNormal()
+            shell.resize(width, height)
         try:
+            shot("profiles")
+            shell.picker.create.click()
+            shot("create")
+            shell.pages.back()
+            locked = next(shell.picker.names.item(i) for i in range(shell.picker.names.count())
+                          if shell.picker.names.item(i).text() == "İpek")
+            shell.picker.select(locked)
+            shot("unlock")
+            shell.pages.back()
+            shell.picker.select(shell.picker.names.item(0))
+            wait(lambda: shell.view and not shell.view._threads and shell.view.scheduler.idle)
+            window = shell.view
             if window.desktop.art.path != BUNDLED or window.desktop.art.image.isNull():
                 raise RuntimeError("Expected the bundled desktop image")
-            shot("home", window)
+            shot("home")
             window.home.resume.click()
-            shot("chat", window)
-            QTimer.singleShot(50, lambda: modal("appearance"))
+            shot("chat")
             window.appearance_action.trigger()
-            window.activateWindow()
+            shot("appearance")
+            window.pages.back()
             window.chat.menu.click()
             window.conversation_search.setText("Miso")
-            # Let the normal search debounce and Qt's clear-button fade finish.
             QTest.qWait(250)
-            shot("search", window)
-            QTimer.singleShot(50, lambda: modal("memory"))
+            shot("search")
             window.memory_button.click()
+            shot("memory")
+            window.pages.back()
+            window.chat.menu.setChecked(False)
+            window.show_settings()
+            page = window.pages.current
+            for category, filename in (("Model & reasoning", "model"), ("Voice", "voice"),
+                                       ("Privacy & security", "security")):
+                page.list.setCurrentRow(page.categories.index(category))
+                shot(filename)
+            window.pages.back()
             if reasoning:
                 capture_tools()
-        except Exception as error:
-            errors.append(error)
         finally:
-            window.request_shutdown()
-
-    with (patch("lynx_gui.start_llama_server"), patch("lynx_gui.TextToSpeechService") as piper,
-          patch("lynx_gui.summarize_and_store_current_conversation")):
-        piper.return_value.availability_error.return_value = None
-        window = LynxMainWindow()
-        window.resize(width, height)
-        window.show()
-        QTimer.singleShot(25, run)
-        result = app.exec()
-        if errors:
-            raise errors[0]
-        if result or not window._shutdown_complete:
-            raise RuntimeError("Desktop did not shut down cleanly")
+            shell.request_exit()
+            wait(lambda: not shell.isVisible())
+            if shell.session or shell.view or shell._failed:
+                raise RuntimeError("Desktop did not shut down cleanly")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="New folder for synthetic PNGs")
-    parser.add_argument("--reasoning", action="store_true", help="Also capture a local worksheet check")
+    parser.add_argument("--reasoning", action="store_true", help="Also capture an indexed calculation")
+    parser.add_argument("--fullscreen", action="store_true",
+                        help="Use a full display in physical pixels instead of a logical window size")
     parser.add_argument("--width", type=int, default=1366)
     parser.add_argument("--height", type=int, default=768)
     options = parser.parse_args()
     options.output.mkdir(parents=True)
     with tempfile.TemporaryDirectory() as home:
         os.environ.update(
-            HOME=home,
+            HOME=home, TMPDIR=home, XDG_RUNTIME_DIR=home,
             XDG_CONFIG_HOME=str(Path(home) / "config"),
             XDG_CACHE_HOME=str(Path(home) / "cache"),
+            XDG_DATA_HOME=str(Path(home) / "data-home"),
+            XDG_STATE_HOME=str(Path(home) / "state"),
             LYNX_DATA_DIR=str(Path(home) / "data"),
             QT_QPA_PLATFORM="offscreen",
         )
-        capture(options.output, options.width, options.height, reasoning=options.reasoning)
+        if options.fullscreen:
+            configuration = Path(home) / "screen.json"
+            configuration.write_text(json.dumps({"screens": [
+                {"name": "Synthetic", "x": 0, "y": 0, "width": options.width,
+                 "height": options.height, "logicalDpi": 96, "logicalBaseDpi": 96,
+                 "devicePixelRatio": 1.0},
+            ]}))
+            os.environ["QT_QPA_PLATFORM"] = f"offscreen:configfile={configuration}"
+        capture(options.output, options.width, options.height, reasoning=options.reasoning,
+                fullscreen=options.fullscreen)
 
 
 if __name__ == "__main__":

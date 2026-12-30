@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 
 from lynx_core.isolated import run_isolated
-from lynx_core.math_parser import MAX_INPUT, normalize_math
+from lynx_core.math_parser import MAX_INPUT, MAX_TOKENS, normalize_math
 from lynx_core.memory_text import fold
 from lynx_core.model_http import Cancellation
 from lynx_core.turn_types import FailureKind, Tool, TurnFailure, Verification
@@ -55,6 +55,8 @@ class MathResult:
     decimal: str = field(default="", repr=False)
     correction: str = field(default="", repr=False)
     correction_verified: bool = False
+    inputs: tuple[str, ...] = field(default=(), repr=False)
+    operations: tuple[str, ...] = field(default=(), repr=False)
 
     def answer(self, concise: bool = False, *, exact: bool = False) -> str:
         if concise and self.verification != Verification.CONTRADICTED:
@@ -106,8 +108,14 @@ _DATE = re.compile(r"(?<![\w.])\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?
 
 
 def concise_requested(prompt: str) -> bool:
+    # A filter such as "walking distance only" says nothing about whether
+    # to display units or a calculation. Require an answer-format cue.
     return bool(re.search(
-        r"\b(only|just the|one (?:number|word)|yalnizca|sadece|tek kelime\w*)\b", fold(prompt)
+        r"\b(?:(?:only|just) (?:with )?(?:(?:one|a|the) )?(?:final )?(?:exact |numeric |numerical )?"
+        r"(?:number|word|value|answer|result|fraction|integer)|"
+        r"(?:number|word|value(?: of [xyzt])?|answer|result|fraction|integer) only|one (?:number|word)|"
+        r"(?:yalnizca|sadece|tek) (?:bir )?(?:[xyzt] )?(?:sayi\w*|sonuc\w*|cevab\w*|cevap|"
+        r"deger\w*|kelime\w*|kesir\w*))\b", fold(prompt)
     ))
 
 
@@ -252,11 +260,24 @@ def stated_variable(*labels: str | None) -> str:
 
 
 _SOLVE_FOR = re.compile(r"\b(?:for|ise) ([a-z])\b(?=\s*(?:$|[.,;:?!]|for\b|in\b))")
+_VARIABLE_ANSWER = re.compile(
+    r"(?:please )?(?:(?:return|give(?: me)?|(?:reply|respond|answer) (?:only )?with|write) )?"
+    r"(?:(?:only|just) )?(?:the )?(?:exact )?value of ([a-z])(?: only)?|"
+    r"(?:lutfen )?(?:yalnizca|sadece) ([a-z]) degerini (?:yaz|ver|soyle)"
+)
+
+
+def _answer_variable(clause: str) -> str:
+    match = _VARIABLE_ANSWER.fullmatch(clause)
+    return (match[1] or match[2]) if match else ""
 
 
 def equation_variable(text: str) -> str:
     """A candidate such as 'for y=2' is handled separately by _candidate."""
-    return stated_variable(*_SOLVE_FOR.findall(text))
+    last = re.split(r"[.?]\s+", text)[-1]
+    references = re.findall(r"\b(?:value of|solve for|find(?= [xyzt]\b)) ([a-z])\b(?!\s*=)", text)
+    references.extend(re.findall(r"\b([a-z])(?:'?(?:nin|in|nun|un))? degeri\w*\b", text))
+    return stated_variable(*_SOLVE_FOR.findall(text), *references, _answer_variable(last))
 
 
 def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | None:
@@ -276,6 +297,10 @@ def parse_calculation(prompt: str, *, explicit: bool = False) -> MathRequest | N
     first = _parse_single(clauses[0], explicit)
     if len(clauses) == 1 or not first:
         return first
+    if len(clauses) == 2 and first.kind == MathKind.SOLVE and (name := _answer_variable(clauses[1])):
+        # A request for the value of an unknown is also a constraint on
+        # the solve step. Never strip a mismatched variable as formatting.
+        return replace(first, variable=stated_variable(first.variable, name))
     if len(clauses) == 2 and (combined := _follow_up(first, clauses[1])):
         return combined
     # Keep explanations, constraints and unsupported compositions intact for
@@ -457,6 +482,12 @@ def calculate(
     response = run_isolated("math", payload, cancel or Cancellation(), timeout=timeout)
     try:
         response["verification"] = Verification(response["verification"])
+        for key in ("inputs", "operations"):
+            entries = response.get(key, [])
+            if (not isinstance(entries, list) or len(entries) > MAX_TOKENS
+                    or not all(isinstance(item, str) and 0 < len(item) <= MAX_INPUT for item in entries)):
+                raise ValueError
+            response[key] = tuple(entries)
         result = MathResult(**response)
         if (not all(isinstance(item, str) for item in (
                 result.value, result.detail, result.check, result.decimal, result.correction,

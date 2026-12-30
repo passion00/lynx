@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import closing
 from pathlib import Path
 from time import monotonic, sleep
 from unittest.mock import patch
@@ -28,6 +29,7 @@ SCENARIOS = {
 def run_turn(gui, app, db_path: Path, prompt: str) -> dict:
     """Observe the actual document. The old desktop renders only the final reply."""
     database = gui.LynxDatabase
+    view = getattr(gui, "SessionView", gui.LynxMainWindow)
     counts = [0, 0]
     first = complete = None
     original_send = requests.Session.send
@@ -47,10 +49,10 @@ def run_turn(gui, app, db_path: Path, prompt: str) -> dict:
     with (
         patch.object(http.client.HTTPConnection, "request", observe_direct),
         patch.object(gui, "LynxDatabase", lambda *a, **kw: database(db_path)),
-        patch.object(gui.LynxMainWindow, "start_server_in_background"),
+        patch.object(view, "start_server_in_background"),
         patch.object(requests.Session, "send", observe_request),
     ):
-        window = gui.LynxMainWindow()
+        window = view()
         window.on_server_ready()
         window.show()
         if hasattr(window, "show_chat"):
@@ -114,33 +116,27 @@ def run_turn(gui, app, db_path: Path, prompt: str) -> dict:
         }
 
 
-def managed_smoke(directory: Path, port: int) -> None:
+def managed_smoke(directory: Path, port: int, model: Path | None = None) -> None:
     """Exercise the actual managed server and desktop using only synthetic state."""
-    config = Path(os.environ.get("LYNX_DATA_DIR") or ROOT / "data").expanduser()
-    os.environ.update(LYNX_DATA_DIR=str(directory), QT_QPA_PLATFORM="offscreen")
+    data = directory / "synthetic"
+    os.environ.update(LYNX_DATA_DIR=str(data), QT_QPA_PLATFORM="offscreen")
     sys.path.insert(0, str(ROOT))
     from PySide6.QtWidgets import QApplication
 
     from lynx_core import model_server
-    from lynx_core.settings import LynxSettings, load_settings, save_settings
+    from lynx_core.profiles import ProfileStore
+    from lynx_core.settings import LynxSettings, save_settings
     from lynx_gui import LynxMainWindow
 
-    selected = load_settings(config / "settings.json")
-    save_settings(
-        LynxSettings(
-            model_name=selected.model_name,
-            port=port,
-            context_size=selected.context_size,
-            gpu_layers=selected.gpu_layers,
-            temperature=selected.temperature,
-            max_response_tokens=selected.max_response_tokens,
-            fact_extractor_max_tokens=selected.fact_extractor_max_tokens,
-            request_timeout=selected.request_timeout,
-            startup_timeout=selected.startup_timeout,
-        )
-    )
+    store = ProfileStore(data)
+    profile = store.create("Benchmark")
+    with closing(store.unlock(profile.identifier)) as session, session.bound():
+        selected = LynxSettings(port=port)
+        if model:
+            selected.model_name = str(model.resolve(strict=True))
+        save_settings(selected)
     app = QApplication.instance() or QApplication([])
-    window = LynxMainWindow()
+    shell = LynxMainWindow(store)
 
     def wait(predicate, limit=180):
         deadline = monotonic() + limit
@@ -170,14 +166,19 @@ def managed_smoke(directory: Path, port: int) -> None:
         return message["content"]
 
     try:
-        window.show()
+        shell.show()
+        shell.picker.select(shell.picker.names.item(0))
+        wait(lambda: not shell.busy)
+        window = shell.view
+        if window is None:
+            raise RuntimeError("Cannot open synthetic profile")
         window.show_chat()
         wait(lambda: window.send_button.isEnabled() and not window._threads)
         if not model_server.is_server_running():
             raise RuntimeError(
                 "Managed server unavailable. Check offline cache or local model path."
             )
-        if window.db.db_path.parent != directory:
+        if window.db.db_path.parent != store.directory / profile.identifier:
             raise RuntimeError("Expected isolated storage")
         print("Managed offline startup passed", flush=True)
         send(SCENARIOS["fact"])
@@ -228,9 +229,9 @@ def managed_smoke(directory: Path, port: int) -> None:
             raise RuntimeError("Server did not recover")
         print("Server recovery and temporary attachment passed", flush=True)
     finally:
-        window.request_shutdown()
-        wait(lambda: window._shutdown_complete)
-        if model_server.server_process is not None:
+        shell.request_exit()
+        wait(lambda: not shell.isVisible())
+        if shell._failed or shell.session or model_server.server_process is not None:
             raise RuntimeError("Managed server was not reaped")
         print("Managed shutdown passed", flush=True)
 
@@ -238,11 +239,12 @@ def managed_smoke(directory: Path, port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=ROOT)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--gguf", type=Path)
-    mode.add_argument("--managed-smoke", action="store_true")
+    parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--managed-smoke", action="store_true")
     parser.add_argument("--repeat", type=int, default=3)
     args = parser.parse_args()
+    if not args.managed_smoke and not args.gguf:
+        parser.error("Specify --managed-smoke or --gguf")
     source = args.source.resolve()
     server = ROOT / "llama.cpp/build/bin/llama-server"
     with socket.socket() as probe:
@@ -250,7 +252,7 @@ def main() -> None:
         port = probe.getsockname()[1]
     with tempfile.TemporaryDirectory() as temporary:
         if args.managed_smoke:
-            managed_smoke(Path(temporary), port)
+            managed_smoke(Path(temporary), port, args.gguf)
             return
         model = args.gguf.resolve(strict=True)
         home = Path(temporary)
@@ -279,6 +281,12 @@ def main() -> None:
 
         import lynx_gui as gui
 
+        if hasattr(gui, "SessionView"):
+            # The comparative harness uses explicit, isolated, non-profile
+            # databases and a benchmark-owned server on every revision.
+            from lynx_core import settings as preferences
+
+            preferences.SETTINGS_PATH = data / "settings.json"
         app = QApplication.instance() or QApplication([])
         command = [
             str(server),

@@ -20,8 +20,17 @@ from pathlib import Path
 from lynx_core.conversation_search import Match, ensure_search_index, search
 from lynx_core.memory_store import MemoryStore
 from lynx_core.paths import DATA_DIR
+from lynx_core.profile_storage import ProfileError, active_session, in_profile_storage
 
 SCHEMA_VERSION = 4
+
+
+def history_schema_version(connection: sqlite3.Connection) -> int:
+    """Check compatibility before migrations, search-index creation or activation."""
+    version = connection.execute("PRAGMA user_version").fetchone()[0]
+    if not 0 <= version <= SCHEMA_VERSION:
+        raise ProfileError("Unsupported database version. Open it with a compatible Lynx version.")
+    return version
 
 
 def current_timestamp() -> str:
@@ -47,26 +56,40 @@ def generate_conversation_title(user_message: str, max_length: int = 50) -> str:
 
 
 class LynxDatabase(MemoryStore):
-    def __init__(self, db_path: Path | None = None, *, use_fts: bool = True):
-        if db_path is None:
-            db_path = DATA_DIR / "lynx.db"
+    def __init__(self, db_path: Path | None = None, *, use_fts: bool = True,
+                 connection: sqlite3.Connection | None = None):
+        session = active_session()
+        if connection is not None:
+            # A fresh encrypted migration destination, owned by the importer.
+            self.db_path, self.connection = None, connection
+        elif session is not None:
+            if db_path is not None and db_path != session.path:
+                raise ProfileError("Cannot open a second database in this profile.")
+            self.db_path, self.connection = session.path, session.connect()
+        else:
+            # Explicit standalone paths serve the offline fixtures and benchmarks.
+            if (db_path is None or db_path.resolve().is_relative_to(DATA_DIR / "profiles")
+                    or in_profile_storage(db_path.resolve())):
+                raise ProfileError("Unlock a profile before opening history.")
+            self.db_path = db_path
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self.connection = sqlite3.connect(self.db_path)
+            self.connection.row_factory = sqlite3.Row
 
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-
-        self.connection = sqlite3.connect(self.db_path)
-        self.connection.row_factory = sqlite3.Row
-
-        self._enable_foreign_keys()
         try:
-            if self.connection.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+            self.connection.execute("PRAGMA temp_store=MEMORY")
+            self._enable_foreign_keys()
+            if history_schema_version(self.connection) < SCHEMA_VERSION:
                 with self.connection:
                     self.connection.execute("BEGIN IMMEDIATE")
                     self._create_tables()
                     self.connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self.fts_enabled = ensure_search_index(self.connection, use_fts)
-        except sqlite3.Error:
-            self.connection.close()
+        except BaseException:
+            # The importer owns its supplied destination. Release every handle
+            # we acquired, including when initialization is interrupted.
+            if connection is None:
+                self.connection.close()
             raise
 
     def _enable_foreign_keys(self) -> None:

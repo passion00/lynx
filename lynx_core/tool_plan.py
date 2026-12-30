@@ -135,6 +135,8 @@ def validate_plan(raw: str, prompt: str, *, documents: bool, math: bool) -> tupl
             built.append(Operation(kind, step.get("task", ""), prior.result_id))
         else:
             raise _bad()
+    if documents and math and built[-1].tool != Tool.VERIFY:
+        raise _bad()
     if documents and not any(op.tool == Tool.READ for op in built):
         raise _bad()
     if math and not any(op.tool in (Tool.CALCULATOR, Tool.SYMBOLIC) for op in built):

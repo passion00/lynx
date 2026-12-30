@@ -19,9 +19,10 @@ def run_window(action: str) -> int:
     from PySide6.QtWidgets import QApplication
 
     from lynx_core.database import LynxDatabase
+    from lynx_core.profiles import ProfileStore
     from lynx_core.model_http import ModelError, check_cancelled
     from lynx_core.source_dialog import SourceAction, SourceJob
-    from lynx_gui import LynxMainWindow
+    from lynx_gui import SessionView
 
     app = QApplication([])
     began = threading.Event()
@@ -43,7 +44,11 @@ def run_window(action: str) -> int:
             sleep(0.005)
 
     voice = Mock()
+    store = ProfileStore()
+    profile = store.create("Test")
     with (
+        closing(store.unlock(profile.identifier)) as session,
+        session.bound(),
         patch("lynx_gui.start_llama_server"),
         patch("lynx_gui.stop_llama_server"),
         patch("lynx_gui.TextToSpeechService", return_value=voice),
@@ -53,7 +58,7 @@ def run_window(action: str) -> int:
         patch("lynx_core.reasoning.request_json", side_effect=ModelError()),
         patch("lynx_core.isolated.subprocess.Popen", side_effect=start),
     ):
-        win = LynxMainWindow()
+        win = SessionView()
         win.show()
         win.show_chat()
         win.voice_enabled = True

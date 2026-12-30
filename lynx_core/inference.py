@@ -14,6 +14,7 @@ from lynx_core.conversation_titles import generate_semantic_title
 from lynx_core.database import LynxDatabase
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.memory_text import fold
+from lynx_core.profile_storage import active_session, session_worker
 from lynx_core.model_http import (
     Cancellation,
     Cancelled,
@@ -55,7 +56,7 @@ class InferenceScheduler:
 
     def __init__(
         self,
-        db_path: Path,
+        db_path: Path | None,
         *,
         batch_size: int = 8,
         on_changed: Callable[[int], None] | None = None,
@@ -63,6 +64,7 @@ class InferenceScheduler:
         extract: Callable = extract_and_store_facts,
         title: Callable = generate_semantic_title,
     ):
+        self.session = active_session()
         self.db_path = db_path
         self.batch_size = max(1, min(batch_size, 32))
         self.on_changed = on_changed
@@ -136,6 +138,7 @@ class InferenceScheduler:
         if self._worker is not None:
             self._worker.join()
 
+    @session_worker
     def _run(self) -> None:
         after_id = 0
         while True:

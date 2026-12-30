@@ -10,13 +10,13 @@ from unittest.mock import patch
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication
 
 from lynx_core.database import LynxDatabase
 from lynx_core.memory_dialog import MemoryManager
 from lynx_core.model_http import Cancellation
 from lynx_core.settings import LynxSettings
-from lynx_gui import LynxMainWindow, ModelSettingsDialog
+from lynx_gui import SessionView, ModelSettingsDialog
 
 
 class DesktopTests(unittest.TestCase):
@@ -33,13 +33,13 @@ class DesktopTests(unittest.TestCase):
         self.enterContext(patch("lynx_core.settings.SETTINGS_PATH", root / "settings.json"))
         self.enterContext(patch("lynx_gui.load_settings", return_value=self.settings))
         self.start = self.enterContext(
-            patch.object(LynxMainWindow, "start_server_in_background")
+            patch.object(SessionView, "start_server_in_background")
         )
         self.ask = self.enterContext(patch("lynx_gui.ask_model"))
 
-    def window(self) -> LynxMainWindow:
+    def window(self) -> SessionView:
         with patch("lynx_gui.LynxDatabase", return_value=self.db):
-            win = LynxMainWindow()
+            win = SessionView()
         self.addCleanup(win.deleteLater)
         self.addCleanup(win.hide)
         self.addCleanup(win.scheduler.shutdown)
@@ -89,14 +89,13 @@ class DesktopTests(unittest.TestCase):
         win = self.window()
         win._cancel = cancel = Cancellation()
         scheduler = win.scheduler
-        with (
-            patch.object(ModelSettingsDialog, "exec", return_value=QDialog.DialogCode.Accepted),
-            patch.object(
-                ModelSettingsDialog, "get_settings", return_value=LynxSettings(port=34789)
-            ),
-            patch.object(win, "_start_worker") as start,
-        ):
+        with patch.object(win, "_start_worker") as start:
             win.model_action.trigger()
+            settings = win.pages.current
+            settings.list.setCurrentRow(settings.categories.index("Server"))
+            self.assertIsInstance(settings.content, ModelSettingsDialog)
+            settings.content.port_input.setValue(34789)
+            settings.content.accept()
             self.assertTrue(cancel.event.is_set())
             start.assert_not_called()
             win.on_server_error("Cancelled startup")
@@ -182,12 +181,9 @@ class DesktopTests(unittest.TestCase):
         self.db.save_fact("The cat is named Luna.", "family", chat, message)
         win = self.window()
 
-        def jump(dialog) -> int:
-            dialog.source_button.click()
-            return QDialog.DialogCode.Accepted
-
-        with patch.object(MemoryManager, "exec", jump):
-            QTest.keyClick(win, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+        QTest.keyClick(win, Qt.Key.Key_M, Qt.KeyboardModifier.ControlModifier)
+        self.assertIsInstance(win.pages.current, MemoryManager)
+        win.pages.current.source_button.click()
         self.assertFalse(win.desktop.at_home)
         self.assertIn("Luna", win.chat_screen.textCursor().selectedText())
 
