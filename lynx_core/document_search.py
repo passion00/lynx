@@ -31,12 +31,12 @@ cevap sonuc kontrol et acikla cozumumu coz icin yapilacak kullan
 txt md pdf docx
 """.split())
 _ACTIVITY_ALIASES = {
-    "walking": ("yuruyus yuruyusu yuruyusum yuruyusumuz yurume yuruyerek yaya yurudugum yurudugumuz "
-                "yurudum yuruduk yurudu yurunen walked walk walks"),
-    "driving": "surus surusu araba arabayla aracla surdugum surdum surduk surdu drove driven drive drives",
-    "running": "kosu kosusu kostugum kostum kostuk kostu kosarak ran run runs",
+    "walking": ("yuruyus yuruyusu yuruyusum yuruyusumu yuruyusunu yuruyusumuz yurume yuruyerek "
+                "yaya yurunen walked walk walks"),
+    "driving": "surus surusu surusum surusumu surusunu surusumuz araba arabayla aracla drove driven drive drives",
+    "running": "kosu kosusu kosum kosumu kosusunu kosumuz kosarak ran run runs",
     "cycling": "bisiklet bisikletle cycled cycle biking biked bike",
-    "swimming": "yuzme yuzdugum yuzdum yuzduk yuzdu yuzerek swim swam swum swims",
+    "swimming": "yuzme yuzmesi yuzmem yuzmemiz yuzerek swim swam swum swims",
     "hiking": "trekking hike hiked",
     "skiing": "kayak ski skied",
     "rowing": "kurek rowed",
@@ -78,6 +78,14 @@ _ALIASES = {
     "sunday": "pazar",
 }
 _VOCABULARY = {item: key for key, values in _ALIASES.items() for item in values.split()}
+# Person is deliberately immaterial for retrieval. The calculation reads
+# the original inflection before deciding whose measurement this is.
+_VOCABULARY.update({
+    stem + suffix: activity
+    for stem, activity in (("yurudu", "walking"), ("kostu", "running"),
+                           ("yuzdu", "swimming"), ("surdu", "driving"))
+    for suffix in ("", "m", "n", "k", "nuz", "ler", "lar", "gu", "gum", "gun", "gumuz", "gunuz")
+})
 # Turkish weekdays may carry the ablative or accusative without an apostrophe.
 _VOCABULARY.update({
     _ALIASES[day] + ending: day

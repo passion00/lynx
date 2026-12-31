@@ -11,8 +11,8 @@ from lynx_core.document_search import ACTIVITIES, WEEKDAYS, primary_terms, recor
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fold
 from lynx_core.record_forms import (
-    CONFIRMED, DIMENSIONS, EXACT, NUMBER, OPERAND, OTHER_LENGTH, PAST_ACTION, UNIT, log_heading,
-    supported_measurement,
+    CONFIRMED, DIMENSIONS, EXACT, LIMIT, NUMBER, OPERAND, OTHER_LENGTH, PAST_ACTION, ROUTES, UNIT,
+    Actor, log_heading, plain_label, record_actor, supported_measurement,
 )
 from lynx_core.turn_types import FailureKind, TurnFailure
 from lynx_core.units import UNITS, Unit, fold_units
@@ -39,6 +39,8 @@ UNCERTAIN = re.compile(
     r"revised|revision|estimates?|estimated|estimating|tentative|uncertain|unclear|unconfirmed|"
     r"unverified|unknown|unsure|possible|possibly|maybe|probably|apparently|might|could|"
     r"provisional|disputed|incomplete|unrecorded|skipped|never|unmet|unfinished|"
+    r"rough|approximate|ballpark|guessed|guess|partially|partial|"
+    r"hemen hemen|takriben|civar\w*|tahmini|sanirim|galiba|kabaca|kismen|yarim kal\w*|"
     r"(?:did|is|are|was|were|has|have|had|ca|wo|could|would|should)n['’]?t|cannot|"
     r"eski|onceki|duzelt\w*|degil\w*|tahmin\w*|belki|olasi\w*|muhtemel\w*|"
     r"belirsiz\w*|kesinlesme\w*|supheli\w*|eksik\w*|kaydedilme\w*|iptal\w*|"
@@ -81,6 +83,7 @@ class RowRole(StrEnum):
     AVERAGE = "average"
     INTENTION = "intention"
     UNCERTAIN = "uncertain"
+    EXCLUDED = "excluded"
 
 
 def row_role(row: str) -> RowRole:
@@ -101,31 +104,11 @@ def row_role(row: str) -> RowRole:
     return RowRole.MEASUREMENT if supported_measurement(text) else RowRole.UNCERTAIN
 
 
-def unresolved_annotation(row: str, previous: RowRole | None) -> bool:
-    """A following status or parenthetical can qualify the preceding value."""
-    if previous is None:
-        return False
-    text = fold(row).strip().removesuffix(".").rstrip()
-    if note := re.fullmatch(r"\((.+)\)|\[(.+)\]", text):
-        text = (note[1] or note[2]).strip()
-        if re.search(r"[:|=]", text) and terms(text) & (WEEKDAYS | ACTIVITIES | DIMENSIONS.keys()):
-            # A separately labeled record has its own scope and role.
-            return False
-    elif status := re.fullmatch(r"(?:(?:goal |task |target )?status|(?:hedef )?durumu?)\s*[:|=]\s*(.*)", text):
-        text = status[1].strip()
-    elif previous == RowRole.INTENTION and _ACTUAL.fullmatch(_INTENTION.sub(" ", text).strip()):
-        # Even a bare "Done" or "Goal reached" can overturn an exclusion.
-        return True
-    else:
-        return bool(re.fullmatch(r"give or take|or so|more or less|at (?:most|least)|civarinda|kadar", text))
-    return previous != RowRole.MEASUREMENT or not re.fullmatch(rf"{CONFIRMED}|{EXACT}", text)
-
-
 def _heading(row: str) -> tuple[int, RowRole | None] | None:
     """Read explicit sections and short standalone status headings in source order."""
-    line = row.strip()
+    line = plain_label(fold(row))
     level = len(line) - len(line.lstrip("#"))
-    text = fold(line).strip("#*_: -")
+    text = line.strip("#*_: -")
     if not text or not level and OPERAND.search(text):
         return None
     if not level:
@@ -140,10 +123,13 @@ def _heading(row: str) -> tuple[int, RowRole | None] | None:
         # "Distance:" and "Tuesday:" can be missing values, not headings.
         if not status and terms(text) & (WEEKDAYS | ACTIVITIES | DIMENSIONS.keys()):
             return None
+    elif not row.lstrip().startswith("#"):
+        # A heading inside a list does not end its surrounding section.
+        level = 0
     if not log_heading(text):
-        return level or 1, RowRole.UNCERTAIN
+        return level, RowRole.UNCERTAIN
     completed = _ACTUAL.search(text) or re.search(r"\b(?:actuals|tamamlananlar|gerceklesenler)\b", text)
-    return level or 1, RowRole.MEASUREMENT if completed else None
+    return level, RowRole.MEASUREMENT if completed else None
 
 
 def ambiguous_heading(row: str) -> bool:
@@ -168,23 +154,60 @@ def _title_only(row: str) -> bool:
 class RecordSections:
     """Keep parent qualifiers across passages until a sibling or a new document."""
 
-    def __init__(self) -> None:
-        self._levels: dict[int, RowRole] = {}
+    def __init__(self, actor: Actor = Actor.NEUTRAL) -> None:
+        self._actor = actor
+        self._unknown_author = False
+        self._levels: list[tuple[int, RowRole | None, str]] = []
 
     def heading(self, row: str) -> bool:
+        title = plain_label(fold(row)).strip("# :.-")
+        if end := re.fullmatch(
+            r"end(?: of)? (section|plans?|goals?|to[ -]do|estimates?)|"
+            r"(bolum|plan(?:lar)?|hedefler|yapilacaklar|tahminler) (?:sonu|bitti)", title,
+        ):
+            label = end[1] or end[2]
+            kind = "estimate" if label.startswith(("estimate", "tahmin")) else "plan"
+            for index in reversed(range(len(self._levels))):
+                if label in {"section", "bolum"} or self._levels[index][2] == kind:
+                    del self._levels[index:]
+                    break
+            return True
         heading = _heading(row)
+        if self._actor != Actor.NEUTRAL and re.match(
+            r"^(?:person|actor|owner|author|walker|kisi|yazar|sahibi|yuruyen)\s*[:=]", title,
+        ):
+            # An explicit author declaration outlives section changes.
+            self._unknown_author = True
+            return _title_only(row)
         if not heading:
             return False
         level, role = heading
-        self._levels = {key: value for key, value in self._levels.items() if key < level}
-        if role:
-            self._levels[level] = role
+        if level:
+            # Plain labels have no depth. They cannot close an ancestor.
+            # An explicit top-level completion can end even a plain plan.
+            if level == 1 and role == RowRole.MEASUREMENT:
+                self._levels.clear()
+            else:
+                for index, (depth, _, _) in enumerate(self._levels):
+                    if depth >= level:
+                        del self._levels[index:]
+                        break
+        if self._actor != Actor.NEUTRAL and record_actor(title) not in (Actor.NEUTRAL, self._actor):
+            role = RowRole.UNCERTAIN
+        kind = ""
+        if _INTENTION.search(title) or re.search(r"\b(?:planlar|hedefler)\w*\b", title):
+            kind = "plan"
+        elif re.search(r"\b(?:estimat|tahmin)\w*\b", title):
+            kind = "estimate"
+        self._levels.append((level, role, kind))
         return _title_only(row)
 
     def ambiguous(self, role: RowRole) -> bool:
         # Even a plain goal is ambiguous when filed under completed trips.
-        return (RowRole.UNCERTAIN in self._levels.values()
-                or role == RowRole.INTENTION and RowRole.MEASUREMENT in self._levels.values())
+        return self._unknown_author or any(
+            parent == RowRole.UNCERTAIN or role == RowRole.INTENTION and parent == RowRole.MEASUREMENT
+            for _, parent, _ in self._levels
+        )
 
 
 GROUPED_NUMBER = re.compile(r"(?<![\d.,])[1-9]\d{0,2},\d{3}(?![\d.,])")
@@ -311,13 +334,24 @@ _LENGTH_WORD = re.compile(
                          if unit.dimension == "length" and name != "in") + r")\b"
 )
 _PAST_ACTIVITY = re.compile(rf"\b(?:{PAST_ACTION})\b")
+_TRAVERSED = re.compile(
+    rf"\b(?:{PAST_ACTION}|completed|finished|tamamladim|tamamladik|tamamlandi)\b"
+)
+
+
+def route_length(words: set[str]) -> bool:
+    """A route's size can be relevant without proving that anyone travelled it."""
+    if words & (DIMENSIONS.keys() - {"distance", "length"}):
+        return False
+    return bool(words & ROUTES and ("length" in words or words & ACTIVITIES))
 
 
 def _activity_record(text: str) -> bool:
     """Distinguish a possible trip from prose mentioning an activity, e.g. walking shoes."""
     if re.search(r"\d", text) or _LENGTH_WORD.search(text) or _PAST_ACTIVITY.search(text):
         return True
-    if re.search(r"\b(?:missing|pending|unavailable|unrecorded|not recorded|eksik|yok)\b", text):
+    if re.search(r"\b(?:missing|pending|unavailable|unrecorded|not recorded|incomplete|unfinished|"
+                 r"estimated|estimates?|eksik|yok|tahmin\w*|tamamlanmadi)\b", text):
         return True
     if separator := re.search(r"[:|=]", text):
         label = record_terms(text)
@@ -371,6 +405,7 @@ class RecordScope:
     quantity: str = ""
     group_by: str = ""
     actual_only: bool = False
+    actor: Actor = Actor.NEUTRAL
 
     @property
     def dimension(self) -> str:
@@ -393,6 +428,19 @@ class RecordScope:
             return unclear(f"Which records supply {self.quantity} data for every requested label?")
         return unclear("Which records supply the requested labeled values?")
 
+    def accepts_actor(self, actor: Actor) -> bool:
+        if actor == Actor.UNCLEAR or self.actor == Actor.GROUP and actor != Actor.GROUP:
+            raise unclear("Whose measurements should I include in this calculation?")
+        if self.actor == Actor.SELF:
+            if actor == Actor.GROUP:
+                raise unclear("Which measurements belong to you individually?")
+            return actor != Actor.OTHER
+        return True
+
+    def needs_completion(self, row: str) -> bool:
+        return (self.quantity == "distance" and route_length(terms(row))
+                and not _TRAVERSED.search(fold(row)))
+
     def matches(self, row: str) -> bool:
         # A heading-only passage must not consume a hit or a citation.
         # The unranked inventory still sees its full section context.
@@ -410,7 +458,8 @@ class RecordScope:
         # intention. Retain ambiguous rows so selection can ask about them.
         if self.actual_only and row_role(row) == RowRole.INTENTION:
             return False
-        if not self.quantity or self.quantity in words:
+        if (not self.quantity or self.quantity in words
+                or self.quantity == "distance" and route_length(words)):
             return True
         # A bare weekday (or activity for distance) may supply its unit in
         # the value. Preserve missing and incompatible values until the whole
@@ -429,6 +478,12 @@ class RecordScope:
         return not other and bool(words & WEEKDAYS or self.labels or self.qualifiers)
 
 
+_EVERYONE = re.compile(
+    r"\b(?:(?:for|across|by) )?(?:everyone(?:'s)?|everybody(?:'s)?|all (?:people|participants|walkers)|"
+    r"herkes(?:in| icin)?|tum katilimcilar(?:in)?)\b"
+)
+
+
 def record_scope(fields: str, labels: frozenset[str]) -> RecordScope:
     text = fold(fields).replace("’", "'")
     text = re.sub(r"\bhow far\b", "distance", text)
@@ -436,6 +491,19 @@ def record_scope(fields: str, labels: frozenset[str]) -> RecordScope:
     if re.search(r"\b(?:(?:per|each) (?:week|month|year)|weekly|monthly|haftalik|aylik)\b", text):
         raise unclear("Which periods should I group the measurements by? I can group labeled days.")
     text = DAILY.sub(" ", text)
+    # Addressing the assistant and possessing a source say nothing about
+    # who performed the activity.
+    text = re.sub(r"\b(?:can|could|would) you (?:please )?(?=find|calculate|give|sum|total)", " ", text)
+    subject = re.sub(r"\b(?:my|our) (?:selected |project )?(?:notes?|documents?|files?|sources?)\b",
+                     " ", text)
+    actor = record_actor(subject)
+    if _EVERYONE.search(text):
+        if actor in (Actor.SELF, Actor.GROUP, Actor.UNCLEAR):
+            raise unclear("Should I include everyone or only your measurements?")
+        actor = Actor.NEUTRAL
+        text = _EVERYONE.sub(" ", text)
+    elif actor in (Actor.OTHER, Actor.UNCLEAR):
+        raise unclear("Whose measurements should I include in this calculation?")
     days = tuple(_day(day) for day in _DAY.findall(text))
     if len(set(days)) != len(days) or re.search(
         r"\b(?:through|thru|until|except|excluding|before|after|or|veya|haric|double|halve|"
@@ -457,7 +525,8 @@ def record_scope(fields: str, labels: frozenset[str]) -> RecordScope:
     qualifiers -= dimensions
     if not (qualifiers or quantity or labels or days):
         raise unclear("Which labeled quantity should I calculate?")
-    return RecordScope(days, labels, frozenset(qualifiers), quantity, group_by, bool(_ACTUAL.search(text)))
+    return RecordScope(days, labels, frozenset(qualifiers), quantity, group_by,
+                       bool(_ACTUAL.search(text)), actor)
 
 
 def possible_operand(scope: RecordScope, row: str) -> bool:
@@ -468,6 +537,7 @@ def possible_operand(scope: RecordScope, row: str) -> bool:
     """
     text = fold_units(row)
     if not (re.search(r"[\d:|=]", text) or UNCERTAIN.search(text) or _LENGTH_WORD.search(text)
+            or scope.dimension in {"mass", "time"} and LIMIT.search(text)
             or scope.quantity == "distance" and _PAST_ACTIVITY.search(text)):
         return False
     words = terms(text) | record_terms(text)
@@ -492,7 +562,8 @@ def possible_operand(scope: RecordScope, row: str) -> bool:
     # An arbitrary word ending in -ing might qualify the amount. Only an
     # identified different activity can exclude a plausible measured trip.
     actions = words & ACTIVITIES
-    if "distance" not in words and (words & DIMENSIONS.keys() or words & OTHER_LENGTH and not actions):
+    if ("distance" not in words and not route_length(words)
+            and (words & DIMENSIONS.keys() or words & OTHER_LENGTH and not actions)):
         return False
     if missing:
         if missing - activities(set(scope.qualifiers)) or actions:
@@ -518,3 +589,30 @@ def possible_operand(scope: RecordScope, row: str) -> bool:
     return bool(re.fullmatch(
         rf"\s*(?:{_WEEKDAY})\s*[:|=]?\s*(?:{NUMBER})?\s*\w*\.?\s*", bare
     ))
+
+
+def supports_scope(scope: RecordScope, row: str) -> bool:
+    """Check positive field evidence independently of the ranked row filter.
+
+    A plausible record warrants inspection, but its units alone do not
+    identify the requested field. Keep bare day and activity log forms.
+    """
+    words = terms(row) | record_terms(row)
+    if (not scope.qualifiers <= words or scope.labels and scope.labels.isdisjoint(words)
+            or scope.days and not words.intersection(scope.days)):
+        return False
+    if not scope.quantity or scope.quantity in words:
+        return True
+    if scope.quantity == "distance" and words & ACTIVITIES:
+        return True
+    text = fold_units(row)
+    value = OPERAND.search(text)
+    if not value:
+        return False
+    symbol = UNIT.match(text, value.end())
+    if not symbol or not (unit := UNITS.get(symbol[1])) or unit.dimension != scope.dimension:
+        return False
+    fields = measurement_fields(text[:value.start()] + " " + text[symbol.end():])
+    return bool(words & WEEKDAYS or scope.labels or scope.qualifiers) and not (
+        fields - WEEKDAYS - scope.labels - scope.qualifiers
+    )

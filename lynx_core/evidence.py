@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 
@@ -16,9 +17,10 @@ from lynx_core.document_search import (
     record_terms, terms,
 )
 from lynx_core.math_parser import literal
+from lynx_core.measurement_context import SourceRecord, contextual_records, inventory_records
 from lynx_core.memory_text import fact_key, fold, tokenize
 from lynx_core.record_selection import (
-    DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RecordSections, RowRole, activities, expand_range,
+    DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RowRole, activities, expand_range,
     record_scope, row_role, separate_step,
 )
 from lynx_core.turn_types import FailureKind, TurnFailure
@@ -280,16 +282,10 @@ def selection(query: str, task: str) -> RecordScope | None:
     return scope
 
 
-@dataclass(frozen=True)
-class SourceRecord:
-    """One occurrence in an indexed passage, counted in nonempty source lines."""
-
-    source: tuple[str, str, int]
-    position: int
-    text: str = field(repr=False)
-
-
-def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[SourceRecord]:
+def _matching_lines(
+    query: str, task: str, passages: list[Passage], named: set[str],
+    surroundings: Iterable[SourceRecord] | None,
+) -> list[SourceRecord]:
     scope = selection(query, task)
     keywords = record_keywords(query)
     labels = record_targets(query, task)
@@ -301,76 +297,83 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
     found_labels: list[str] = []
     dated: dict[str, list[set[str]]] = {}
     has_average = False
-    for passage in passages:
-        citation = passage.citation
-        source = (citation.collection_id, citation.revision, citation.passage_id)
-        # Ranking is not document order. Only carry headings within this
-        # excerpt here. The inventory follows them across passage boundaries.
-        sections = RecordSections()
-        rows = (line.strip() for line in passage.text.splitlines() if line.strip())
-        for position, row in enumerate(rows, 1):
-            if sections.heading(row):
-                continue
-            line = fold_units(row).replace("−", "-")
-            if scope:
-                if not scope.matches(row):
+    sources = {(p.citation.collection_id, p.citation.revision, p.citation.passage_id): p
+               for p in passages}
+    ranked = list(inventory_records(
+        (*source, row.strip()) for source, passage in sources.items()
+        for row in passage.text.splitlines() if row.strip()
+    ))
+    occurrences = set(ranked)
+
+    def matches(record: SourceRecord) -> bool:
+        if record not in occurrences:
+            return False
+        if scope:
+            return scope.matches(record.text)
+        return bool(terms(record.text) & (days or keywords)
+                    and (not labels or record_terms(record.text) & labels))
+
+    # A status need not have ranked. Only original, cited occurrences can
+    # supply values, and their arithmetic order is independent of the scan.
+    ordered = ranked if surroundings is None else surroundings
+    roles = dict(contextual_records(ordered, scope, matches, row_role))
+    for record in ranked:
+        role = roles.get(record)
+        if role is None or role == RowRole.EXCLUDED:
+            continue
+        row = record.text
+        line = fold_units(row).replace("−", "-")
+        # A named row such as "Panel B" cannot answer a request for "Panel A".
+        heading = _NAMED_ROW.match(line.strip())
+        if heading:
+            targets = re.findall(r"\b" + re.escape(heading[1]) + r"\s+([a-z]\d*|\d+)\b", query)
+            if targets:
+                requested.update((heading[1], value) for value in targets)
+                if heading[2] not in targets:
                     continue
-            elif not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
-                continue
-            # A named row such as "Panel B" cannot answer a request for "Panel A".
-            heading = _NAMED_ROW.match(line.strip())
-            if heading:
-                targets = re.findall(r"\b" + re.escape(heading[1]) + r"\s+([a-z]\d*|\d+)\b", query)
-                if targets:
-                    requested.update((heading[1], value) for value in targets)
-                    if heading[2] not in targets:
-                        continue
-                    matched.append((heading[1], heading[2]))
-            if not _NUMBER.search(_ROW_NUMBER.sub("", line.strip())):
-                if re.search(r"[:|=]|\b(?:pending|missing|unavailable|eksik|yok)\b", line) or days or labels:
-                    raise _question("Which record supplies the missing measurement?")
-                continue
-            if _INSTRUCTION.search(line):
-                raise _question("Which record gives the measurement separately from the instructions?")
-            role = row_role(row)
-            if sections.ambiguous(role):
-                raise _question("Which labeled measurements are exact and completed?")
-            if role == RowRole.SUMMARY:
-                raise _question("Which individual measurements should I use without counting a summary twice?")
-            if role == RowRole.INTENTION:
-                raise _question("Should I use only completed measurements and leave out plans and targets?")
-            if role == RowRole.UNCERTAIN:
-                raise _question("What exact value was actually measured for each record?")
-            if role == RowRole.AVERAGE:
-                if task != "mean":
-                    raise _question("Which individual measurements should I use instead of averages?")
-                has_average = True
-            if GROUPED_NUMBER.search(line):
-                raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
-            if scope and (len(_NUMBER.findall(_ROW_NUMBER.sub("", line.strip()))) != 1
-                          or re.search(r"\b(?:pending|missing|unavailable|eksik|yok)\b", line)):
-                raise _question("Which single measurement belongs to each record?")
-            if scope:
-                label = RecordLabel.parse(row)
-                key = label.fields
-                if (re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", label.text)
-                        or len(activities(key)) > 1):
-                    raise _question("Which separate measurement belongs to each requested label?")
-                if row_days := key & WEEKDAYS:
-                    # "Monday" and "Monday distance" can describe the very
-                    # same measurement. Walking and driving are distinct.
-                    fields = key - WEEKDAYS - {scope.quantity}
-                    other = dated.setdefault(next(iter(row_days)), [])
-                    if len(row_days) != 1 or any(fields <= old or old <= fields for old in other):
-                        raise _question("Which single current measurement belongs to each day and field?")
-                    other.append(fields)
-            if labels:
-                # Use the same label grammar as retrieval. An area row has
-                # two dimensions and only its heading identifies the record.
-                words = label.words if scope else record_terms(line)
-                found_labels.extend(words & labels)
-            records.append(SourceRecord(source, position, row))
-            contributed.add(citation.filename)
+                matched.append((heading[1], heading[2]))
+        if not _NUMBER.search(_ROW_NUMBER.sub("", line.strip())):
+            if re.search(r"[:|=]|\b(?:pending|missing|unavailable|eksik|yok)\b", line) or days or labels:
+                raise _question("Which record supplies the missing measurement?")
+            continue
+        if _INSTRUCTION.search(line):
+            raise _question("Which record gives the measurement separately from the instructions?")
+        if role == RowRole.SUMMARY:
+            raise _question("Which individual measurements should I use without counting a summary twice?")
+        if role == RowRole.INTENTION:
+            raise _question("Should I use only completed measurements and leave out plans and targets?")
+        if role == RowRole.UNCERTAIN:
+            raise _question("What exact value was actually measured for each record?")
+        if role == RowRole.AVERAGE:
+            if task != "mean":
+                raise _question("Which individual measurements should I use instead of averages?")
+            has_average = True
+        if GROUPED_NUMBER.search(line):
+            raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
+        if scope and (len(_NUMBER.findall(_ROW_NUMBER.sub("", line.strip()))) != 1
+                      or re.search(r"\b(?:pending|missing|unavailable|eksik|yok)\b", line)):
+            raise _question("Which single measurement belongs to each record?")
+        if scope:
+            label = RecordLabel.parse(row)
+            key = label.fields
+            if (re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", label.text)
+                    or len(activities(key)) > 1):
+                raise _question("Which separate measurement belongs to each requested label?")
+            if row_days := key & WEEKDAYS:
+                # "Monday" and "Monday distance" can describe the very
+                # same measurement. Walking and driving are distinct.
+                fields = key - WEEKDAYS - {scope.quantity}
+                other = dated.setdefault(next(iter(row_days)), [])
+                if len(row_days) != 1 or any(fields <= old or old <= fields for old in other):
+                    raise _question("Which single current measurement belongs to each day and field?")
+                other.append(fields)
+        if labels:
+            # Use the same label grammar as retrieval. An area row has
+            # two dimensions and only its heading identifies the record.
+            words = label.words if scope else record_terms(line)
+            found_labels.extend(words & labels)
+        records.append(record)
+        contributed.add(sources[record.source].citation.filename)
     lines = [record.text for record in records]
     if scope and scope.quantity == "distance" and task in ("sum", "mean"):
         fields = [RecordLabel.parse(row).fields for row in lines]
@@ -622,7 +625,10 @@ class EvidenceCalculation:
                 and result.detail == numeric_detail(expression, result.value, result.decimal, unit))
 
 
-def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> EvidenceCalculation:
+def passage_calculation(
+    prompt: str, task: str, passages: list[Passage], *,
+    surroundings: Iterable[SourceRecord] | None = None,
+) -> EvidenceCalculation:
     if requested_task(prompt) not in ("", "unknown", task):
         raise _question("Which operation should I use? The proposed calculation differs from the request.")
     if task == "equation":
@@ -639,7 +645,7 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
     query, expected, target = measurement_query(prompt, task)
     named, _ = named_files(query, {p.citation.filename for p in passages if p.citation.filename})
     fields = record_query(query, named)
-    records = _matching_lines(fields, task, passages, named)
+    records = _matching_lines(fields, task, passages, named, surroundings)
     if task == "difference":
         records = _subtraction(fields, records)
     lines = [record.text for record in records]

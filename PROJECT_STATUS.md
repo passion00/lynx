@@ -1,6 +1,6 @@
 # Lynx project status
 
-**Version 0.4.3 · Indexed measurement correctness · Release candidate**
+**Version 0.4.4 · Context for indexed measurements · Release candidate**
 
 Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for the PySide6 desktop or `.venv/bin/python lynx.py` for the terminal. Both start with profile selection. Use the [pinned environment](requirements.txt). Before upgrading from 0.2.1 or 0.3.0, close old clients and read [migration, backup and restore](docs/MIGRATION.md). Choose adoption before creating the first profile to bring across existing data. Originals remain in place until verified, deliberate cleanup.
 
@@ -24,7 +24,19 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
 - File tools use per-profile permission checks and metadata-only audits. New notes are create-only in the profile's virtual playground. Model weights and voice assets can be shared read-only. Piper playback uses anonymous memory.
 
+## 0.4.4 validation status
+
+**Independent validation is pending. Hold personal upgrades.** The 31 December review of 0.4.3 at `7487673` reported 136 successful qualifier checks, then demonstrated incorrect verified totals for cancelled walks and other people's activities. It also identified three older gaps involving limits, nested planning labels and route lengths. The protected desktop saved an incorrect 14 km reply and showed **Answer · Verified**.
+
+This candidate checks original wording and document order in the ranked selection and again in an independent scan of the requested sources. An unambiguous cancellation of Tuesday's 10 km walk leaves Monday's 4 km as the sole operand. A limit, estimate, uncertain owner or unresolved walking route can stop the calculation even when another record is exact. The [reasoning guide](docs/REASONING.md#calculate-from-labeled-records) describes the supported English and Turkish forms and the remaining limits of this grammar.
+
+The changes stay in the local indexed calculation path. The existing profile, password and index formats, permissions, migration, telemetry opt-out, models, settings, speech service and desktop design are unchanged. Existing indexes supply their stored text without a refresh for the version change. Refresh after editing a source.
+
+The new `test_044_` methods use synthetic indexed foreground turns, deliberately incorrect selections and protected desktop turns. They check input occurrences, daily groups, source changes, saved messages, speech routing with a mock and the actual Actions panel. The launcher still needs to run both full suites at 100% and 150%, independent bilingual and desktop checks, and compatibility checks on 0.4.2 and 0.4.3 encrypted indexes without refreshing them. No dynamic results, live inference or personal upgrade are claimed for this candidate.
+
 ## 0.4.3 validation status
+
+The commit record for `7487673` reports 543 tests passing at each display scale with zero skips. The subsequent independent review found the issues described above. The following notes retain the original candidate's validation history.
 
 **Independent validation is pending. Hold personal upgrades.** The review of 0.4.2 at `6bddc22` reproduced a verified 14 km from a recorded 4 km and a Tuesday entry of “under 10 km”. The desktop also accepted “neredeyse 10 km”. Both answers treated uncertain quantities as exact.
 

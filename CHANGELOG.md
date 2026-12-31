@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.4 · Context for indexed measurements · Release candidate
+
+- Follow later corrections and plain, bulleted or emphasized statuses in document order. A clear cancellation removes only the affected entry. Ambiguous references and estimates require clarification.
+- Check who performed the activity before using a search match. For a personal total, distinguish `yürüdüm`, `koştum`, `yüzdüm` and `sürdüm` from third-person entries. Keep short diary labels and explicit requests across participants.
+- Check limiting language in fields and values, preserve plan and estimate headings through sublabels, and ask whether a walking route was actually covered. Exact measurements of two and three hours still add to five hours.
+- Recheck the original indexed occurrences independently of the ranked selection before calculation. Withhold unresolved values and operands from the answer and **Actions**. Keep the offline runtime, profile and index formats, permissions, telemetry opt-out, speech routing and settings unchanged.
+- See the [examples and limitations](docs/REASONING.md#calculate-from-labeled-records). [Independent validation is pending](PROJECT_STATUS.md#044-validation-status).
+
 ## 0.4.3 · Indexed measurement correctness · Release candidate
 
 - Require a complete, supported measurement before using an indexed value. With `Monday walking distance: 4 km`, an exact Tuesday walk of 10 km gives 14 km. “Under 10 km”, “almost 10 km” and “neredeyse 10 km” require clarification.

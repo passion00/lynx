@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from lynx_core.calculation import (
@@ -16,13 +16,12 @@ from lynx_core.document_search import (
 )
 from lynx_core.document_store import DocumentStore
 from lynx_core.evidence import (
-    EvidenceCalculation, SourceRecord, measurement_query, passage_calculation, record_targets,
+    EvidenceCalculation, measurement_query, passage_calculation, record_targets,
     requested_task, selection,
 )
+from lynx_core.measurement_context import SourceRecord, contextual_records, inventory_records
 from lynx_core.memory_text import fold
-from lynx_core.record_selection import (
-    DAILY, RecordSections, RowRole, activities, possible_operand, row_role, unresolved_annotation,
-)
+from lynx_core.record_selection import DAILY, RowRole, activities, possible_operand, row_role, supports_scope
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
@@ -161,6 +160,17 @@ class Actions:
                               "Some named files have no current match. Which files should I use?")
         return hits
 
+    def _surroundings(self) -> Iterator[SourceRecord]:
+        """Follow headings and notes in the documents of the checked search hits."""
+        if not self.store:
+            return
+        revisions = {(p.citation.collection_id, p.citation.revision) for p in self.passages}
+        names = {p.citation.filename for p in self.passages}
+        rows = self.store.record_inventory(self._collections, names, self.request.cancel)
+        for record in inventory_records(rows):
+            if record.source[:2] in revisions:
+                yield record
+
     def _complete(self, bound: EvidenceCalculation, task: str) -> bool:
         """Account for input multiplicity, citations and days independently of ranked matches."""
         if task not in {"sum", "mean", "difference", "convert", "area", "product"}:
@@ -178,7 +188,7 @@ class Actions:
         subject = re.compile(r"\b" + re.escape(rectangle) + r"\b") if rectangle else None
         keywords = record_keywords(fields)
         remaining = set(bound.records)
-        if (len(remaining) != len(bound.inputs)
+        if (not remaining or len(remaining) != len(bound.inputs)
                 or tuple(record.text for record in bound.records) != bound.inputs):
             return False
         citations = {(p.citation.collection_id, p.citation.revision, p.citation.passage_id)
@@ -192,59 +202,48 @@ class Actions:
                 or bound.day_keys and bound.observation_mean):
             return False
         groups = dict(zip(bound.records, bound.day_keys))
-        previous = None
-        previous_role = None
-        sections = RecordSections()
-        line = 0
-        for collection, revision, passage_id, row in self.store.record_inventory(
-            self._collections, named, self.request.cancel,
-        ):
-            source = (collection, revision, passage_id)
-            # A heading may have been split off by the passage size limit.
-            # Follow document order even through passages that did not rank.
-            if source != previous:
-                if previous and source[:2] != previous[:2]:
-                    sections = RecordSections()
-                    previous_role = None
-                previous = source
-                line = 0
-            line += 1
-            if unresolved_annotation(row, previous_role):
-                return False
-            previous_role = None
-            if sections.heading(row):
-                continue
+
+        def plausible(record: SourceRecord) -> bool:
+            row = record.text
             if scope:
                 if not possible_operand(scope, row):
-                    continue
+                    return False
             elif subject:
                 heading = " ".join(re.split(r"[:|=]", fold(row), maxsplit=1)[0].split())
                 # A qualified heading (for example, a revision) may have
                 # been filtered out by exact label matching. A competing
                 # dimension for this same subject still needs accounting.
                 if not subject.search(heading):
-                    continue
+                    return False
                 if heading != rectangle and {"width", "height"}.isdisjoint(terms(row)):
-                    continue
+                    return False
             elif not re.search(r"\d", row) or keywords.isdisjoint(terms(row)):
-                continue
-            # Reclassify the raw indexed line. Neither the ranked selector
-            # nor correct arithmetic can establish that a trip took place.
-            role = row_role(row)
-            previous_role = role
-            if sections.ambiguous(role) or not complete_record_line(
-                self.store.connection, revision, passage_id, line,
-            ):
                 return False
-            if role == RowRole.INTENTION and scope and scope.actual_only:
+            return True
+
+        def check_line(record: SourceRecord) -> None:
+            _, revision, passage_id = record.source
+            if not complete_record_line(self.store.connection, revision, passage_id, record.position):
+                raise TurnFailure(FailureKind.AMBIGUOUS, "Which complete lines contain the measurements?")
+
+        # Start again with the full named scope, even files with no search
+        # hits. Do not reuse ranked matches, roles or annotation decisions.
+        rows = self.store.record_inventory(self._collections, named, self.request.cancel)
+        inventory = contextual_records(inventory_records(rows), scope, plausible, row_role, validate=check_line)
+        for record, role in inventory:
+            source, row = record.source, record.text
+            if role == RowRole.EXCLUDED:
+                if source in citations:
+                    used.add(source)
                 continue
+            if scope and not supports_scope(scope, row):
+                return False
             if role == RowRole.AVERAGE:
                 if task != "mean" or terms(row) & WEEKDAYS or activities(terms(row)):
                     return False
                 averages = True
             elif role != RowRole.MEASUREMENT:
                 return False
-            record = SourceRecord(source, line, row)
             if source not in citations or record not in remaining:
                 return False
             remaining.remove(record)
@@ -330,7 +329,8 @@ class Actions:
                 elif step.tool in (Tool.CALCULATOR, Tool.SYMBOLIC):
                     self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
                     if isinstance(prior, list):
-                        bound = passage_calculation(request.question, step.argument, prior)
+                        bound = passage_calculation(request.question, step.argument, prior,
+                                                    surroundings=self._surroundings())
                         # Audit the raw inventory before giving any operands to
                         # the calculator. The final check revalidates this same
                         # collection epoch, revisions and exact record binding.
@@ -373,7 +373,8 @@ class Actions:
                     state = Verification.VERIFIED if prior.correction_verified else prior.verification
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
                     if bound:
-                        current = passage_calculation(request.question, task, self.passages)
+                        current = passage_calculation(request.question, task, self.passages,
+                                                      surroundings=self._surroundings())
                         if current != bound or not current.confirms(prior):
                             raise TurnFailure(
                                 FailureKind.AMBIGUOUS,
