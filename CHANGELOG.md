@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.0 · Independent checks for indexed records · Release candidate
+
+- Build an immutable, turn-local record of observations, section context and corrections from original indexed lines. Keep each occurrence distinct across revisions, files and passages.
+- Audit the proposed inputs against fresh unranked evidence before calculation and during final verification. Check the participants, amounts, units, daily groups and requested operation order. A mismatch discards the provisional calculation.
+- Recognize time and reason annotations in English and Turkish. After a Tuesday walk, `- Cancelled at 8:00.`, `- Cancelled (rain).` and `- Saat 8'de iptal edildi.` can retract just that walk. Unresolved targets and missing measurements require clarification.
+- Show **Evidence** and **Arithmetic** separately in **Actions** alongside the source and answer checks. A mean of undated averages can have verified arithmetic and an inconclusive answer. Keep unverified totals out of history and speech.
+- Preserve the offline runtime, permissions, profile protection, migration, dependencies and index formats. See the [supported forms and limits](docs/REASONING.md#calculate-from-labeled-records). [Independent validation is pending](PROJECT_STATUS.md#050-validation-status).
+
 ## 0.4.4 · Context for indexed measurements · Release candidate
 
 - Follow later corrections and plain, bulleted or emphasized statuses in document order. A clear cancellation removes only the affected entry. Ambiguous references and estimates require clarification.

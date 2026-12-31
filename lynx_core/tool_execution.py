@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 
+from lynx_core import evidence_audit
 from lynx_core.calculation import (
     MathKind, MathRequest, MathResult, calculate, concise_requested, exact_requested, parse_calculation,
 )
@@ -16,17 +18,21 @@ from lynx_core.document_search import (
 )
 from lynx_core.document_store import DocumentStore
 from lynx_core.evidence import (
-    EvidenceCalculation, measurement_query, passage_calculation, record_targets,
+    EvidenceCalculation, measurement_query, passage_calculation, record_question, record_targets,
     requested_task, selection,
 )
+from lynx_core.indexed_evidence import IndexedEvidence
 from lynx_core.measurement_context import SourceRecord, contextual_records, inventory_records
 from lynx_core.memory_text import fold
+from lynx_core.record_evidence import Correction
 from lynx_core.record_selection import DAILY, RowRole, activities, possible_operand, row_role, supports_scope
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
     TurnRequest, Verification,
 )
+
+_RECORD_TASKS = frozenset({"sum", "mean", "difference", "convert", "area", "product"})
 
 
 def _sequence(steps: list[tuple[Tool, str]]) -> tuple[Operation, ...]:
@@ -88,6 +94,9 @@ class Actions:
         self.choice: ExerciseChoice | None = None
         self._collections: list[str] = []
         self._values: dict[str, list[Passage] | MathResult] = {}
+        self.indexed_records = False
+        self.evidence_verification = Verification.UNCHECKED
+        self.arithmetic_verification = Verification.UNCHECKED
 
     def _search(self, query: str, task: str) -> list[Passage]:
         request, store = self.request, self.store
@@ -160,20 +169,24 @@ class Actions:
                               "Some named files have no current match. Which files should I use?")
         return hits
 
-    def _surroundings(self) -> Iterator[SourceRecord]:
-        """Follow headings and notes in the documents of the checked search hits."""
-        if not self.store:
+    def _named_scope(self, task: str) -> set[str]:
+        query, _, _ = measurement_query(self.request.question, task)
+        filenames = {name for key in self._collections for name in self.store.filenames(key)}
+        named, covered = named_files(query, filenames)
+        if not covered:
+            raise TurnFailure(FailureKind.AMBIGUOUS, "Which files supply the requested measurements?")
+        return named
+
+    def _surroundings(self, task: str) -> Iterator[SourceRecord]:
+        """Journal the complete requested scope. Only ranked occurrences can become operands."""
+        if not self.store or task not in _RECORD_TASKS:
             return
-        revisions = {(p.citation.collection_id, p.citation.revision) for p in self.passages}
-        names = {p.citation.filename for p in self.passages}
-        rows = self.store.record_inventory(self._collections, names, self.request.cancel)
-        for record in inventory_records(rows):
-            if record.source[:2] in revisions:
-                yield record
+        rows = self.store.record_inventory(self._collections, self._named_scope(task), self.request.cancel)
+        yield from inventory_records(rows)
 
     def _complete(self, bound: EvidenceCalculation, task: str) -> bool:
-        """Account for input multiplicity, citations and days independently of ranked matches."""
-        if task not in {"sum", "mean", "difference", "convert", "area", "product"}:
+        """Supplementary legacy guard for ranking, multiplicity, coverage and groups."""
+        if task not in _RECORD_TASKS:
             return True
         if not self.store or not self._collections:
             return False
@@ -226,12 +239,17 @@ class Actions:
             if not complete_record_line(self.store.connection, revision, passage_id, record.position):
                 raise TurnFailure(FailureKind.AMBIGUOUS, "Which complete lines contain the measurements?")
 
-        # Start again with the full named scope, even files with no search
-        # hits. Do not reuse ranked matches, roles or annotation decisions.
+        # This broader predicate and separate role call catch retrieval
+        # errors. They share the selector's grammar and cannot certify it.
         rows = self.store.record_inventory(self._collections, named, self.request.cancel)
         inventory = contextual_records(inventory_records(rows), scope, plausible, row_role, validate=check_line)
         for record, role in inventory:
             source, row = record.source, record.text
+            if role == RowRole.CONTEXT:
+                if (isinstance(record.evidence, Correction) and record.evidence.targets
+                        and source in citations):
+                    used.add(source)
+                continue
             if role == RowRole.EXCLUDED:
                 if source in citations:
                     used.add(source)
@@ -255,9 +273,23 @@ class Actions:
                         return False
         return averages == bound.observation_mean and used == citations and not remaining and not groups
 
-    def _discard_sources(self) -> TurnFailure:
-        """No stale operands, handles or successful checks may survive in the report."""
-        failure = unavailable()
+    def _audit(self, bound: EvidenceCalculation, task: str) -> Verification:
+        """Never give the auditor a ranked or selector-filtered stream."""
+        if not self.store or not self._complete(bound, task):
+            raise TurnFailure(FailureKind.AMBIGUOUS, "Which labeled measurements are exact and completed?")
+        named = self._named_scope(task)
+        question = record_question(self.request.question, task, named)
+        checked = {(p.citation.collection_id, p.citation.revision) for p in self.passages}
+        raw = IndexedEvidence(self.store, self._collections, named, self.request.cancel, checked)
+        verdict = evidence_audit.audit_records(question, raw, bound, validate=raw.validate)
+        self.request.cancel.check()
+        required = Verification.INCONCLUSIVE if bound.observation_mean else Verification.VERIFIED
+        if verdict is not required:
+            raise TurnFailure(FailureKind.AMBIGUOUS, "Which labeled measurements are exact and completed?")
+        return verdict
+
+    def discard(self, failure: TurnFailure) -> None:
+        """Revoke all handles and operands if the source or turn lifetime ended."""
         self.results = [
             ToolResult(step.turn_id, step.result_id, step.tool, str(failure), failure=failure.kind)
             for step in self.results
@@ -266,6 +298,12 @@ class Actions:
         self._collections.clear()
         self.passages = []
         self.choice = None
+        self.evidence_verification = Verification.UNCHECKED
+        self.arithmetic_verification = Verification.UNCHECKED
+
+    def _discard_sources(self) -> TurnFailure:
+        failure = unavailable()
+        self.discard(failure)
         return failure
 
     def revalidate(self) -> None:
@@ -298,6 +336,7 @@ class Actions:
                 if step.tool == Tool.SEARCH:
                     self.phase("Searching notes")
                     task = next((op.argument for op in steps if op.tool in (Tool.CALCULATOR, Tool.SYMBOLIC)), "")
+                    self.indexed_records = task in _RECORD_TASKS
                     # A planner's abbreviated search words cannot narrow the
                     # operands or omit a file named in the original question.
                     query = request.question if task and not request.choice else step.argument
@@ -329,16 +368,12 @@ class Actions:
                 elif step.tool in (Tool.CALCULATOR, Tool.SYMBOLIC):
                     self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
                     if isinstance(prior, list):
+                        if self.indexed_records:
+                            self.evidence_verification = Verification.INCONCLUSIVE
                         bound = passage_calculation(request.question, step.argument, prior,
-                                                    surroundings=self._surroundings())
-                        # Audit the raw inventory before giving any operands to
-                        # the calculator. The final check revalidates this same
-                        # collection epoch, revisions and exact record binding.
-                        if not self._complete(bound, step.argument):
-                            raise TurnFailure(
-                                FailureKind.AMBIGUOUS,
-                                "Which labeled measurements are exact and completed?",
-                            )
+                                                    surroundings=self._surroundings(task))
+                        if self.indexed_records:
+                            self.evidence_verification = self._audit(bound, task)
                         math = bound.request
                         inputs, operations = bound.inputs, bound.operations
                     elif not step.source_id and step.argument != request.question:
@@ -360,27 +395,57 @@ class Actions:
                         inputs, operations = result.inputs, result.operations
                     self._values[step.result_id] = result
                     detail = result.detail
-                    if not check_next:
+                    if self.indexed_records:
+                        # Do not publish provisional numbers in a report, even
+                        # if the turn is interrupted between the two checks.
+                        detail = "Calculation awaiting verification."
+                        inputs = operations = ()
+                    elif not check_next:
                         detail = result.answer()
                         state = result.verification
                     elif result.verification == Verification.CONTRADICTED:
                         state = Verification.CONTRADICTED
-                    answer = result.answer(concise_requested(request.question),
-                                           exact=exact_requested(request.question))
+                    if not self.indexed_records:
+                        if step.tool == Tool.CALCULATOR:
+                            self.arithmetic_verification = result.verification
+                        answer = result.answer(concise_requested(request.question),
+                                               exact=exact_requested(request.question))
                 elif step.tool == Tool.VERIFY and isinstance(prior, MathResult):
                     self.phase("Checking result")
                     self.revalidate()
                     state = Verification.VERIFIED if prior.correction_verified else prior.verification
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
                     if bound:
+                        if self.indexed_records:
+                            self.evidence_verification = Verification.INCONCLUSIVE
                         current = passage_calculation(request.question, task, self.passages,
-                                                      surroundings=self._surroundings())
-                        if current != bound or not current.confirms(prior):
+                                                      surroundings=self._surroundings(task))
+                        verdict = self._audit(current, task) if self.indexed_records else Verification.UNCHECKED
+                        if current != bound:
                             raise TurnFailure(
-                                FailureKind.AMBIGUOUS,
-                                "I could not confirm all the records and requested steps. "
-                                "Which labeled measurements and units should I use?",
+                                FailureKind.AMBIGUOUS, "Which current records should I use for these measurements?",
                             )
+                        if self.indexed_records:
+                            self.evidence_verification = verdict
+                            self.arithmetic_verification = (
+                                prior.verification if current.confirms(prior) else Verification.CONTRADICTED
+                            )
+                            if self.arithmetic_verification != Verification.VERIFIED:
+                                raise TurnFailure(
+                                    FailureKind.AMBIGUOUS,
+                                    "I could not confirm all the records and requested steps. "
+                                    "Which labeled measurements and units should I use?",
+                                )
+                            request.cancel.check()
+                            # The check above binds the displayed equation and
+                            # approximation. Describe that check locally so
+                            # unchecked worker prose cannot append another result.
+                            prior = replace(prior, check="Independent calculation agrees.")
+                            detail = prior.check
+                            self.results[-1] = replace(self.results[-1], detail=prior.detail,
+                                                       inputs=bound.inputs, operations=bound.operations)
+                            answer = prior.answer(concise_requested(request.question),
+                                                  exact=exact_requested(request.question))
                         if bound.expected is not None:
                             detail += "\nRechecked the records, units and operations."
                         if bound.day_keys:

@@ -167,6 +167,9 @@ class TurnReport:
     template_status: str = ""
     clarification: bool = False
     choice: ExerciseChoice | None = field(default=None, repr=False)
+    evidence_verification: Verification = Verification.UNCHECKED
+    arithmetic_verification: Verification = Verification.UNCHECKED
+    indexed_records: bool = False
 
     @property
     def answer_verification(self) -> Verification:
@@ -179,6 +182,18 @@ class TurnReport:
             return Verification.UNCHECKED
         if not last.covers_question:
             return Verification.INCONCLUSIVE
+        if self.indexed_records:
+            if (tuple(step.tool for step in self.results) != (Tool.SEARCH, Tool.READ, Tool.CALCULATOR, Tool.VERIFY)
+                    or any(step.turn_id != self.turn_id or not step.success for step in self.results)):
+                return Verification.UNCHECKED
+            _, read, calculation, _ = self.results
+            if (read.verification != Verification.VERIFIED or not read.citations
+                    or any(citation.turn_id != self.turn_id for citation in read.citations)
+                    or not calculation.inputs or not calculation.operations):
+                return Verification.UNCHECKED
+            for check in (self.evidence_verification, self.arithmetic_verification):
+                if check != Verification.VERIFIED:
+                    return check
         return last.verification
 
     @property

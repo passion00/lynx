@@ -20,7 +20,7 @@ from lynx_core.file_tool_router import likely_file_request, run_autonomous_file_
 from lynx_core.file_tools import load_attachment_context, run_file_tool_from_message
 from lynx_core.inference import trivial_message
 from lynx_core.memory_retriever import retrieve_relevant_context
-from lynx_core.model_http import ModelError, inference_scope
+from lynx_core.model_http import Cancelled, ModelError, inference_scope
 from lynx_core.model_response import ModelResponse, stream_chat_completion
 from lynx_core.reasoning import DEEP_INSTRUCTION, TemplateOptions, decide_mode, template_options
 from lynx_core.semantic_memory import LocalEmbeddings
@@ -154,7 +154,10 @@ class ForegroundTurn:
 
     def report(self) -> TurnReport:
         return TurnReport(self.request.turn_id, self.decision, tuple(self.actions.results),
-                          self.template_status, self.clarification, self.actions.choice)
+                          self.template_status, self.clarification, self.actions.choice,
+                          evidence_verification=self.actions.evidence_verification,
+                          arithmetic_verification=self.actions.arithmetic_verification,
+                          indexed_records=self.actions.indexed_records)
 
     def run(self) -> TurnOutput:
         request = self.request
@@ -177,10 +180,17 @@ class ForegroundTurn:
                 answer = str(error)
             except ContextOverflow as error:
                 raise TurnFailure(FailureKind.CONTEXT, f"Context limit. {error}") from error
+            except Cancelled:
+                if self.actions.indexed_records:
+                    self.actions.discard(TurnFailure(FailureKind.CANCELLED, "Cancelled."))
+                raise
             except TimeoutError as error:
                 count = len(self.actions.results)
-                raise TurnFailure(FailureKind.TIMEOUT,
-                                  f"Time limit reached after {count} actions. No answer saved.") from error
+                failure = TurnFailure(FailureKind.TIMEOUT,
+                                      f"Time limit reached after {count} actions. No answer saved.")
+                if self.actions.indexed_records:
+                    self.actions.discard(failure)
+                raise failure from error
             except (ModelError, http.client.HTTPException, OSError, ValueError) as error:
                 raise TurnFailure(FailureKind.MODEL,
                                   "The local request failed. Check the model and retry.") from error

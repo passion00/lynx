@@ -391,6 +391,9 @@ class DetailsDialog(Panel):
         detail.setReadOnly(True)
         detail.setTabChangesFocus(True)
         lines = [f"Answer  ·  {report.answer_verification.title()}"]
+        if report.indexed_records:
+            lines.extend((f"Evidence  ·  {report.evidence_verification.title()}",
+                          f"Arithmetic  ·  {report.arithmetic_verification.title()}"))
         for step, result in enumerate(report.results, 1):
             state = (result.failure or result.verification).title()
             if result.success and result.verification == Verification.UNCHECKED:

@@ -1,15 +1,17 @@
-"""A bounded interpretation of labeled rows, shared by retrieval and verification."""
+"""The ranked selector's grammar for labeled rows and the original inventory guard."""
 
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from enum import StrEnum
 from fractions import Fraction
 
 from lynx_core.document_search import ACTIVITIES, WEEKDAYS, primary_terms, record_terms, terms
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fold
+from lynx_core.record_evidence import (
+    MAX_SECTIONS, RowRole, Section, SourceRecord, labels, too_much_evidence, without_metadata,
+)
 from lynx_core.record_forms import (
     CONFIRMED, DIMENSIONS, EXACT, LIMIT, NUMBER, OPERAND, OTHER_LENGTH, PAST_ACTION, ROUTES, UNIT,
     Actor, log_heading, plain_label, record_actor, supported_measurement,
@@ -77,18 +79,9 @@ _ACTUAL = re.compile(
 )
 
 
-class RowRole(StrEnum):
-    MEASUREMENT = "measurement"
-    SUMMARY = "summary"
-    AVERAGE = "average"
-    INTENTION = "intention"
-    UNCERTAIN = "uncertain"
-    EXCLUDED = "excluded"
-
-
 def row_role(row: str) -> RowRole:
     """Classify a whole indexed line. Only fully understood forms can supply values."""
-    text = fold_units(row.strip()).replace("−", "-").replace("_", " ")
+    text = fold_units(without_metadata(row).strip()).replace("−", "-").replace("_", " ")
     if UNCERTAIN.search(text):
         return RowRole.UNCERTAIN
     if _INTENTION.search(text):
@@ -157,9 +150,13 @@ class RecordSections:
     def __init__(self, actor: Actor = Actor.NEUTRAL) -> None:
         self._actor = actor
         self._unknown_author = False
-        self._levels: list[tuple[int, RowRole | None, str]] = []
+        self._levels: list[tuple[int, RowRole | None, str, Section | None]] = []
 
-    def heading(self, row: str) -> bool:
+    @property
+    def sections(self) -> tuple[Section, ...]:
+        return tuple(section for _, _, _, section in self._levels if section)
+
+    def heading(self, row: str, record: SourceRecord | None = None) -> bool:
         title = plain_label(fold(row)).strip("# :.-")
         if end := re.fullmatch(
             r"end(?: of)? (section|plans?|goals?|to[ -]do|estimates?)|"
@@ -188,7 +185,7 @@ class RecordSections:
             if level == 1 and role == RowRole.MEASUREMENT:
                 self._levels.clear()
             else:
-                for index, (depth, _, _) in enumerate(self._levels):
+                for index, (depth, _, _, _) in enumerate(self._levels):
                     if depth >= level:
                         del self._levels[index:]
                         break
@@ -199,14 +196,17 @@ class RecordSections:
             kind = "plan"
         elif re.search(r"\b(?:estimat|tahmin)\w*\b", title):
             kind = "estimate"
-        self._levels.append((level, role, kind))
+        if len(self._levels) >= MAX_SECTIONS:
+            raise too_much_evidence()
+        section = Section(record.span, level, role, record_actor(title), labels(record)) if record else None
+        self._levels.append((level, role, kind, section))
         return _title_only(row)
 
     def ambiguous(self, role: RowRole) -> bool:
         # Even a plain goal is ambiguous when filed under completed trips.
         return self._unknown_author or any(
             parent == RowRole.UNCERTAIN or role == RowRole.INTENTION and parent == RowRole.MEASUREMENT
-            for _, parent, _ in self._levels
+            for _, parent, _, _ in self._levels
         )
 
 
@@ -385,7 +385,7 @@ class RecordLabel:
     @classmethod
     def parse(cls, row: str) -> RecordLabel:
         """Separate a row identifier, a measurement with unit and adjacent labels on either side."""
-        text = fold_units(row.strip()).replace("−", "-")
+        text = fold_units(without_metadata(row).strip()).replace("−", "-")
         # Keep the number in a record identifier such as "Order 3: 7 kg".
         identifier = re.match(r"^[^\W\d_]+\s+\d+\s*[:|]", text)
         measured = OPERAND.search(text, identifier.end() if identifier else 0)
@@ -469,7 +469,7 @@ class RecordScope:
             return False
         if self.quantity == "distance":
             if fields & ACTIVITIES:
-                return _activity_record(fold(row))
+                return _activity_record(fold(without_metadata(row)))
             if fields & OTHER_LENGTH:
                 return False
             if activities(fields) and label.unit and label.unit.dimension == "length":
@@ -535,7 +535,7 @@ def possible_operand(scope: RecordScope, row: str) -> bool:
     An extra plausible value invalidates the calculation. In particular, neither an
     unknown length label nor the lack of an activity proves that a trip is out of scope.
     """
-    text = fold_units(row)
+    text = fold_units(without_metadata(row))
     if not (re.search(r"[\d:|=]", text) or UNCERTAIN.search(text) or _LENGTH_WORD.search(text)
             or scope.dimension in {"mass", "time"} and LIMIT.search(text)
             or scope.quantity == "distance" and _PAST_ACTIVITY.search(text)):
@@ -605,7 +605,7 @@ def supports_scope(scope: RecordScope, row: str) -> bool:
         return True
     if scope.quantity == "distance" and words & ACTIVITIES:
         return True
-    text = fold_units(row)
+    text = fold_units(without_metadata(row))
     value = OPERAND.search(text)
     if not value:
         return False

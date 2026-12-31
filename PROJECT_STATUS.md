@@ -1,6 +1,6 @@
 # Lynx project status
 
-**Version 0.4.4 · Context for indexed measurements · Release candidate**
+**Version 0.5.0 · Independent checks for indexed records · Release candidate**
 
 Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for the PySide6 desktop or `.venv/bin/python lynx.py` for the terminal. Both start with profile selection. Use the [pinned environment](requirements.txt). Before upgrading from 0.2.1 or 0.3.0, close old clients and read [migration, backup and restore](docs/MIGRATION.md). Choose adoption before creating the first profile to bring across existing data. Originals remain in place until verified, deliberate cleanup.
 
@@ -11,7 +11,7 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - The [Cold Signal desktop](docs/COLD_SIGNAL.md) keeps Settings, file selection, account controls, confirmations and source details in the same window. The restore control and F11 work from the picker onward. Escape navigates back. Within a profile, navigation preserves drafts, attachments, scroll position and active streams.
 - The [reasoning guide](docs/REASONING.md) covers Instant, Auto and Deep, the session override, reviewed calculations and a reproducible cited worksheet example. The default stays at 4,096 context tokens. The default model remains Qwen3 4B Q4_K_M.
 - The desktop and bilingual evaluator use one foreground implementation. A turn owns its cancellation token, settings snapshot, opaque operation results, checks and source references. Planning, extra work and local child processes have separate limits. A local calculation can finish without a model generation.
-- Labeled document calculations retain requested measures, activity, weekdays, ranges, units and operation order. Verification checks the original request against current evidence and recalculates the result. Actions shows inputs and operations separately from the validation of each source.
+- Indexed calculations build immutable observations and corrections from original passage text. A separate auditor checks the proposal against all authorized lines in scope before the calculator runs and again during final verification. Actions separates the source revision, evidence, arithmetic and answer checks.
 - Sources starts with no active collection. TXT, Markdown, PDF and DOCX indexes share the profile database. Explicitly selected roots, permission checks, descriptor reads and revision validation constrain search and citation opening. A completed answer may quote the source in searchable history. External originals stay on their original storage.
 - The legacy file router cannot initiate writes. Only the explicit playground command can create a new file. Document data and planner steps have no authority to run commands or contact Wikipedia.
 - After unlock, Home and Chat share a scheduler and conversation. Model startup is asynchronous. The desktop reuses empty chats and loads history on first access.
@@ -24,7 +24,23 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
 - File tools use per-profile permission checks and metadata-only audits. New notes are create-only in the profile's virtual playground. Model weights and voice assets can be shared read-only. Piper playback uses anonymous memory.
 
+## 0.5.0 validation status
+
+**Independent validation is pending. Hold personal upgrades.** In 0.4.4 the selector and inventory guard shared the same interpretation of each row. They could both miss a cancellation containing a time or misread a reason in parentheses. Correct arithmetic on the resulting operands could still produce an incorrect verified answer.
+
+In this candidate, `record_evidence` carries source locations, normalized labels, quantities, ownership, sections and the reasons for selection or exclusion. `indexed_evidence` checks the authorized inventory against original passage boundaries. `evidence_audit` independently challenges the proposed occurrences, including unranked lines and changes without measurements. `operand_audit` checks the calculator request and expected value in the recorded units. The final check also compares the worker result and its displayed form with the calculation in standard units. A veto withholds the total and its inputs. A stale source invalidates its handles.
+
+For example, `- Cancelled (rain).` after a Tuesday walk of 10 km leaves Monday's 4 km. If there are several plausible targets or no actual measurement remains, Lynx asks which records to use. The grammar is bounded and cannot resolve arbitrary free text or infer a correction across documents. See the [English and Turkish examples](docs/REASONING.md#calculate-from-labeled-records).
+
+The changes use the existing permission checks and profile-bound indexes. No new storage, migration, reindex, dependency, server revision, model setting or network service is required. Profile protection, password handling, telemetry opt-out and audio routing are unchanged.
+
+The 567 existing tests are unchanged. The 30 new `test_050_` methods include a deterministic matrix of 3,680 bilingual diaries, injected faults, real foreground turns with FTS5 and scan search, ordinary and protected storage, a reopened protected index with simulated older tokens, and the desktop's saved replies, speech routing and Actions panel.
+
+The isolated driver ran the previous candidate's 28 new regressions at 100% and 150%. Both runs reported the same failure. The auditor blocked a bad total under a nested estimates heading, but the test expected one citation for a file with two matching passages. The revised regression checks both line ranges, distinct passage identities and the shared revision. Additional checks cover clock placement, detached qualifiers and a conflicting message from the arithmetic worker. Only static checks have been performed on this revision. Both complete offscreen suites, independent acceptance cases and checks against historical indexes remain pending. No live model, audio playback, personal upgrade or deployment is claimed.
+
 ## 0.4.4 validation status
+
+The following notes describe the earlier candidate and its validation plan. The later review found the shared interpretation issue described above.
 
 **Independent validation is pending. Hold personal upgrades.** The 31 December review of 0.4.3 at `7487673` reported 136 successful qualifier checks, then demonstrated incorrect verified totals for cancelled walks and other people's activities. It also identified three older gaps involving limits, nested planning labels and route lengths. The protected desktop saved an incorrect 14 km reply and showed **Answer · Verified**.
 

@@ -19,6 +19,10 @@ from lynx_core.document_search import (
 from lynx_core.math_parser import literal
 from lynx_core.measurement_context import SourceRecord, contextual_records, inventory_records
 from lynx_core.memory_text import fact_key, fold, tokenize
+from lynx_core.record_evidence import (
+    Evidence, Observation, Reason, RecordQuestion, quantities, without_metadata,
+)
+from lynx_core.record_forms import Actor
 from lynx_core.record_selection import (
     DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RowRole, activities, expand_range,
     record_scope, row_role, separate_step,
@@ -285,7 +289,7 @@ def selection(query: str, task: str) -> RecordScope | None:
 def _matching_lines(
     query: str, task: str, passages: list[Passage], named: set[str],
     surroundings: Iterable[SourceRecord] | None,
-) -> list[SourceRecord]:
+) -> tuple[list[SourceRecord], tuple[Evidence, ...]]:
     scope = selection(query, task)
     keywords = record_keywords(query)
     labels = record_targets(query, task)
@@ -316,13 +320,19 @@ def _matching_lines(
     # A status need not have ranked. Only original, cited occurrences can
     # supply values, and their arithmetic order is independent of the scan.
     ordered = ranked if surroundings is None else surroundings
-    roles = dict(contextual_records(ordered, scope, matches, row_role))
-    for record in ranked:
-        role = roles.get(record)
-        if role is None or role == RowRole.EXCLUDED:
+    journal = []
+    candidates = {}
+    for record, role in contextual_records(ordered, scope, matches, row_role):
+        if record.evidence is not None:
+            journal.append(record.evidence)
+        if role not in (RowRole.CONTEXT, RowRole.EXCLUDED):
+            candidates[record] = record, role
+    for hit in ranked:
+        if hit not in candidates:
             continue
+        record, role = candidates[hit]
         row = record.text
-        line = fold_units(row).replace("−", "-")
+        line = fold_units(without_metadata(row)).replace("−", "-").strip()
         # A named row such as "Panel B" cannot answer a request for "Panel A".
         heading = _NAMED_ROW.match(line.strip())
         if heading:
@@ -333,9 +343,7 @@ def _matching_lines(
                     continue
                 matched.append((heading[1], heading[2]))
         if not _NUMBER.search(_ROW_NUMBER.sub("", line.strip())):
-            if re.search(r"[:|=]|\b(?:pending|missing|unavailable|eksik|yok)\b", line) or days or labels:
-                raise _question("Which record supplies the missing measurement?")
-            continue
+            raise _question("Which record supplies the missing measurement?")
         if _INSTRUCTION.search(line):
             raise _question("Which record gives the measurement separately from the instructions?")
         if role == RowRole.SUMMARY:
@@ -343,6 +351,13 @@ def _matching_lines(
         if role == RowRole.INTENTION:
             raise _question("Should I use only completed measurements and leave out plans and targets?")
         if role == RowRole.UNCERTAIN:
+            if isinstance(item := record.evidence, Observation):
+                if item.reason == Reason.AUTHOR:
+                    raise _question("Whose measurements should I include in this calculation?")
+                if item.reason == Reason.ROUTE:
+                    raise _question("Which routes were completed, and what distance was covered?")
+                if item.reason in (Reason.SECTION, Reason.CONFLICT, Reason.AMBIGUOUS_TARGET):
+                    raise _question("Which labeled measurements are exact and completed?")
             raise _question("What exact value was actually measured for each record?")
         if role == RowRole.AVERAGE:
             if task != "mean":
@@ -394,13 +409,14 @@ def _matching_lines(
         found = [day for row in lines for day in terms(row) & days]
         if (set(found) != days or len(found) != len(lines)
                 or task != "sum" and not (scope and scope.group_by) and len(lines) != len(days)
-                or any(len(_NUMBER.findall(_ROW_NUMBER.sub("", row))) != 1 for row in lines)):
+                or any(len(_NUMBER.findall(_ROW_NUMBER.sub("", without_metadata(row).strip()))) != 1
+                       for row in lines)):
             if scope and scope.quantity:
                 raise scope.missing()
             raise _question("Which passage gives one value for each requested day?")
         if scope:
             records.sort(key=lambda item: next(i for i, day in enumerate(scope.days) if day in terms(item.text)))
-    return records
+    return records, tuple(journal)
 
 
 def _subtraction(prompt: str, lines: list[SourceRecord]) -> list[SourceRecord]:
@@ -458,24 +474,29 @@ def _unit(name: str) -> Unit | None:
 
 
 def _measurements(
-    lines: list[str], task: str, *, implicit_product: bool,
+    records: list[SourceRecord], task: str, *, implicit_product: bool,
 ) -> tuple[list[str], Unit | None]:
-    """Aggregate only compatible, fully labeled quantities or plain numbers."""
+    """Project the proposed quantities, preserving the literal spelling and unit."""
     values = []
     units = set()
     labels = set()
-    for row in lines:
-        # A numeric row identifier is not one of the measurements.
-        row = _ROW_NUMBER.sub("", fold_units(row.strip()).replace("−", "-"))
-        if task == "difference" and len(_NUMBER.findall(row)) != 1:
+    for record in records:
+        observation = record.evidence
+        amounts = observation.quantities if isinstance(observation, Observation) else quantities(record)
+        text = without_metadata(record.text)
+        if task == "difference" and len(amounts) != 1:
             raise _question("Which two labeled values should I subtract?")
-        for match in _NUMBER.finditer(row):
-            values.append(match[0])
-            tail = row[match.end():].lstrip()
+        for amount in amounts:
+            if amount.value is None:
+                raise _question("Which shorter exact measurement should I use?")
+            values.append(amount.number)
+            tail = fold_units(text[amount.span.start + len(amount.number):]).lstrip()
             suffix = re.match(r"(?:°\s*)?([a-zA-Z]+)", tail)
             unit = _unit(suffix[1]) if suffix else None
+            if unit != amount.unit:
+                raise _question("Which unit belongs to this measurement?")
             if unit and unit.dimension == "temperature":
-                unit.to_standard(literal(match[0].replace(",", ".")))
+                unit.to_standard(amount.value)
             if (tail.startswith(("/", "%", "⁄")) or unit and re.match(
                 r"\s*(?:[0-9/^*·×⁄−]|per\b|squared\b|cubed\b)", tail[suffix.end():],
             )):
@@ -486,7 +507,7 @@ def _measurements(
     if len(units) > 1 or task != "product" and len(labels) > 1:
         raise _question("Which values should I use in the same unit?")
     if (implicit_product and len(labels) < 2
-            and not any(re.search(r"\b(?:per|each|her)\b", row) for row in lines)):
+            and not any(re.search(r"\b(?:per|each|her)\b", record.text) for record in records)):
         raise _question("Which record gives the count and which gives the quantity per item?")
     return values, next(iter(units), None)
 
@@ -541,6 +562,21 @@ def measurement_query(prompt: str, task: str) -> tuple[str, Unit | None, Unit | 
     if len(targets) > 1:
         raise _question("Which single target unit should I use?")
     return text, source, next(iter(targets), None)
+
+
+def record_question(prompt: str, task: str, named: set[str]) -> RecordQuestion:
+    """Parse the original request separately from the proposed calculation."""
+    query, source, target = measurement_query(prompt, task)
+    fields = record_query(query, named)
+    labels = record_targets(fields, task)
+    scope = record_scope(fields, labels) if task in {"sum", "mean", "difference", "convert"} else None
+    _, follow = separate_step(prompt)
+    return RecordQuestion(
+        task, fields, scope.days if scope else (), labels, scope.qualifiers if scope else frozenset(),
+        scope.quantity if scope else "", scope.actor if scope else Actor.NEUTRAL,
+        bool(scope and scope.actual_only), bool(scope and scope.group_by == "day"), source, target,
+        (follow.operator, follow.amount, follow.unit) if follow else None,
+    )
 
 
 def _aggregate(task: str, expression: str, source: Unit | None, target: Unit | None) -> MathRequest:
@@ -602,6 +638,7 @@ class EvidenceCalculation:
     day_totals: tuple[str, ...] = field(default=(), repr=False)
     observation_mean: bool = False
     records: tuple[SourceRecord, ...] = field(default=(), repr=False)
+    journal: tuple[Evidence, ...] = field(default=(), repr=False)
 
     def confirms(self, result: MathResult) -> bool:
         """Bind the text shown to the user to the checked value, expression and unit."""
@@ -645,15 +682,15 @@ def passage_calculation(
     query, expected, target = measurement_query(prompt, task)
     named, _ = named_files(query, {p.citation.filename for p in passages if p.citation.filename})
     fields = record_query(query, named)
-    records = _matching_lines(fields, task, passages, named, surroundings)
+    records, journal = _matching_lines(fields, task, passages, named, surroundings)
     if task == "difference":
         records = _subtraction(fields, records)
     lines = [record.text for record in records]
     if task == "area":
         math, area = _area([fold_units(row) for row in lines], expected, target)
-        return EvidenceCalculation(math, tuple(lines), (task,), area, records=tuple(records))
+        return EvidenceCalculation(math, tuple(lines), (task,), area, records=tuple(records), journal=journal)
     implicit_product = task == "product" and not re.search(rf"\b(?:{_PRODUCT})\b", fields)
-    values, unit = _measurements(lines, task, implicit_product=implicit_product)
+    values, unit = _measurements(records, task, implicit_product=implicit_product)
     if expected and unit != expected:
         raise _question("Which source unit should I use? The records and requested unit differ.")
     scope = selection(fields, task)
@@ -667,7 +704,8 @@ def passage_calculation(
         math = MathRequest(MathKind.CONVERT, f"{values[0]} {unit.symbol} {target.symbol}")
         standard = unit.to_standard(literal(values[0].replace(",", ".")))
         return EvidenceCalculation(math, tuple(lines), (f"convert {unit.symbol} → {target.symbol}",),
-                                   (standard - target.offset) / target.factor, records=tuple(records))
+                                   (standard - target.offset) / target.factor, records=tuple(records),
+                                   journal=journal)
     if not 1 <= len(values) <= 16 or task in ("difference", "product") and len(values) != 2:
         raise _question("Which values in the selected passages should I combine?")
     if task == "product" and unit:
@@ -675,12 +713,18 @@ def passage_calculation(
     day_keys = day_totals = ()
     # A mean of undated summary values may be shown as arithmetic on the
     # supplied observations. It cannot certify the underlying measurements.
-    observation_mean = task == "mean" and any(row_role(row) == RowRole.AVERAGE for row in lines)
+    observation_mean = task == "mean" and any(
+        isinstance(record.evidence, Observation) and record.evidence.role == RowRole.AVERAGE
+        for record in records
+    )
     if task == "mean" and scope and scope.group_by == "day":
         if len(lines) != len(values):
             raise _question("Which single measurement belongs to each day and activity?")
         labels = [RecordLabel.parse(row).fields for row in lines]
-        day_keys = tuple(next(iter(fields & WEEKDAYS), "") for fields in labels)
+        day_keys = tuple(
+            next(iter(record.evidence.days), "") if isinstance(record.evidence, Observation) else ""
+            for record in records
+        )
         if (observation_mean and not any(day_keys)
                 and all(scope.quantity in fields and not activities(fields) for fields in labels)):
             day_keys = ()
@@ -741,7 +785,7 @@ def passage_calculation(
         else:
             value /= amount
     return EvidenceCalculation(math, tuple(lines), tuple(operations), value, day_keys,
-                               day_totals, observation_mean, tuple(records))
+                               day_totals, observation_mean, tuple(records), journal)
 
 
 def memory_conflict(memory: str, passages: list[Passage]) -> str:

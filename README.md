@@ -1,4 +1,4 @@
-# Lynx 0.4.4 · Local profiles
+# Lynx 0.5.0 · Local profiles
 
 Lynx is a local-first English and Turkish assistant for Linux. The Cold Signal desktop streams answers from llama.cpp, remembers facts across conversations and can speak completed replies through Piper. Ordinary chat runs offline on a CPU. No paid API, online account, embedding model or dedicated GPU is required.
 
@@ -6,7 +6,7 @@ Choose a local profile at every launch. Each has its own chats, memory, document
 
 ![Fullscreen profile picker with three synthetic names and a padlock next to İpek](docs/images/profiles.png)
 
-In Chat, choose **Instant**, **Auto** or **Deep**. Ask a question about a selected document or calculate from labeled records. **Actions** shows the source checks separately from the answer check, along with the selected rows and operations. [Try a worksheet](docs/REASONING.md#try-a-worksheet) or [compare walking and driving totals](docs/REASONING.md#calculate-from-labeled-records).
+In Chat, choose **Instant**, **Auto** or **Deep**. Ask a question about a selected document or calculate from labeled records. For an indexed total, **Actions** shows the source revision, evidence, arithmetic and overall answer checks, along with the selected rows and operations. [Try a worksheet](docs/REASONING.md#try-a-worksheet) or [compare walking and driving totals](docs/REASONING.md#calculate-from-labeled-records).
 
 ## Run an existing installation
 
@@ -22,11 +22,11 @@ The launcher resolves its own directory. Use `./run_lynx_gui.sh --version` to ch
 
 **Already on 0.4.0 or 0.4.1**  Keep the existing vault, password, local assets, compatible server and dependency pins. Check that your profile and each backup have the protection you intended. Earlier migration manifests cannot authorize deletion. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-and-041-profiles). An update cannot restore missing content or protect earlier unprotected archives.
 
-**0.4.4 release candidate**  Independent validation is pending. Hold personal upgrades. The calculation changes use the original text in existing 0.4.2 and 0.4.3 indexes. They need no migration, reindex, new dependency, model or settings change. Refresh Sources after editing a file.
+**0.5.0 release candidate**  Independent validation is pending. Hold personal upgrades. Calculations use the original passages in existing indexes, including protected profiles. The update requires no migration, reindex, new dependency, model or settings change. Refresh Sources after editing a file.
 
-Ask “In my notes, how much distance did I walk in total?” With `Monday walking distance: 4 km` and `Tuesday walking distance: 10 km`, **Actions** shows both records and a verified 14 km. Add `Tuesday’s walk was cancelled.` or a following `- Status: cancelled` and only Monday's 4 km supports the total. For “Notlarımda yürüdüğüm toplam mesafe nedir?”, `yürüdüm` describes my walk and `yürüdü` describes someone else's.
+Ask “In my notes, how much distance did I walk in total?” With `Monday walking distance: 4 km` and `Tuesday walking distance: 10 km`, both records support 14 km. Add `- Cancelled (rain).` or `- Cancelled at 8:00.` on the next line and only Monday's 4 km remains. A cancelled meeting leaves both walks intact. For “Notlarımda yürüdüğüm toplam mesafe nedir?”, try `Pazartesi 4 km yürüdüm.`, `Salı 10 km yürüdüm.` and `- Saat 8'de iptal edildi.` on separate lines.
 
-Keep one labeled value per line. Give the actual distance for a walking route, the measured duration for a time limit and the recorded weight for a maximum. Estimates, unfinished goals, conflicting notes and ambiguous section headings can require clarification. In these cases a source read can be verified while the reply asks for evidence and **Actions** shows no calculator inputs. See the [bilingual examples and limits](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md#044-validation-status).
+Lynx keeps a temporary record of measurements and corrections in document order. A separate check reads the full requested index scope before calculation and again before accepting the answer. Keep one labeled measurement per line. Estimates, limits, unfinished goals, unclear ownership, routes without a completed trip and conflicting changes can require clarification. A source read can still be verified while **Actions** shows no calculator inputs and the reply asks for evidence. See the [bilingual examples and limits](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md#050-validation-status).
 
 ## New installation
 
