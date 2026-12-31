@@ -18,8 +18,8 @@ from lynx_core.document_search import (
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fact_key, fold, tokenize
 from lynx_core.record_selection import (
-    DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RowRole, activities, ambiguous_heading, expand_range,
-    measurement_fields, record_scope, row_role, separate_step,
+    DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RecordSections, RowRole, activities, expand_range,
+    record_scope, row_role, separate_step,
 )
 from lynx_core.turn_types import FailureKind, TurnFailure
 from lynx_core.units import AREA_UNITS, UNITS, Unit, fold_units
@@ -280,22 +280,37 @@ def selection(query: str, task: str) -> RecordScope | None:
     return scope
 
 
-def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[str]:
+@dataclass(frozen=True)
+class SourceRecord:
+    """One occurrence in an indexed passage, counted in nonempty source lines."""
+
+    source: tuple[str, str, int]
+    position: int
+    text: str = field(repr=False)
+
+
+def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[SourceRecord]:
     scope = selection(query, task)
     keywords = record_keywords(query)
     labels = record_targets(query, task)
     days = set(scope.days) if scope else keywords & WEEKDAYS
     contributed = set()
-    lines = []
+    records = []
     requested: set[tuple[str, str]] = set()
     matched: list[tuple[str, str]] = []
     found_labels: list[str] = []
     dated: dict[str, list[set[str]]] = {}
     has_average = False
     for passage in passages:
-        for row in passage.text.splitlines():
-            if ambiguous_heading(row):
-                raise _question("Which individual measurements are confirmed? Label each value on its own line.")
+        citation = passage.citation
+        source = (citation.collection_id, citation.revision, citation.passage_id)
+        # Ranking is not document order. Only carry headings within this
+        # excerpt here. The inventory follows them across passage boundaries.
+        sections = RecordSections()
+        rows = (line.strip() for line in passage.text.splitlines() if line.strip())
+        for position, row in enumerate(rows, 1):
+            if sections.heading(row):
+                continue
             line = fold_units(row).replace("−", "-")
             if scope:
                 if not scope.matches(row):
@@ -318,12 +333,14 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
             if _INSTRUCTION.search(line):
                 raise _question("Which record gives the measurement separately from the instructions?")
             role = row_role(row)
+            if sections.ambiguous(role):
+                raise _question("Which labeled measurements are exact and completed?")
             if role == RowRole.SUMMARY:
                 raise _question("Which individual measurements should I use without counting a summary twice?")
             if role == RowRole.INTENTION:
                 raise _question("Should I use only completed measurements and leave out plans and targets?")
             if role == RowRole.UNCERTAIN:
-                raise _question("Which current, confirmed measurements should I use?")
+                raise _question("What exact value was actually measured for each record?")
             if role == RowRole.AVERAGE:
                 if task != "mean":
                     raise _question("Which individual measurements should I use instead of averages?")
@@ -339,13 +356,6 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 if (re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", label.text)
                         or len(activities(key)) > 1):
                     raise _question("Which separate measurement belongs to each requested label?")
-                modifiers = {"morning", "evening", "afternoon", "night", "sabah", "aksam", "gece",
-                             "uphill", "downhill", "distance"}
-                if scope.quantity == "distance" and label.suffix and (
-                    re.search(r"[.;!?]", label.suffix)
-                    or measurement_fields(label.suffix) - activities(key) - WEEKDAYS - modifiers - scope.qualifiers
-                ):
-                    raise _question("Which activity belongs to the measurement? Keep comments on a separate line.")
                 if row_days := key & WEEKDAYS:
                     # "Monday" and "Monday distance" can describe the very
                     # same measurement. Walking and driving are distinct.
@@ -359,8 +369,9 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 # two dimensions and only its heading identifies the record.
                 words = label.words if scope else record_terms(line)
                 found_labels.extend(words & labels)
-            lines.append(row.strip())
-            contributed.add(passage.citation.filename)
+            records.append(SourceRecord(source, position, row))
+            contributed.add(citation.filename)
+    lines = [record.text for record in records]
     if scope and scope.quantity == "distance" and task in ("sum", "mean"):
         fields = [RecordLabel.parse(row).fields for row in lines]
         if {"distance"} in fields and any(activities(key) or key & WEEKDAYS for key in fields):
@@ -385,11 +396,11 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 raise scope.missing()
             raise _question("Which passage gives one value for each requested day?")
         if scope:
-            lines.sort(key=lambda row: next(i for i, day in enumerate(scope.days) if day in terms(row)))
-    return lines
+            records.sort(key=lambda item: next(i for i, day in enumerate(scope.days) if day in terms(item.text)))
+    return records
 
 
-def _subtraction(prompt: str, lines: list[str]) -> list[str]:
+def _subtraction(prompt: str, lines: list[SourceRecord]) -> list[SourceRecord]:
     """Bind the minuend and subtrahend to distinct row labels, never to rank."""
     unclear = _question("Which value should I subtract from which other value?")
     if len(lines) != 2:
@@ -400,8 +411,8 @@ def _subtraction(prompt: str, lines: list[str]) -> list[str]:
         return terms(phrase) | set(re.findall(r"\b[a-z]\b", phrase))
 
     labels = []
-    for row in lines:
-        labels.append(words(RecordLabel.parse(row).text))
+    for record in lines:
+        labels.append(words(RecordLabel.parse(record.text).text))
     unique = [labels[i] - labels[1 - i] for i in range(2)]
 
     def position(phrase: str) -> int:
@@ -587,6 +598,7 @@ class EvidenceCalculation:
     day_keys: tuple[str, ...] = field(default=(), repr=False)
     day_totals: tuple[str, ...] = field(default=(), repr=False)
     observation_mean: bool = False
+    records: tuple[SourceRecord, ...] = field(default=(), repr=False)
 
     def confirms(self, result: MathResult) -> bool:
         """Bind the text shown to the user to the checked value, expression and unit."""
@@ -627,12 +639,13 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
     query, expected, target = measurement_query(prompt, task)
     named, _ = named_files(query, {p.citation.filename for p in passages if p.citation.filename})
     fields = record_query(query, named)
-    lines = _matching_lines(fields, task, passages, named)
+    records = _matching_lines(fields, task, passages, named)
+    if task == "difference":
+        records = _subtraction(fields, records)
+    lines = [record.text for record in records]
     if task == "area":
         math, area = _area([fold_units(row) for row in lines], expected, target)
-        return EvidenceCalculation(math, tuple(lines), (task,), area)
-    if task == "difference":
-        lines = _subtraction(fields, lines)
+        return EvidenceCalculation(math, tuple(lines), (task,), area, records=tuple(records))
     implicit_product = task == "product" and not re.search(rf"\b(?:{_PRODUCT})\b", fields)
     values, unit = _measurements(lines, task, implicit_product=implicit_product)
     if expected and unit != expected:
@@ -648,7 +661,7 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
         math = MathRequest(MathKind.CONVERT, f"{values[0]} {unit.symbol} {target.symbol}")
         standard = unit.to_standard(literal(values[0].replace(",", ".")))
         return EvidenceCalculation(math, tuple(lines), (f"convert {unit.symbol} → {target.symbol}",),
-                                   (standard - target.offset) / target.factor)
+                                   (standard - target.offset) / target.factor, records=tuple(records))
     if not 1 <= len(values) <= 16 or task in ("difference", "product") and len(values) != 2:
         raise _question("Which values in the selected passages should I combine?")
     if task == "product" and unit:
@@ -722,7 +735,7 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
         else:
             value /= amount
     return EvidenceCalculation(math, tuple(lines), tuple(operations), value, day_keys,
-                               day_totals, observation_mean)
+                               day_totals, observation_mean, tuple(records))
 
 
 def memory_conflict(memory: str, passages: list[Passage]) -> str:

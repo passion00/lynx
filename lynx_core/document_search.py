@@ -31,11 +31,12 @@ cevap sonuc kontrol et acikla cozumumu coz icin yapilacak kullan
 txt md pdf docx
 """.split())
 _ACTIVITY_ALIASES = {
-    "walking": "yuruyus yuruyusu yuruyusum yurume yuruyerek yaya yurudugum yurudum walked walk walks",
-    "driving": "surus surusu araba arabayla aracla surdugum surdum drove driven drive drives",
-    "running": "kosu kosusu kostugum kostum kosarak ran run runs",
+    "walking": ("yuruyus yuruyusu yuruyusum yuruyusumuz yurume yuruyerek yaya yurudugum yurudugumuz "
+                "yurudum yuruduk yurudu yurunen walked walk walks"),
+    "driving": "surus surusu araba arabayla aracla surdugum surdum surduk surdu drove driven drive drives",
+    "running": "kosu kosusu kostugum kostum kostuk kostu kosarak ran run runs",
     "cycling": "bisiklet bisikletle cycled cycle biking biked bike",
-    "swimming": "yuzme yuzdugum yuzdum yuzerek swim swam swum swims",
+    "swimming": "yuzme yuzdugum yuzdum yuzduk yuzdu yuzerek swim swam swum swims",
     "hiking": "trekking hike hiked",
     "skiing": "kayak ski skied",
     "rowing": "kurek rowed",
@@ -102,8 +103,13 @@ def exercise_number(text: str) -> str:
     return (found[1] or found[2]) if found else ""
 
 
+def record_word(word: str) -> str:
+    """Canonicalize one folded word without discarding any grammatical words."""
+    return _VOCABULARY.get(word, word)
+
+
 def primary_terms(text: str) -> set[str]:
-    return {_VOCABULARY.get(word, word) for word in tokenize(text) if word not in _IGNORED}
+    return {record_word(word) for word in tokenize(text) if word not in _IGNORED}
 
 
 def terms(text: str) -> set[str]:
@@ -111,7 +117,7 @@ def terms(text: str) -> set[str]:
     for token in tokenize(text):
         if token in _IGNORED or len(token) > 64:
             continue
-        words.add(_VOCABULARY.get(token, token))
+        words.add(record_word(token))
         # Retain the original term alongside a conservative common suffix stem.
         if len(token) >= 6:
             stem = re.sub(r"(?:lari|leri|nin|nun|nda|nde|daki|deki|ini|unu|si|yi|ni|nu)$", "", token)
@@ -170,6 +176,33 @@ def named_files(query: str, names: set[str]) -> tuple[set[str], bool]:
     selected = {name for start, end, name in matches if start == starts[end]}
     complete = all(match.end() in starts for match in re.finditer(r"\.(?:txt|md|docx|pdf)\b", question))
     return selected, complete
+
+
+def complete_record_line(
+    connection: sqlite3.Connection, revision: str, passage_id: int, line: int,
+) -> bool:
+    """A long line can be split inside its label or just after a quantity.
+
+    Extraction keeps the same source location on the adjacent chunks. A
+    newline at the join still separates complete records (e.g. on a PDF page).
+    """
+    parts = connection.execute(
+        """SELECT a.text, p.text, b.text FROM passages p
+           LEFT JOIN passages a ON a.revision=p.revision AND a.position=p.position-1
+                                AND a.location=p.location
+           LEFT JOIN passages b ON b.revision=p.revision AND b.position=p.position+1
+                                AND b.location=p.location
+           WHERE p.revision=? AND p.id=?""",
+        (revision, passage_id),
+    ).fetchone()
+    if not parts:
+        return False
+    before, text, after = parts
+    if line == 1 and before and not (before.endswith("\n") or text.startswith("\n")):
+        return False
+    if after and not (text.endswith("\n") or after.startswith("\n")):
+        return line < sum(bool(row.strip()) for row in text.splitlines())
+    return True
 
 
 def ranked_rows(

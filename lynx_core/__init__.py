@@ -8,4 +8,4 @@ import os
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 
 __project_name__ = "Lynx"
-__version__ = "0.4.2"
+__version__ = "0.4.3"

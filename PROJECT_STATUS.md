@@ -1,6 +1,6 @@
 # Lynx project status
 
-**Version 0.4.2 · Corrective release candidate** · 2026-12-31
+**Version 0.4.3 · Indexed measurement correctness · Release candidate**
 
 Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for the PySide6 desktop or `.venv/bin/python lynx.py` for the terminal. Both start with profile selection. Use the [pinned environment](requirements.txt). Before upgrading from 0.2.1 or 0.3.0, close old clients and read [migration, backup and restore](docs/MIGRATION.md). Choose adoption before creating the first profile to bring across existing data. Originals remain in place until verified, deliberate cleanup.
 
@@ -24,7 +24,21 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
 - File tools use per-profile permission checks and metadata-only audits. New notes are create-only in the profile's virtual playground. Model weights and voice assets can be shared read-only. Piper playback uses anonymous memory.
 
+## 0.4.3 validation status
+
+**Independent validation is pending. Hold personal upgrades.** The review of 0.4.2 at `6bddc22` reproduced a verified 14 km from a recorded 4 km and a Tuesday entry of “under 10 km”. The desktop also accepted “neredeyse 10 km”. Both answers treated uncertain quantities as exact.
+
+This candidate checks the complete wording of English and Turkish records and carries heading context across indexed passages. The independent scan checks each selected occurrence against its original document revision, passage and line before the calculator runs. Exact 4 km and 10 km walks support 14 km. A goal marked done without an actual distance requires clarification. The supported forms are deliberately limited. See the [reasoning guide](docs/REASONING.md#calculate-from-labeled-records).
+
+The change is local to indexed calculations. It requires no profile migration or manual deployment step and changes no privacy, network, telemetry, model or speech settings. Existing source permissions and revision checks still apply.
+
+The new `test_043_` regressions cover synthetic foreground turns, SQLCipher and ordinary databases, FTS5 and fallback search, selector errors, stale sources and the protected desktop's saved answer and Actions panel.
+
+The first 0.4.3 candidate failed both full suites at 100% and 150% scale. A Qt callback raised `ProgrammingError` during profile creation in the first new desktop case, before the question was sent. The revised fixture processes pending widget deletions before opening its window. It retains the callback and cleanup assertions. The driver still needs to validate this revision at both scales and run the independent qualifier and desktop checks. No live-model evaluation is claimed.
+
 ## 0.4.2 validation status
+
+The following notes describe the earlier 0.4.2 candidate and its validation plan.
 
 **Independent validation of the revised candidate is pending. Hold personal upgrades.** This worktree revises `d572ecc`. It makes no change to an installed profile, legacy originals, dependencies or model settings. Preserve a separate consistent pre-upgrade backup on protected storage. Check the [migration and restore procedure](docs/MIGRATION.md) before making any cleanup decision.
 

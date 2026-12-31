@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3 · Indexed measurement correctness · Release candidate
+
+- Require a complete, supported measurement before using an indexed value. With `Monday walking distance: 4 km`, an exact Tuesday walk of 10 km gives 14 km. “Under 10 km”, “almost 10 km” and “neredeyse 10 km” require clarification.
+- Check wording before and after the value and follow section headings across passages. A completed-activity question can exclude a clear target. A target marked done still needs an actual measurement. Unrecognized qualifiers and partial lines can also require clarification.
+- Match original records, positions and day groups against the unranked index before calculation. Recheck the sources and result before reporting **Answer · Verified**. A checked read can accompany a clarification without selected operands or a numerical answer.
+- Keep the existing offline runtime, settings, dependencies and storage formats. This update requires no migration or manual deployment step. See the [record examples](docs/REASONING.md#calculate-from-labeled-records) and [pending validation](PROJECT_STATUS.md#043-validation-status).
+
 ## 0.4.2 · Corrective release candidate · 2026-12-31
 
 - Separate the current project, a manually identified old project and suggested playgrounds. Require a choice for even one suggestion and offer inline exclusion. Keep cleanup disabled for suggestions, partial imports, unresolved private indexes and both earlier manifest formats. Recheck each adopted file, live data, protected archive and independent SQLite image before any confirmed removal.

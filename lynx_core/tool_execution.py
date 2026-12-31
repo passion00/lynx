@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -12,14 +11,18 @@ from lynx_core.calculation import (
 )
 from lynx_core.document_access import unavailable
 from lynx_core.document_search import (
-    MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, record_keywords, record_query, terms,
+    MAX_HITS, WEEKDAYS, Passage, complete_record_line, exercise_number, named_files, record_keywords,
+    record_query, terms,
 )
 from lynx_core.document_store import DocumentStore
 from lynx_core.evidence import (
-    EvidenceCalculation, measurement_query, passage_calculation, record_targets, requested_task, selection,
+    EvidenceCalculation, SourceRecord, measurement_query, passage_calculation, record_targets,
+    requested_task, selection,
 )
 from lynx_core.memory_text import fold
-from lynx_core.record_selection import DAILY, RowRole, activities, ambiguous_heading, possible_operand, row_role
+from lynx_core.record_selection import (
+    DAILY, RecordSections, RowRole, activities, possible_operand, row_role, unresolved_annotation,
+)
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
@@ -174,7 +177,10 @@ class Actions:
         rectangle = next(iter(record_targets(fields, task)), "") if task == "area" else ""
         subject = re.compile(r"\b" + re.escape(rectangle) + r"\b") if rectangle else None
         keywords = record_keywords(fields)
-        remaining = Counter(bound.inputs)
+        remaining = set(bound.records)
+        if (len(remaining) != len(bound.inputs)
+                or tuple(record.text for record in bound.records) != bound.inputs):
+            return False
         citations = {(p.citation.collection_id, p.citation.revision, p.citation.passage_id)
                      for p in self.passages}
         used = set()
@@ -185,21 +191,29 @@ class Actions:
                 or bound.day_keys and len(bound.day_keys) != len(bound.inputs)
                 or bound.day_keys and bound.observation_mean):
             return False
-        groups = Counter(zip(bound.inputs, bound.day_keys))
-        uncertain_section = None
-        section_level = 0
-        for collection, revision, position, row in self.store.record_inventory(
+        groups = dict(zip(bound.records, bound.day_keys))
+        previous = None
+        previous_role = None
+        sections = RecordSections()
+        line = 0
+        for collection, revision, passage_id, row in self.store.record_inventory(
             self._collections, named, self.request.cancel,
         ):
-            source = (collection, revision, position)
+            source = (collection, revision, passage_id)
             # A heading may have been split off by the passage size limit.
             # Follow document order even through passages that did not rank.
-            level = len(row) - len(row.lstrip("#"))
-            if uncertain_section != (collection, revision) or 0 < level <= section_level:
-                uncertain_section = None
-            if not uncertain_section and ambiguous_heading(row):
-                uncertain_section = (collection, revision)
-                section_level = level or 1
+            if source != previous:
+                if previous and source[:2] != previous[:2]:
+                    sections = RecordSections()
+                    previous_role = None
+                previous = source
+                line = 0
+            line += 1
+            if unresolved_annotation(row, previous_role):
+                return False
+            previous_role = None
+            if sections.heading(row):
+                continue
             if scope:
                 if not possible_operand(scope, row):
                     continue
@@ -217,28 +231,30 @@ class Actions:
             # Reclassify the raw indexed line. Neither the ranked selector
             # nor correct arithmetic can establish that a trip took place.
             role = row_role(row)
+            previous_role = role
+            if sections.ambiguous(role) or not complete_record_line(
+                self.store.connection, revision, passage_id, line,
+            ):
+                return False
             if role == RowRole.INTENTION and scope and scope.actual_only:
                 continue
-            if uncertain_section:
-                return False
             if role == RowRole.AVERAGE:
                 if task != "mean" or terms(row) & WEEKDAYS or activities(terms(row)):
                     return False
                 averages = True
             elif role != RowRole.MEASUREMENT:
                 return False
-            if source not in citations or remaining[row] <= 0:
+            record = SourceRecord(source, line, row)
+            if source not in citations or record not in remaining:
                 return False
-            remaining[row] -= 1
+            remaining.remove(record)
             used.add(source)
             if daily:
                 days = terms(row) & WEEKDAYS
                 if days or bound.day_keys:
-                    if len(days) != 1:
+                    if len(days) != 1 or groups.pop(record, None) not in days:
                         return False
-                    groups[row, next(iter(days))] -= 1
-        return (averages == bound.observation_mean and used == citations
-                and not any(remaining.values()) and not any(groups.values()))
+        return averages == bound.observation_mean and used == citations and not remaining and not groups
 
     def _discard_sources(self) -> TurnFailure:
         """No stale operands, handles or successful checks may survive in the report."""
@@ -315,6 +331,14 @@ class Actions:
                     self.phase("Checking equation" if step.tool == Tool.SYMBOLIC else "Calculating")
                     if isinstance(prior, list):
                         bound = passage_calculation(request.question, step.argument, prior)
+                        # Audit the raw inventory before giving any operands to
+                        # the calculator. The final check revalidates this same
+                        # collection epoch, revisions and exact record binding.
+                        if not self._complete(bound, step.argument):
+                            raise TurnFailure(
+                                FailureKind.AMBIGUOUS,
+                                "Which labeled measurements are exact and completed?",
+                            )
                         math = bound.request
                         inputs, operations = bound.inputs, bound.operations
                     elif not step.source_id and step.argument != request.question:
@@ -350,12 +374,7 @@ class Actions:
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
                     if bound:
                         current = passage_calculation(request.question, task, self.passages)
-                        if current != bound or not current.confirms(prior) or not self._complete(bound, task):
-                            previous = self.results[-1]
-                            self.results[-1] = ToolResult(
-                                request.turn_id, previous.result_id, previous.tool,
-                                "Discarded an inconsistent calculation.", failure=FailureKind.AMBIGUOUS,
-                            )
+                        if current != bound or not current.confirms(prior):
                             raise TurnFailure(
                                 FailureKind.AMBIGUOUS,
                                 "I could not confirm all the records and requested steps. "
@@ -391,6 +410,13 @@ class Actions:
                 else:
                     raise TurnFailure(FailureKind.PLAN, "Unsupported dependency in plan.")
             except TurnFailure as error:
+                if step.tool == Tool.VERIFY and bound and self.results:
+                    previous = self.results[-1]
+                    self._values.pop(previous.result_id, None)
+                    self.results[-1] = ToolResult(
+                        request.turn_id, previous.result_id, previous.tool,
+                        "Discarded an inconsistent calculation.", failure=error.kind,
+                    )
                 if not self.results or self.results[-1].result_id != step.result_id:
                     self.results.append(ToolResult(request.turn_id, step.result_id, step.tool,
                                                    str(error), failure=error.kind))

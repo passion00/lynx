@@ -1,4 +1,4 @@
-# Lynx 0.4.2 · Local profiles
+# Lynx 0.4.3 · Local profiles
 
 Lynx is a local-first English and Turkish assistant for Linux. The Cold Signal desktop streams answers from llama.cpp, remembers facts across conversations and can speak completed replies through Piper. Ordinary chat runs offline on a CPU. No paid API, online account, embedding model or dedicated GPU is required.
 
@@ -22,7 +22,11 @@ The launcher resolves its own directory. Use `./run_lynx_gui.sh --version` to ch
 
 **Already on 0.4.0 or 0.4.1**  Keep the existing vault, password, local assets, compatible server and dependency pins. Check that your profile and each backup have the protection you intended. Earlier migration manifests cannot authorize deletion. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-and-041-profiles). An update cannot restore missing content or protect earlier unprotected archives.
 
-Version 0.4.2 checks English and Turkish records for summaries, goals and uncertainty before calculation and again during verification. Daily averages use the totals for each day. **Actions** shows the selected rows, units and operations. See the [bilingual examples](docs/REASONING.md#calculate-from-labeled-records) and [candidate validation status](PROJECT_STATUS.md#042-validation-status).
+**Updating from 0.4.2**  Version 0.4.3 changes how Lynx checks calculations from indexed records. It needs no migration, manual deployment step, model, settings change or new dependency. Existing indexed text stays in place. Refresh Sources after editing a file.
+
+For example, ask “In my notes, how much distance did I walk in total?” With `Monday walking distance: 4 km` and `Tuesday walking distance: 10 km`, **Actions** shows the two records and a verified 14 km. A clear Tuesday goal of 10 km leaves only the recorded 4 km. If Tuesday says “under 10 km” or the goal is marked done without a measured distance, Lynx asks for the actual value. The read can still be verified while the answer is unchecked.
+
+Use one labeled value per line. Estimates, ambiguous headings and unfamiliar wording can require clarification. Daily averages use each day's total. See the [bilingual examples and limits](docs/REASONING.md#calculate-from-labeled-records) and [candidate validation status](PROJECT_STATUS.md#043-validation-status).
 
 ## New installation
 
