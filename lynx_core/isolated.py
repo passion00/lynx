@@ -96,7 +96,8 @@ def run_isolated(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env={key: os.environ[key] for key in _WORKER_ENV if key in os.environ},
+            env={**{key: os.environ[key] for key in _WORKER_ENV if key in os.environ},
+                 "ORT_DISABLE_TELEMETRY": "1"},
         ) as child:
             try:
                 raw = _exchange(child, data, MAX_MATH_BYTES if task == "math" else MAX_BYTES, check)

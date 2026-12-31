@@ -205,6 +205,8 @@ class ProfileStore:
 
     def _stage(self, profile: Profile, password: str, *, kind: str = "personal",
                source=None, replacing: bool = False, legacy: Migration | None = None) -> Profile:
+        from lynx_core.private_sources import initialize_source_bindings
+
         key = os.urandom(32)
         header = wrap(profile, password, key)
         destination = self.directory / profile.identifier
@@ -218,13 +220,17 @@ class ProfileStore:
                         from lynx_core.legacy_profile import import_legacy
 
                         import_legacy(legacy, db)
+                    else:
+                        with db:
+                            initialize_source_bindings(db)
                 else:
                     snapshot(source, db)
                     with db:
                         db.execute("UPDATE lynx_profile SET id=?", (profile.identifier,))
                         if not replacing:
+                            initialize_source_bindings(db)
                             db.execute("DELETE FROM lynx_objects "
-                                       "WHERE category IN ('legacy_cleanup','legacy_snapshot')")
+                                       "WHERE category IN ('legacy_cleanup','legacy_snapshot','legacy_archive')")
                 db.execute("PRAGMA journal_mode=DELETE")
             vault_stamp = storage_stamp(path)
             with closing(open_database(path, key)) as db:
@@ -335,7 +341,7 @@ class ProfileStore:
     @_guard
     def adopt(self, name: str, password: str = "", *, inventory: LegacyInventory | None = None,
               playground: Path | None = None, project_root: Path | None = None,
-              allow_missing_notes: bool = False) -> Profile:
+              allow_missing_notes: bool = False, omit_playground: bool = False) -> Profile:
         from lynx_core.legacy_profile import prepare_legacy
 
         with self._exclusive():
@@ -345,7 +351,9 @@ class ProfileStore:
             review = inventory or self.legacy_inventory(project_root=project_root)
             if project_root is not None and review.project_root != project_root:
                 raise ProfileError("Review the changed project location before adoption.")
-            with prepare_legacy(self.root, review, playground,
+            if omit_playground and (inventory is None or omit_playground is not True):
+                raise ProfileError("Review the inventory before leaving out playground files.")
+            with prepare_legacy(self.root, review, playground, omit_playground=omit_playground,
                                 allow_missing_notes=inventory is not None and allow_missing_notes) as migration:
                 return self._stage(profile, password, legacy=migration)
 

@@ -1,6 +1,6 @@
 # Lynx project status
 
-**Version 0.4.1 · Repair candidate** · 2026-12-31
+**Version 0.4.2 · Corrective release candidate** · 2026-12-31
 
 Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for the PySide6 desktop or `.venv/bin/python lynx.py` for the terminal. Both start with profile selection. Use the [pinned environment](requirements.txt). Before upgrading from 0.2.1 or 0.3.0, close old clients and read [migration, backup and restore](docs/MIGRATION.md). Choose adoption before creating the first profile to bring across existing data. Originals remain in place until verified, deliberate cleanup.
 
@@ -24,16 +24,30 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
 - File tools use per-profile permission checks and metadata-only audits. New notes are create-only in the profile's virtual playground. Model weights and voice assets can be shared read-only. Piper playback uses anonymous memory.
 
+## 0.4.2 validation status
+
+**Independent validation of the revised candidate is pending. Hold personal upgrades.** This worktree revises `d572ecc`. It makes no change to an installed profile, legacy originals, dependencies or model settings. Preserve a separate consistent pre-upgrade backup on protected storage. Check the [migration and restore procedure](docs/MIGRATION.md) before making any cleanup decision.
+
+The first 0.4.2 candidate ran 520 tests at each display scale. Both runs failed the same tool evaluation case, `tools-09`. The question named a rectangle when requesting its dimensions and referred to its area later. Selection used that name, but verification also considered another rectangle. The revised selector carries the requested identifier through retrieval and verification. The evaluation case and scoring checks are unchanged. Both full suites still need to run on this revision.
+
+The new `test_042_` cases cover root selection and omission, concurrent writers and rollback, authenticated older proofs, password retries, indexed vault notes, separate restores, bilingual calculations and real speech imports. The 485 baseline test identities remain. The moved 0.2.1 fixture now checks refusal before explicitly choosing the suggested folder and running its original round-trip checks. A single suggested folder previously implied consent.
+
+Release checks still to run in disposable installations include the following.
+
+- Run both full unfiltered offscreen suites at 100% and 150% in fresh isolated homes. Repeat `ReasoningGuiTests.test_back_to_back_jobs_work_off_thread_and_deliver_on_gui` immediately before `test_collection_controls_and_independent_lifecycle` in the same process at each scale. Check reopen, rename, deferred deletion, switch and exit. Inspect synthetic captures of the changed inline controls.
+- Check both entry-point versions, compilation, pinned dependencies, compatibility and the bilingual exam format. Exercise the historical writers at `8da7a70` and `ad0eac6`, default and custom storage, undated upgrades and unsupported schemas. Compare originals, the live vault, independent SQLite images, archive restore, passwords and private and external search.
+- Exercise calculation inputs, operations, citation authority and answer status with both search modes and both plain and protected storage. Keep deterministic turns independent of the planner and model.
+- Restrict the suite and children to loopback. Check real speech startup separately with sockets blocked, a disposable home, no voice weights and both absent and conflicting opt-out settings. Native tracing, physical KDE, live playback and model quality require separate evidence. No current run or personal conversion is claimed here.
+
 ## 0.4.1 validation status
 
 The December 31 review of `b7a1f33` found a missing playground with custom storage, omitted extension data during conversion and cleanup, an undated fact rejected by the new database, four incorrectly verified calculations and an ordered Sources crash at 150%. The repairs add synthetic `test_041_` regressions to the existing suite.
 
-The first 0.4.1 candidate completed 477 tests at each scale in the isolated runner. **Both runs failed** with the same six assertions on named rectangular areas. The ordered Sources pair and repeated reopen regression completed at both scales. The revised parser keeps the original heading separate from dimensions and activity qualifiers. The revised candidate still needs both full runs.
+The first 0.4.1 candidate completed 477 tests at each scale in the isolated runner. **Both runs failed** with the same six assertions on named rectangular areas. The ordered Sources pair and repeated reopen regression completed at both scales. The revised parser kept the original heading separate from dimensions and activity qualifiers.
 
-- The migration fixtures reconstruct the layouts at `8da7a70` and `ad0eac6` from local history. They cover a separate archive restore, committed WAL state, provenance, unknown schema and interruption. Keep the originals. See [migration](docs/MIGRATION.md).
-- The reasoning cases use indexed files in fresh collections, FTS5 and scan search, including a protected SQLCipher profile. Each supported deterministic request rejects model and planner calls.
-- Pending checks include the full unfiltered suites in fresh isolated homes at 100% and 150%. Also exercise `ReasoningGuiTests.test_back_to_back_jobs_work_off_thread_and_deliver_on_gui` immediately before `test_collection_controls_and_independent_lifecycle` in the same process at each scale. The native cause of the earlier exit 139 remains unconfirmed. Physical KDE and audio behavior require separate evaluation.
-- Keep the application and children isolated to loopback during those checks. Attribute unexpected connection attempts to their process and destination. The [historic alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert) supplies no process trace or payload. No live model evaluation, network investigation against a live endpoint or personal conversion is part of this candidate.
+The later independent review of **0.4.1 at `d572ecc`** reported 485 passes with zero skips at both scales. The ordered Sources pair passed in six fresh processes. Both versions, the ten pins, compatibility checks, compilation and 100-case exam format passed. The native cause of the earlier exit 139 remains unconfirmed.
+
+Additional probes on that same revision exposed unintended sibling import and cleanup, passwordless retries, lost private source matches, incorrect verified totals and local telemetry state on real ONNX Runtime import. Python socket observations in those suites were loopback only. They cannot attribute the [historic alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert) or establish a payload. These are historical results only.
 
 ## Historical 0.4.0 development validation
 

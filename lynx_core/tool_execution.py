@@ -12,14 +12,14 @@ from lynx_core.calculation import (
 )
 from lynx_core.document_access import unavailable
 from lynx_core.document_search import (
-    MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, record_query, terms,
+    MAX_HITS, WEEKDAYS, Passage, exercise_number, named_files, record_keywords, record_query, terms,
 )
 from lynx_core.document_store import DocumentStore
 from lynx_core.evidence import (
     EvidenceCalculation, measurement_query, passage_calculation, record_targets, requested_task, selection,
 )
 from lynx_core.memory_text import fold
-from lynx_core.record_selection import DAILY, possible_operand
+from lynx_core.record_selection import DAILY, RowRole, activities, ambiguous_heading, possible_operand, row_role
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
@@ -160,7 +160,7 @@ class Actions:
 
     def _complete(self, bound: EvidenceCalculation, task: str) -> bool:
         """Account for input multiplicity, citations and days independently of ranked matches."""
-        if task not in {"sum", "mean", "difference", "convert"}:
+        if task not in {"sum", "mean", "difference", "convert", "area", "product"}:
             return True
         if not self.store or not self._collections:
             return False
@@ -169,24 +169,64 @@ class Actions:
         named, covered = named_files(query, filenames)
         fields = record_query(query, named)
         scope = selection(fields, task)
-        if not covered or not scope:
+        if not covered or not scope and task not in {"area", "product"}:
             return False
+        rectangle = next(iter(record_targets(fields, task)), "") if task == "area" else ""
+        subject = re.compile(r"\b" + re.escape(rectangle) + r"\b") if rectangle else None
+        keywords = record_keywords(fields)
         remaining = Counter(bound.inputs)
         citations = {(p.citation.collection_id, p.citation.revision, p.citation.passage_id)
                      for p in self.passages}
         used = set()
         daily = task == "mean" and bool(DAILY.search(fields))
-        if (daily != bool(bound.day_keys or bound.observation_mean)
+        averages = False
+        if (daily and not (bound.day_keys or bound.observation_mean)
+                or not daily and bound.day_keys
                 or bound.day_keys and len(bound.day_keys) != len(bound.inputs)
                 or bound.day_keys and bound.observation_mean):
             return False
         groups = Counter(zip(bound.inputs, bound.day_keys))
+        uncertain_section = None
+        section_level = 0
         for collection, revision, position, row in self.store.record_inventory(
             self._collections, named, self.request.cancel,
         ):
-            if not possible_operand(scope, row):
-                continue
             source = (collection, revision, position)
+            # A heading may have been split off by the passage size limit.
+            # Follow document order even through passages that did not rank.
+            level = len(row) - len(row.lstrip("#"))
+            if uncertain_section != (collection, revision) or 0 < level <= section_level:
+                uncertain_section = None
+            if not uncertain_section and ambiguous_heading(row):
+                uncertain_section = (collection, revision)
+                section_level = level or 1
+            if scope:
+                if not possible_operand(scope, row):
+                    continue
+            elif subject:
+                heading = " ".join(re.split(r"[:|=]", fold(row), maxsplit=1)[0].split())
+                # A qualified heading (for example, a revision) may have
+                # been filtered out by exact label matching. A competing
+                # dimension for this same subject still needs accounting.
+                if not subject.search(heading):
+                    continue
+                if heading != rectangle and {"width", "height"}.isdisjoint(terms(row)):
+                    continue
+            elif not re.search(r"\d", row) or keywords.isdisjoint(terms(row)):
+                continue
+            # Reclassify the raw indexed line. Neither the ranked selector
+            # nor correct arithmetic can establish that a trip took place.
+            role = row_role(row)
+            if role == RowRole.INTENTION and scope and scope.actual_only:
+                continue
+            if uncertain_section:
+                return False
+            if role == RowRole.AVERAGE:
+                if task != "mean" or terms(row) & WEEKDAYS or activities(terms(row)):
+                    return False
+                averages = True
+            elif role != RowRole.MEASUREMENT:
+                return False
             if source not in citations or remaining[row] <= 0:
                 return False
             remaining[row] -= 1
@@ -197,7 +237,8 @@ class Actions:
                     if len(days) != 1:
                         return False
                     groups[row, next(iter(days))] -= 1
-        return used == citations and not any(remaining.values()) and not any(groups.values())
+        return (averages == bound.observation_mean and used == citations
+                and not any(remaining.values()) and not any(groups.values()))
 
     def _discard_sources(self) -> TurnFailure:
         """No stale operands, handles or successful checks may survive in the report."""
@@ -336,11 +377,11 @@ class Actions:
                             if not concise_requested(request.question):
                                 answer += "\n" + summary
                         elif bound.observation_mean:
-                            # The arithmetic is checkable. A daily result is
-                            # not established by previously summarized rows.
+                            # The arithmetic is checkable. The underlying
+                            # measurements and weights are unknown.
                             covers_question = False
-                            summary = ("This is the mean per observation. There are no day labels. "
-                                       "Which measurements belong to each day?")
+                            summary = ("This is the mean per observation. The notes include averages. "
+                                       "Which measurements should I count for each group?")
                             detail += "\n" + summary
                             answer = prior.answer() + "\n" + summary
                     if state == Verification.UNCHECKED:

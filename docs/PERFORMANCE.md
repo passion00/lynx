@@ -1,8 +1,10 @@
 # Performance and reproducibility
 
-## Repair checks in 0.4.1
+## Repair checks in 0.4.2
 
 The inventory preview lists bounded filesystem metadata. The storage worker checks the complete legacy schema, snapshots committed pages in RAM and verifies the encrypted destination and separate migration archive. Allow memory for the source databases as well as password derivation. Deletion requires an open handle per input. Labeled calculations check rows outside the ranked hits, so large collections can cost more even with FTS5. The existing cancellation and action limits still apply. See [candidate validation](../PROJECT_STATUS.md) for the outstanding checks. No new timing or display-scale result is claimed here.
+
+Binding an indexed private note during adoption and rechecking it before cleanup require parsing the selected file in an isolated worker. Listing migrated collections and checking citations can read verified bytes from the active vault. Suggested folders contribute metadata only until selected. Native speech dependencies stay outside ordinary discovery. Fresh-process speech regressions deliberately pay the native import cost.
 
 ## Profiles in 0.4.0
 

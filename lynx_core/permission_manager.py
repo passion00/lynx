@@ -62,10 +62,18 @@ class PermissionManager:
         self.session = active_session()
         self.standalone = home_dir is not None or audit_path is not None or playground_dir is not None
         self.private_roots = {DATA_DIR, PROJECT_ROOT / "data", PROJECT_ROOT / "playground"}
+        self.bindings = None
         playground = playground_dir or project / "playground"
         if self.session:
+            from lynx_core.private_sources import SourceBindings
+
             base = self.session.directory
             self.private_roots.add(self.session.root)
+            self.bindings = SourceBindings.load(self.session)
+            self.bindings.roots.update((PROJECT_ROOT / "playground", self.session.root / "playground"))
+            if self.session.root.name == "data":
+                self.bindings.roots.add(self.session.root.parent / "playground")
+            self.private_roots.update(self.bindings.roots)
             playground = (base or self.session.root / "profiles" / self.session.profile.identifier) / "playground"
         self.playground_dir = playground.parent.resolve(strict=False) / playground.name
         self.audit_path = audit_path or data / "permission_audit.jsonl"

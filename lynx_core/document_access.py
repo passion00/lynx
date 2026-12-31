@@ -36,6 +36,11 @@ def unavailable() -> TurnFailure:
     return TurnFailure(FailureKind.STALE, "Source unavailable or changed. Refresh Sources.")
 
 
+def document_names_allowed(parts: tuple[str, ...]) -> bool:
+    return not any(part.startswith(".") or part.lower() in _INTERNAL or not part.isprintable()
+                   or "\\" in part or _CREDENTIAL.search(part) for part in parts)
+
+
 @dataclass(frozen=True)
 class Root:
     path: Path = field(repr=False)
@@ -102,8 +107,7 @@ class DocumentAccess:
         # the selection. External volumes have no such boundary before /.
         home = self.manager.home_dir
         parts = path.relative_to(home).parts if path.is_relative_to(home) else path.parts[1:]
-        if any(part.startswith(".") or part.lower() in _INTERNAL or not part.isprintable()
-               or "\\" in part or _CREDENTIAL.search(part) for part in parts):
+        if not document_names_allowed(parts):
             raise denied("Hidden, credential and environment paths are excluded.")
 
     @contextmanager

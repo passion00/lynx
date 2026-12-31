@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lynx_core.document_access import DocumentAccess, Entry, Root, unavailable
+from lynx_core.document_access import DocumentAccess, Entry, Root, Snapshot, unavailable
 from lynx_core.document_search import (
     MAX_CANDIDATES, MAX_HITS, MAX_KEYWORDS, MAX_QUERY, Passage, index_text, named_files, ranked_rows, terms,
 )
@@ -24,6 +24,7 @@ from lynx_core.profile_storage import (
     OPERATIONAL_ERRORS, ProfileError, active_session, in_profile_storage,
 )
 from lynx_core.permission_manager import PermissionManager, get_permission_manager
+from lynx_core.private_sources import PRIVATE_ISSUE, SourceBindings
 from lynx_core.turn_types import (
     Citation,
     FailureKind,
@@ -112,6 +113,9 @@ class DocumentStore:
         self.access = DocumentAccess(manager or get_permission_manager(),
                                      path.parent if path else DATA_DIR)
         session = active_session()
+        self._authority = session.source_authority if session else None
+        self._bindings = (self.access.manager.bindings if session and not temporary
+                          and self.access.manager.session is session else SourceBindings())
         if temporary:
             self.connection = sqlite3.connect(":memory:", timeout=2)
             self.connection.row_factory = sqlite3.Row
@@ -179,16 +183,75 @@ class DocumentStore:
     def close(self) -> None:
         self.connection.close()
 
+    def _check_owner(self) -> None:
+        session = active_session()
+        if self._authority is not (session.source_authority if session else None):
+            raise unavailable()
+
+    def _read_source(self, collection: str, root: Root, relative: str, cancel: Cancellation,
+                     *, expected: str, operation: str = "document_read") -> Snapshot:
+        self._check_owner()
+        notes = self._bindings.notes.get(collection, {})
+        if relative in notes:
+            note = notes[relative]
+            if note is None:
+                raise unavailable()
+            return note.read(self.access.manager, root, relative, cancel,
+                             expected=expected, operation=operation)
+        if self._bindings.private(root.target(relative)):
+            raise unavailable()
+        return self.access.read(root, relative, cancel, expected=expected, operation=operation)
+
+    def _discover(self, collection: str, root: Root, cancel: Cancellation) -> Iterator[Entry]:
+        if not self._bindings.private(root.path):
+            yield from self.access.discover(root, cancel)
+        # An adopted folder can only rediscover its verified, originally
+        # selected notes. Other notes created later remain outside its grant.
+        for relative, note in self._bindings.notes.get(collection, {}).items():
+            cancel.check()
+            try:
+                if not note:
+                    raise unavailable()
+                note.read(self.access.manager, root, relative, cancel,
+                          expected=note.stamp, operation="document_discover")
+                yield Entry(relative, note.stamp)
+            except TurnFailure:
+                yield Entry(relative, reason=PRIVATE_ISSUE)
+
+    def _private_issue(self, row, cancel: Cancellation) -> bool:
+        notes = self._bindings.notes.get(row["id"], {})
+        if not notes:
+            return self._bindings.private(_root(row).path)
+        root = _root(row)
+        with self.access.manager.discovery_audit():
+            for relative, note in notes.items():
+                if note is None:
+                    return True
+                try:
+                    note.read(self.access.manager, root, relative, cancel,
+                              expected=note.stamp, operation="document_discover")
+                except TurnFailure:
+                    return True
+        return False
+
     def collections(self) -> list[Collection]:
+        self._check_owner()
         rows = self.connection.execute(
             """SELECT c.*, count(d.revision) AS count FROM collections c
                LEFT JOIN documents d ON c.id=d.collection_id
                GROUP BY c.id ORDER BY c.name COLLATE NOCASE, c.id"""
-        )
-        return [Collection(row["id"], row["name"], bool(row["enabled"]), row["count"],
-                           row["refreshed"], tuple(json.loads(row["issues"]))) for row in rows]
+        ).fetchall()
+        result = []
+        for row in rows:
+            issues = json.loads(row["issues"])
+            if self._private_issue(row, Cancellation()) and not any(PRIVATE_ISSUE in issue for issue in issues):
+                issues.insert(0, PRIVATE_ISSUE)
+            result.append(Collection(row["id"], row["name"], bool(row["enabled"]), row["count"],
+                                     row["refreshed"], tuple(issues)))
+        return result
 
     def add(self, name: str, path: Path) -> str:
+        self._check_owner()
         root = self.access.select(path)
         if self.temporary and root.directory:
             raise TurnFailure(FailureKind.DENIED, "Attach individual documents.")
@@ -201,16 +264,19 @@ class DocumentStore:
         return collection_id
 
     def rename(self, collection_id: str, name: str) -> None:
+        self._check_owner()
         with self.connection:
             self.connection.execute("UPDATE collections SET name=? WHERE id=?",
                                     (_name(name), collection_id))
 
     def enable(self, collection_id: str, enabled: bool) -> None:
+        self._check_owner()
         with self.connection:
             self.connection.execute("UPDATE collections SET enabled=?, epoch=epoch+1 WHERE id=?",
                                     (enabled, collection_id))
 
     def clear(self, collection_id: str) -> None:
+        self._check_owner()
         with self.connection:
             self.connection.execute(
                 "UPDATE collections SET epoch=epoch+1, refreshed='', issues='[]' WHERE id=?",
@@ -219,10 +285,12 @@ class DocumentStore:
             self.connection.execute("DELETE FROM documents WHERE collection_id=?", (collection_id,))
 
     def remove(self, collection_id: str) -> None:
+        self._check_owner()
         with self.connection:
             self.connection.execute("DELETE FROM collections WHERE id=?", (collection_id,))
 
     def _current(self, collection_id: str, epoch: int | None = None) -> sqlite3.Row:
+        self._check_owner()
         row = self.connection.execute(
             "SELECT * FROM collections WHERE id=? AND enabled=1", (collection_id,)
         ).fetchone()
@@ -250,7 +318,7 @@ class DocumentStore:
         ).fetchone()
         if old and old["stamp"] == entry.stamp:
             return False, json.loads(old["warnings"])
-        source = self.access.read(root, relative, cancel, expected=entry.stamp)
+        source = self._read_source(collection, root, relative, cancel, expected=entry.stamp)
         name = Path(relative).name
         parsed = run_isolated(Path(name).suffix[1:].lower(), source.body, cancel,
                               still_current=check)
@@ -262,7 +330,7 @@ class DocumentStore:
             text = passage["text"]
             values.append((revision, index, passage["location"], text, index_text(name, text)))
         # Reject replacements made while the disposable process was parsing.
-        current = self.access.read(root, relative, cancel, expected=source.stamp)
+        current = self._read_source(collection, root, relative, cancel, expected=source.stamp)
         if current.digest != source.digest:
             raise unavailable()
         with self._write(check):
@@ -282,6 +350,7 @@ class DocumentStore:
         self, collection_id: str, cancel: Cancellation | None = None,
         progress: Callable[[int], None] | None = None,
     ) -> IndexReport:
+        self._check_owner()
         cancel = cancel or Cancellation()
         cancel.check()
         with self.connection:
@@ -315,7 +384,7 @@ class DocumentStore:
             issues.append(f"{name} · {reason}")
 
         updated = 0
-        for entry in self.access.discover(root, cancel):
+        for entry in self._discover(collection_id, root, cancel):
             check()
             name = Path(entry.relative).name
             if not name.isprintable() or not name:
@@ -347,8 +416,8 @@ class DocumentStore:
         return IndexReport(updated, len(retained) - updated, tuple(issues))
 
     def _fresh(self, row: sqlite3.Row, cancel: Cancellation, operation: str) -> None:
-        snapshot = self.access.read(_root(row), row["relative"], cancel,
-                                    expected=row["stamp"], operation=operation)
+        snapshot = self._read_source(row["collection_id"], _root(row), row["relative"], cancel,
+                                     expected=row["stamp"], operation=operation)
         if snapshot.digest != row["digest"] or not self.connection.execute(
             """SELECT 1 FROM documents d JOIN collections c ON c.id=d.collection_id
                WHERE c.enabled AND c.id=? AND d.revision=?""",
@@ -362,7 +431,7 @@ class DocumentStore:
         """Detect newly added or replaced files, including previously unranked ones."""
         manifest = {}
         with self.access.manager.discovery_audit():
-            for entry in self.access.discover(_root(collection), cancel):
+            for entry in self._discover(collection["id"], _root(collection), cancel):
                 if entry.reason and (not entry.relative or "limit" in entry.reason.lower()):
                     raise unavailable()
                 path = Path(entry.relative)
@@ -372,6 +441,7 @@ class DocumentStore:
 
     def filenames(self, collection_id: str) -> tuple[str, ...]:
         # Identical basenames can occur in different subdirectories.
+        self._check_owner()
         return tuple(Path(row[0]).name for row in self.connection.execute(
             "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
         ))
@@ -382,16 +452,20 @@ class DocumentStore:
         """Stream the unranked evidence, without MATCH, cached tokens, a row selector or a hit cap."""
         for collection in collections:
             cancel.check()
-            epoch = self._current(collection)["epoch"]
+            current = self._current(collection)
+            if self._private_issue(current, cancel):
+                raise unavailable()
+            epoch = current["epoch"]
             for revision, relative, passage_id, text in self.connection.execute(
                 """SELECT d.revision, d.relative, p.id, p.text
                    FROM documents d JOIN passages p ON p.revision=d.revision
-                   WHERE d.collection_id=?""", (collection,),
+                   WHERE d.collection_id=? ORDER BY d.relative, p.position""", (collection,),
             ):
                 cancel.check()
                 if filenames and Path(relative).name not in filenames:
                     continue
                 for row in text.splitlines():
+                    self._check_owner()
                     if row.strip():
                         yield collection, revision, passage_id, row.strip()
             self._current(collection, epoch)
@@ -406,7 +480,7 @@ class DocumentStore:
     ) -> list[Passage]:
         cancel.check()
         collection = self._current(collection_id)
-        if require_complete and not collection["refreshed"]:
+        if require_complete and (not collection["refreshed"] or self._private_issue(collection, cancel)):
             raise unavailable()
         if require_complete and (len(query) > MAX_QUERY or len(terms(query)) > MAX_KEYWORDS):
             raise TurnFailure(FailureKind.AMBIGUOUS,
@@ -460,7 +534,8 @@ class DocumentStore:
             if self.temporary:
                 attachment = TemporarySource(row["root"], row["stamp"], row["digest"], row["position"])
             citation = Citation(turn_id, collection_id, revision, row["id"],
-                                f"{name} · {row['location']}", attachment=attachment, filename=name)
+                                f"{name} · {row['location']}", attachment=attachment, filename=name,
+                                authority=self._authority)
             hits.append(Passage(citation, row["text"], score, epoch if require_complete else None))
             if len(hits) >= limit + int(require_complete):
                 break
@@ -494,7 +569,8 @@ class DocumentStore:
 
     def read(self, citation: Citation, turn_id: str, cancel: Cancellation) -> str:
         cancel.check()
-        if citation.turn_id != turn_id:
+        self._check_owner()
+        if citation.turn_id != turn_id or citation.authority is not self._authority:
             raise unavailable()
         row = self.connection.execute(
             """SELECT p.text, p.location, d.*, c.root, c.directory, c.identity
@@ -509,8 +585,9 @@ class DocumentStore:
         return row["text"]
 
     def open_citation(self, report: TurnReport, handle: str, cancel: Cancellation) -> str:
+        self._check_owner()
         citation = report.lookup(handle)
-        if not citation:
+        if not citation or citation.authority is not self._authority:
             raise unavailable()
         attachment = citation.attachment
         if not attachment:

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2 · Corrective release candidate · 2026-12-31
+
+- Separate the current project, a manually identified old project and suggested playgrounds. Require a choice for even one suggestion and offer inline exclusion. Keep cleanup disabled for suggestions, partial imports, unresolved private indexes and both earlier manifest formats. Recheck each adopted file, live data, protected archive and independent SQLite image before any confirmed removal.
+- Preserve a request for password protection across invalid names, mismatched entries, inventory changes and missing-note warnings. Clear the secrets on failure. Require matching new entries or a separate passwordless decision. Apply the retry safeguard to desktop and terminal creation.
+- Reconnect matching 0.3.0 Sources entries to the exact note inside the unlocked vault and its separate restore. Report unverifiable entries in Sources, retain their collections and block plaintext fallback. Bind citations to one unlock.
+- Check row roles on both sides of a measurement and again in the unranked records. Handle English and Turkish summaries, plans, uncertainty, day groups and named dimensions. Distinguish arithmetic on undated averages from a verified answer.
+- Set `ORT_DISABLE_TELEMETRY=1` before native loading, overriding inherited values for the clients and local children. Keep lazy discovery and the second ONNX Runtime opt-out. Add fresh-process checks with installed speech dependencies and an invalid synthetic voice.
+- Keep the existing dependency pins, local CPU defaults, vault and archive formats, Cold Signal shell and model settings. Read the [upgrade guidance](docs/MIGRATION.md) and [validation status](PROJECT_STATUS.md#042-validation-status) before using this candidate.
+
 ## 0.4.1 · Repair candidate · 2026-12-31
 
 - Inventory the original project playground independently of the data root. Support moved installations and require an inline choice between roots. Preserve undated facts, IDs, provenance and committed SQLite records.

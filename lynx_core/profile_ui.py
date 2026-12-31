@@ -220,6 +220,7 @@ class ProfileForm(Panel):
         heading.setStyleSheet(f"color: {ACCENT}")
         content.addWidget(heading)
         creating = action in ("Create Profile", "Adopt")
+        self.protection_requested = False
         self.name = QLineEdit(profile.name if action == "Rename" else "")
         self.password = _secret("Current password")
         self.new = _secret("New password")
@@ -269,10 +270,13 @@ class ProfileForm(Panel):
             self.playground.setAccessibleName("Original playground")
             self.playground.setMinimumContentsLength(12)
             self.playground.setSizeAdjustPolicy(Choice.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            self.omit = QCheckBox("Leave out all playground files")
+            self.omit.toggled.connect(self.omit_changed)
             for widget in (self.review_button, self.inventory_label, self.inventory_items, self.playground):
                 content.addWidget(widget)
+            content.addWidget(self.omit)
             self.consent.setText("I checked for missing notes. Allow a partial import without cleanup")
-            self.playground.currentIndexChanged.connect(lambda: self.consent.setChecked(False))
+            self.playground.currentIndexChanged.connect(self.inventory_choice_changed)
             content.addWidget(self.consent)
             content.addWidget(note(
                 "Shared models, voices, backups and external documents stay separate. "
@@ -315,6 +319,11 @@ class ProfileForm(Panel):
         content.addLayout(self.fields)
         if creating:
             content.addWidget(note("Leave the password blank for no protection. " + OPEN))
+            self.unprotected = QCheckBox("Use no password for this profile and its backups")
+            self.unprotected.hide()
+            content.addWidget(self.unprotected)
+            self.new.textChanged.connect(self.protection_changed)
+            self.confirm.textChanged.connect(self.protection_changed)
             if action != "Adopt":
                 content.addWidget(self.testing)
         if creating or action == "Change password":
@@ -362,12 +371,26 @@ class ProfileForm(Panel):
 
     def invalidate_inventory(self) -> None:
         self.review = None
+        self.clear_secrets()
+        self.unprotected.setChecked(False)
         self.inventory_items.clear()
         self.playground.clear()
         self.playground.hide()
+        self.omit.setChecked(False)
+        self.omit.hide()
         self.consent.setChecked(False)
         self.consent.hide()
         self.inventory_label.setText("Review the inventory again before adopting.")
+
+    def omit_changed(self, omitted: bool) -> None:
+        self.playground.setEnabled(not omitted)
+        if self.playground.count():
+            self.playground.setCurrentIndex(0)
+        self.inventory_choice_changed()
+
+    def inventory_choice_changed(self) -> None:
+        self.consent.setChecked(False)
+        self.unprotected.setChecked(False)
 
     def project_root(self) -> Path | None:
         text = self.project.text().strip()
@@ -387,14 +410,19 @@ class ProfileForm(Panel):
             for item in review.files
         ])
         description = f"{len(review.files)} files found. "
-        if len(review.playgrounds) > 1:
-            description += ("Choose one original playground. Other folders will stay separate. "
-                            "Cleanup will be unavailable for this partial selection.")
+        self.omit.setVisible(bool(review.playgrounds or review.unavailable))
+        if review.needs_choice:
+            description += ("Choose one verified location or leave out all playground files. "
+                            "Suggestions and partial imports cannot be cleaned up. ")
+            if review.unavailable:
+                description += "A possible playground is unsafe or unreadable and cannot be selected. "
             self.playground.addItem("Choose a playground…", "")
             for root in review.playgrounds:
                 count = sum(item.path.is_relative_to(root) for item in review.files)
-                self.playground.addItem(f"{root}  ·  {count} files", str(root))
-            self.playground.show()
+                label = {"project": "Project", "data": "Project data", "identified": "Old project",
+                         "suggested": "Suggestion only"}[review.origin(root)]
+                self.playground.addItem(f"{label}  ·  {root}  ·  {count} files", str(root))
+            self.playground.setVisible(bool(review.playgrounds))
         elif review.playgrounds:
             description += f"Playground at {review.playgrounds[0]}"
         else:
@@ -417,22 +445,37 @@ class ProfileForm(Panel):
 
         present(self, picker, selected)
 
+    def protection_changed(self, text: str) -> None:
+        # Remember only the user's intent, scoped to this form. Empty
+        # fields after a failed operation never constitute an opt-out.
+        if text:
+            self.protection_requested = True
+            self.unprotected.setChecked(False)
+        self.unprotected.setVisible(
+            self.protection_requested and not self.new.text() and not self.confirm.text()
+        )
+
     def clear_secrets(self) -> None:
         for entry in (self.password, self.new, self.confirm, self.original):
-            entry.clear()
+            entry.setText("")  # Discard the edit history too.
 
     def done(self, result: int) -> None:
         self.clear_secrets()
         super().done(result)
 
     def error(self, text: str) -> None:
-        self.notice.setText(text)
+        message = text
+        if self.action in ("Adopt", "Create Profile"):
+            self.clear_secrets()
+            self.unprotected.setChecked(False)
+            if self.protection_requested:
+                message += " Re-enter and confirm your password, or choose to continue without one."
+        self.notice.setText(message)
         self.notice.show()
         if self.action == "Adopt":
             from lynx_core.legacy_profile import MISSING_NOTES
 
             if text == MISSING_NOTES:
-                self.notice.setText(text + " Re-enter your password to protect the new profile.")
                 self.consent.show()
                 self.consent.setFocus()
                 return
@@ -445,9 +488,9 @@ class ProfileForm(Panel):
             if self.review is None:
                 self.preview()
                 return
-            if len(self.review.playgrounds) > 1 and not self.playground.currentData():
-                self.error("Choose the original playground or cancel adoption.")
-                self.playground.setFocus()
+            if self.review.needs_choice and not (self.omit.isChecked() or self.playground.currentData()):
+                self.error("Choose the original playground, leave out playground files or cancel adoption.")
+                (self.playground if self.playground.isVisible() else self.omit).setFocus()
                 return
         if self.keep_legacy and not self.consent.isChecked():
             self.error("Choose whether to adopt the existing data first.")
@@ -455,8 +498,12 @@ class ProfileForm(Panel):
             return
         if self.new.text() != self.confirm.text():
             self.error("The passwords do not match. Enter them again.")
-            self.confirm.clear()
-            self.confirm.setFocus()
+            self.clear_secrets()
+            self.new.setFocus()
+            return
+        if self.protection_requested and not self.new.text() and not self.unprotected.isChecked():
+            self.error("You requested password protection.")
+            self.new.setFocus()
             return
         if self.action == "Change password" and not self.new.text():
             self.error("Choose a nonempty password. Protection cannot be removed.")
@@ -496,9 +543,14 @@ class SecurityPanel(Panel):
                 names.append("Reset")
             if manifest := session.read("legacy_cleanup", "manifest"):
                 from lynx_core.legacy_profile import cleanup_supported
+                from lynx_core.permission_manager import get_permission_manager
 
                 layout.addWidget(note("Legacy originals may still be readable in plaintext."))
-                if cleanup_supported(manifest):
+                bindings = get_permission_manager().bindings
+                if bindings and bindings.incomplete:
+                    layout.addWidget(note("A private collection needs attention. Check its notice in Sources. "
+                                          "Keep all originals and the migration backup."))
+                elif cleanup_supported(manifest):
                     names.append("Clean up originals")
                 else:
                     layout.addWidget(note("This migration lacks complete cleanup proof. "
@@ -712,6 +764,7 @@ class ProfileWindow(QMainWindow):
                 choice = form.playground.currentData()
                 work = partial(self.store.adopt, name, new, inventory=form.review,
                                playground=Path(choice) if choice else None,
+                               omit_playground=form.omit.isChecked(),
                                allow_missing_notes=form.consent.isChecked())
             elif action == "Restore":
                 work = partial(self.store.restore, path, password, name)

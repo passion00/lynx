@@ -1,4 +1,4 @@
-# Lynx 0.4.1 · Local profiles
+# Lynx 0.4.2 · Local profiles
 
 Lynx is a local-first English and Turkish assistant for Linux. The Cold Signal desktop streams answers from llama.cpp, remembers facts across conversations and can speak completed replies through Piper. Ordinary chat runs offline on a CPU. No paid API, online account, embedding model or dedicated GPU is required.
 
@@ -16,11 +16,13 @@ In Chat, choose **Instant**, **Auto** or **Deep**. Ask a question about a select
 
 The launcher resolves its own directory. Use `./run_lynx_gui.sh --version` to check the installation without starting a server. The legacy text client is available through `.venv/bin/python lynx.py`. The desktop provides the full memory, search, streaming and voice controls.
 
-**Upgrading from 0.2.1 or 0.3.0**  Close all clients. Keep the old installation and a consistent, independently protected copy of the data and project `playground/`. Those versions saved notes there even with a custom `LYNX_DATA_DIR`. Before creating the first profile, choose **Adopt existing Lynx data**. Review every filename. If the installation moved, enter the original project folder and choose **Review inventory**. Cancel if anything is missing. Check the live profile and [restore the migration archive under a separate name](docs/MIGRATION.md) before considering cleanup. Originals stay in plaintext.
+**Before upgrading from 0.2.1 or 0.3.0**  Close all clients. Preserve the old installation and a consistent, independently protected copy of the data and the project's `playground/`. Both versions saved notes there even with a custom `LYNX_DATA_DIR`. Choose **Adopt existing Lynx data** before creating the first profile. If Lynx moved, enter the original project folder and choose **Review inventory**. Check every filename. A playground suggested by a custom folder named `data` needs an explicit choice even if it is the only one. Choose **Leave out all playground files** to exclude it, or cancel to investigate. Suggestions and partial selections never qualify for cleanup.
 
-**Already on 0.4.0**  Keep using the same vault, password, local models, voices, compatible server and dependency pins. The update cannot recover content missing from an earlier adoption. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-profiles). Old migration manifests cannot authorize deletion.
+**Choosing protection**  An intentionally blank password on a fresh form leaves the profile and backup accessible to anyone with the files. If you entered a password, a failed creation or adoption clears both fields. Re-enter and confirm it or explicitly choose **Use no password for this profile and its backups**. Correcting a name or accepting missing notes keeps the original protection request in effect. Check the live profile and [restore the migration archive separately](docs/MIGRATION.md#restore-a-backup) before considering cleanup. Originals stay in plaintext.
 
-Version 0.4.1 also groups trips by day for daily means and reads activity labels on either side of a measurement. **Actions** shows the rows, units and operations. See the [bilingual examples](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md) before relying on this repair.
+**Already on 0.4.0 or 0.4.1**  Keep the existing vault, password, local assets, compatible server and dependency pins. Check that your profile and each backup have the protection you intended. Earlier migration manifests cannot authorize deletion. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-and-041-profiles). An update cannot restore missing content or protect earlier unprotected archives.
+
+Version 0.4.2 checks English and Turkish records for summaries, goals and uncertainty before calculation and again during verification. Daily averages use the totals for each day. **Actions** shows the selected rows, units and operations. See the [bilingual examples](docs/REASONING.md#calculate-from-labeled-records) and [candidate validation status](PROJECT_STATUS.md#042-validation-status).
 
 ## New installation
 
@@ -77,6 +79,8 @@ See [search and source navigation](docs/COLD_SIGNAL.md#search-and-source-navigat
 
 **Sources → Add file…** or **Add folder…** creates a named local collection. TXT, Markdown, text PDF and DOCX are supported. The index lives in the active profile database. Refresh after editing. Disabled, changed or deleted sources cannot supply new passages. **Clear text** empties an index and **Remove** deletes the collection. Neither changes originals or earlier chat history. See the [source controls and privacy guide](docs/COLD_SIGNAL.md#project-sources).
 
+After adopting a 0.3.0 collection, check a search and open a citation in both the live profile and the separate restore. A verified playground source reads the private note in that unlock. If Sources reports a private note it cannot verify, keep the originals and follow the [collection checks](docs/MIGRATION.md#check-indexed-notes).
+
 The **paperclip** attaches up to ten text files to the next turn. Each file must fit 128,000 bytes and 22,000 characters. The combined text limit is also 22,000 characters. Binary, oversized or unreadable selections stop the request. Invalid UTF-8 produces a warning. A completed reply clears the selection. Open **Settings → Files & permissions** for command help.
 
 For larger supported documents, select **Search passages** in the attachment row. This uses a temporary index for those files instead of full-text attachment input or the active collection. A saved answer can quote the selected text.
@@ -108,7 +112,7 @@ The default data root is `data/` next to the application. Set `LYNX_DATA_DIR` be
 
 Profile names, lock status and minimal unlock metadata are visible. SQLite data, settings, indexes, note contents, imported assets and audit records use a per-profile vault. Original documents, previous copies and operating system storage remain separate. [Review the security boundaries](docs/PROFILE_SECURITY.md#what-stays-outside) and [test a restore](docs/MIGRATION.md#restore-a-backup) before relying on a backup.
 
-Diagnostics stay in memory. The managed model runs with offline flags, and speech initialization requests the ONNX Runtime telemetry opt-out before loading Piper. A network alert during a previous review remains unattributed. See [offline behavior and the open alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert).
+Diagnostics stay in memory. The managed model runs with offline flags. Both clients set `ORT_DISABLE_TELEMETRY=1` before native imports for supported ONNX Runtime builds. Speech stays lazy and also calls the runtime opt-out before loading Piper. A previous network alert remains unattributed. See [offline behavior and the open alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert).
 
 **Settings → Diagnostics** shows in-memory timings, generation counts, context usage and server throughput when reported. See [performance](docs/PERFORMANCE.md), [project status](PROJECT_STATUS.md) and the [changelog](CHANGELOG.md).
 

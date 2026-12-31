@@ -5,22 +5,116 @@ from __future__ import annotations
 import builtins
 import os
 import socket
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from lynx_core import model_server
-from lynx_core.model_http import request_json
+from lynx_core import isolated, model_server
+from lynx_core.model_http import Cancellation, request_json
 from lynx_core.semantic_memory import LocalEmbeddings
+from lynx_core.session_process import start_child
 from lynx_core.settings import LynxSettings
 from lynx_core.text_to_speech import PiperSynthesizer, find_installed_voice_models
 from lynx_core.wikipedia_tool import extract_wikipedia_query
 from tests.local_http import server
 
 
+_SPEECH_PROBE = """
+import importlib
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+
+check = unittest.TestCase()
+key = "ORT_DISABLE_TELEMETRY"
+check.assertEqual(os.environ.get(key, "absent"), sys.argv[2])
+native = {"onnxruntime", "piper"}
+check.assertTrue(native.isdisjoint(sys.modules))
+imports = []
+
+def observe(event, args):
+    if event == "import" and args[0].partition(".")[0] in native:
+        imports.append((args[0], os.environ.get(key)))
+
+sys.addaudithook(observe)
+importlib.import_module(sys.argv[1])
+check.assertEqual(os.environ.get(key), "1")
+from lynx_core.text_to_speech import PiperSynthesizer, find_installed_voice_models
+
+home = Path.home()
+empty = home / "empty.onnx"
+empty.touch()
+empty.with_suffix(".onnx.json").write_text("{}")
+synth = PiperSynthesizer(empty)
+check.assertEqual(find_installed_voice_models(voice_directory=home), [str(empty)])
+check.assertIsNone(synth.availability_error())
+check.assertFalse(imports)
+check.assertTrue(native.isdisjoint(sys.modules))
+
+# Change the setting again after startup. Even a failing configuration
+# should exercise both real libraries under the pre-import policy.
+os.environ[key] = "0"
+with check.assertRaises((KeyError, ValueError, TypeError, RuntimeError, OSError)):
+    synth.initialize()
+check.assertIsNone(synth._voice)
+check.assertEqual(os.environ[key], "1")
+check.assertEqual({flag for _, flag in imports}, {"1"})
+check.assertEqual(imports[0][0], "onnxruntime")
+check.assertIn("onnxruntime.capi.onnxruntime_pybind11_state", sys.modules)
+check.assertTrue(callable(sys.modules["onnxruntime"].disable_telemetry_events))
+check.assertTrue(callable(sys.modules["piper"].PiperVoice.load))
+time.sleep(1)
+# Runtime shutdown may remove a session file. Inspect it before exit too.
+for item in home.rglob("*"):
+    name = item.name.casefold()
+    check.assertNotIn(name, {".onnxruntime", "deviceid", "onnxruntime.db"})
+    check.assertFalse(name.startswith("onnxruntime.db-") or name.endswith(".ses"))
+"""
+
+
 class OfflineDefaults(unittest.TestCase):
+    def test_042_real_speech_startup_discovery_and_failed_initialization(self):
+        for entry in ("lynx", "lynx_gui", "lynx_core.text_to_speech"):
+            for initial in ("absent", "0"):
+                with self.subTest(entry=entry, initial=initial), TemporaryDirectory() as folder:
+                    home = Path(folder).resolve()
+                    env = dict(os.environ, HOME=str(home), TMPDIR=str(home), QT_QPA_PLATFORM="offscreen",
+                               LYNX_DATA_DIR=str(home / "data"), XDG_RUNTIME_DIR=str(home))
+                    for name in ("CACHE", "CONFIG", "STATE", "DATA"):
+                        env[f"XDG_{name}_HOME"] = str(home / name.lower())
+                    env.pop("ORT_DISABLE_TELEMETRY", None)
+                    if initial != "absent":
+                        env["ORT_DISABLE_TELEMETRY"] = initial
+                    subprocess.run(
+                        [sys.executable, "-B", "-c", _SPEECH_PROBE, entry, initial],
+                        cwd=Path(__file__).resolve().parents[1], env=env, stdin=subprocess.DEVNULL,
+                        timeout=45, check=True,
+                    )
+                    names = {item.name.casefold() for item in home.rglob("*")}
+                    self.assertTrue(names.isdisjoint({".onnxruntime", "deviceid", "onnxruntime.db", ".ses"}))
+                    self.assertFalse(any(n.startswith("onnxruntime.db-") or n.endswith(".ses") for n in names))
+
+    def test_042_children_override_conflicting_runtime_policy(self):
+        with patch.dict(os.environ, ORT_DISABLE_TELEMETRY="0"):
+            with patch.object(model_server.subprocess, "Popen") as launch:
+                model_server._start_process(LynxSettings(), "")
+                self.assertEqual(launch.call_args.kwargs["env"]["ORT_DISABLE_TELEMETRY"], "1")
+            with (patch.object(isolated.subprocess, "Popen") as launch,
+                  patch.object(isolated, "_exchange", return_value=b"{}")):
+                launch.return_value.__enter__.return_value.returncode = 0
+                isolated.run_isolated("txt", b"", Cancellation())
+                self.assertEqual(launch.call_args.kwargs["env"]["ORT_DISABLE_TELEMETRY"], "1")
+            check = "import os, sys; sys.exit(os.environ.get('ORT_DISABLE_TELEMETRY') != '1')"
+            with start_child([sys.executable, "-B", "-S", "-c", check], pass_fds=()) as child:
+                self.assertEqual(child.wait(timeout=10), 0)
+            self.assertEqual(os.environ["ORT_DISABLE_TELEMETRY"], "0")
+
     def test_041_discovery_and_default_settings_need_no_runtime_or_network(self):
         real_import = builtins.__import__
 

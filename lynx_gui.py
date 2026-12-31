@@ -8,6 +8,9 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+# Apply the process-wide runtime opt-out before loading native dependencies.
+from lynx_core import __version__
+
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QImage, QTextCursor
 from PySide6.QtWidgets import (
@@ -26,7 +29,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from lynx_core import __version__
 from lynx_core.active_memory import ActiveMemory
 from lynx_core.appearance import Appearance
 from lynx_core.appearance_dialog import AppearanceDialog

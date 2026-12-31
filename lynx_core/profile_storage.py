@@ -260,6 +260,9 @@ class ProfileSession:
                  *, root: Path):
         self.profile = profile
         self.root = root
+        # A restore can contain identical collection and passage IDs. Live
+        # citation handles belong only to the unlock that issued them.
+        self.source_authority = object()
         self.model_alive: Callable[[str, int], bool] | None = None
         self.model_token = ""
         self.directory = directory

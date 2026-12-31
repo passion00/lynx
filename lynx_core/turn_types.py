@@ -138,6 +138,7 @@ class Citation:
     handle: str = field(default_factory=identifier)
     attachment: TemporarySource | None = field(default=None, repr=False)
     filename: str = field(default="", repr=False)
+    authority: object | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

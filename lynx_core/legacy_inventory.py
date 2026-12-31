@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from lynx_core.paths import PROJECT_ROOT
 from lynx_core.profile_storage import ProfileError, in_profile_storage
 
 DATABASES = ("lynx.db", "sources/index.sqlite3")
@@ -104,6 +105,17 @@ class LegacyFile:
         return content
 
 
+def _origin(base: Path, root: Path, project: Path, project_root: Path | None) -> str:
+    """A filename or a matching audit count cannot identify an installation."""
+    if base == project / "playground":
+        return "project"
+    if project_root is not None and base == project_root / "playground":
+        return "identified"
+    if root == project / "data" and base == root / "playground":
+        return "data"
+    return "suggested"
+
+
 @dataclass(frozen=True, repr=False)
 class LegacyInventory:
     root: Path
@@ -111,18 +123,33 @@ class LegacyInventory:
     files: tuple[LegacyFile, ...]
     playgrounds: tuple[Path, ...]
     directories: tuple[tuple[Path, int, int], ...]
+    project: Path = PROJECT_ROOT
+    unavailable: tuple[Path, ...] = ()
 
     @property
     def names(self) -> tuple[str, ...]:
         return tuple(item.name for item in self.files)
 
-    def select(self, playground: Path | None) -> tuple[LegacyFile, ...]:
-        if len(self.playgrounds) > 1 and playground is None:
-            raise ProfileError("Choose the original playground. Files from different roots cannot be combined.")
+    def origin(self, base: Path) -> str:
+        return _origin(base, self.root, self.project, self.project_root)
+
+    @property
+    def needs_choice(self) -> bool:
+        return (bool(self.unavailable) or len(self.playgrounds) > 1
+                or any(self.origin(base) == "suggested" for base in self.playgrounds))
+
+    def select(self, playground: Path | None, *, omit_playground: bool = False) -> tuple[LegacyFile, ...]:
+        if omit_playground and playground is not None:
+            raise ProfileError("Choose a playground or omit it, not both.")
+        if self.needs_choice and playground is None and not omit_playground:
+            raise ProfileError("Choose the original playground or explicitly leave playground files out.")
         if playground is not None and playground not in self.playgrounds:
             raise ProfileError("Choose a playground from the reviewed inventory.")
-        return tuple(item for item in self.files if not item.name.startswith("playground/")
-                     or playground is None or item.path.is_relative_to(playground))
+        selected = tuple(item for item in self.files if not item.name.startswith("playground/")
+                         or not omit_playground and (playground is None or item.path.is_relative_to(playground)))
+        if not selected:
+            raise ProfileError("No legacy files selected.")
+        return selected
 
 
 def inventory(root: Path, project: Path, project_root: Path | None = None, *,
@@ -130,14 +157,16 @@ def inventory(root: Path, project: Path, project_root: Path | None = None, *,
     """List metadata only. Do not read chat contents, parse files or consult permission logs."""
     files = []
     playgrounds = []
+    unavailable = []
     directories = []
     visited = set()
     budget = 10_000
-    candidates = [project / "playground", root / "playground"]
-    if root.name == "data":
-        candidates.append(root.parent / "playground")
+    candidates = [project / "playground"]
     if project_root is not None:
         candidates.append(project_root / "playground")
+    candidates.append(root / "playground")
+    if root.name == "data":
+        candidates.append(root.parent / "playground")
 
     def scan(base: Path, prefix: str) -> None:
         nonlocal budget
@@ -198,14 +227,27 @@ def inventory(root: Path, project: Path, project_root: Path | None = None, *,
         if (root.is_relative_to(base) or base.is_relative_to(root) and base != root / "playground"
                 or in_profile_storage(base) or ".." in base.parts or not base.is_absolute()):
             raise ProfileError(_UNSAFE)
+        manual = project_root is not None and base == project_root / "playground"
+        suggested = _origin(base, root, project, project_root) == "suggested"
+        start, folders = len(files), len(directories)
         try:
-            with directory(base):
-                pass
-        except FileNotFoundError:
-            if project_root is not None and base == project_root / "playground":
-                raise ProfileError("The selected old project has no playground folder.") from None
+            try:
+                with directory(base):
+                    pass
+            except FileNotFoundError:
+                if manual:
+                    raise ProfileError("The selected old project has no playground folder.") from None
+                continue
+            scan(base, "playground/")
+        except (OSError, ProfileError):
+            if not suggested:
+                raise
+            # An untrusted suggestion may itself be a link or contain
+            # unreadable entries. Never offer a partial list for selection.
+            del files[start:]
+            del directories[folders:]
+            unavailable.append(base)
             continue
-        scan(base, "playground/")
         playgrounds.append(base)
 
     names = {item.name for item in files}
@@ -214,7 +256,7 @@ def inventory(root: Path, project: Path, project_root: Path | None = None, *,
             raise ProfileError("Legacy SQLite sidecars have no matching database.")
         if (db + "-wal" in names) != (db + "-shm" in names):
             raise ProfileError("Incomplete SQLite sidecars. Close the old client and use a consistent copy.")
-    if not files:
+    if not files and moved is None:
         raise ProfileError("No legacy data found.")
     return LegacyInventory(root, project_root, tuple(sorted(files, key=lambda item: str(item.path))),
-                           tuple(playgrounds), tuple(sorted(directories)))
+                           tuple(playgrounds), tuple(sorted(directories)), project, tuple(unavailable))

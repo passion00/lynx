@@ -75,10 +75,17 @@ def write_backup(source, profile: Profile, password: str, destination: Path, *,
         key = os.urandom(32)
         with closing(open_database(snapshot_path, key, create=True)) as target:
             snapshot(source, target)
-            if legacy_snapshots:
+            if legacy_snapshots is not None:
                 # Preserve original SQLite pages only in the protected migration
-                # archive. No original schema is ever executed during restore.
+                # archive. Even an installation with no database needs an
+                # archive distinct from an ordinary backup of the live vault.
                 with target:
+                    proof = target.execute("SELECT content FROM lynx_objects WHERE category='legacy_cleanup' "
+                                           "AND name='manifest'").fetchone()
+                    if not proof:
+                        raise ProfileError("Cannot create a migration archive without the inventory proof.")
+                    target.execute("INSERT INTO lynx_objects VALUES('legacy_archive','inventory',?)",
+                                   (hashlib.sha256(proof[0]).digest(),))
                     target.executemany("INSERT INTO lynx_objects VALUES('legacy_snapshot',?,?)",
                                        list(legacy_snapshots.items()))
             validate_database(target, profile.identifier)

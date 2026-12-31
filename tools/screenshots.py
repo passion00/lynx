@@ -143,6 +143,14 @@ def capture(folder: Path, width: int, height: int, *, reasoning: bool = False,
                     form.playground.showPopup()
                     shot("playgrounds")
                     shell.pages.back()
+                    form.omit.click()
+                    form.name.setText("Ada")
+                    form.new.setText(uuid4().hex)
+                    form.apply.click()  # Missing confirmation. No adoption should start.
+                    if (shell.busy or not form.omit.isChecked() or not form.unprotected.isVisible()
+                            or form.unprotected.isChecked() or form.new.text() or form.confirm.text()):
+                        raise RuntimeError("Expected an empty password retry with a separate choice")
+                    shot("protection-retry")
                     form.cancel.click()
                     if legacy.list_profiles() or (legacy.root / "backups").exists():
                         raise RuntimeError("Inventory preview changed the catalog")

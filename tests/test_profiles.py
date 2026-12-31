@@ -584,6 +584,20 @@ else:
                     self.assertTrue(lynx.run_chat())
                     self.assertEqual(out.getvalue().endswith("\x1b[2J\x1b[H"), interactive and terminal != "dumb")
 
+    def test_042_cli_creation_retry_requires_password_or_a_separate_choice(self) -> None:
+        for response in ("", "OPEN"):
+            with (patch("lynx.read_user_input", side_effect=["c", "", "c", "New", response, "q"]),
+                  patch("lynx._password", side_effect=[self.password, self.password, ""]),
+                  patch("builtins.print")):
+                result = lynx.select_profile(self.store)
+            if not response:
+                self.assertIsNone(result)
+                self.assertFalse(self.store.list_profiles())
+            else:
+                with closing(result):
+                    self.assertFalse(result.profile.protected)
+                    self.assertEqual(result.profile.name, "New")
+
     def test_cli_selection_never_starts_a_session_on_rejected_password(self) -> None:
         p = self.store.create("Console", self.password)
         with (patch("lynx.read_user_input", side_effect=["1", "1", "q"]),

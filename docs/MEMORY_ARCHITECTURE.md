@@ -1,6 +1,6 @@
 # Memory architecture
 
-Lynx 0.4.1 separates the visible transcript, the context sent on one turn, explicitly selected documents and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
+Lynx 0.4.2 separates the visible transcript, the context sent on one turn, explicitly selected documents and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
 
 ## Session ownership
 
@@ -17,6 +17,8 @@ The picker reads public catalog metadata. Only explicit unlock binds a profile s
 ### Selected documents
 
 The active database stores named roots, file identity, revision, content digest, original passages, location labels, normalized terms and optionally FTS5 entries. Entering a profile starts with no collection selected. Chats and saved facts never become a project collection automatically. The document index does not use the embedding endpoint. Temporary passage attachments use an in-memory index and are re-read only through a current reference.
+
+For [adopted private notes](MIGRATION.md#check-indexed-notes), `private_sources.py` stores the verified correspondence or an unresolved entry in an encrypted profile object. This preserves the original document rows. A restore keeps these bindings and receives a fresh identity. Collection access uses a virtual note permission check, reads from the bound session and verifies the bytes. Unresolved entries produce `Collection.issues` and cannot supply passages. Citation handles carry an in-memory token specific to an unlock, so identical document and passage IDs in another copy do not transfer access.
 
 Calculations filter whole rows before the passage limit, track the collection generation, and check for changes to the set of files. The application checks permission, no-follow containment, metadata and digest before reusing a passage. It checks again before returning an answer or displaying an excerpt. A refresh owns a collection generation number. Clearing, disabling, removing or starting a new refresh invalidates earlier writers. The final generation check occurs under the same SQLite write lock as the update. Removing a collection cascades to its documents and passages. A cancelled refresh may retain already committed documents.
 

@@ -81,6 +81,7 @@ def _password(prompt: str) -> str:
 
 def select_profile(store: ProfileStore) -> ProfileSession | None:
     """Resolve only catalog names until a profile has been explicitly unlocked."""
+    protection_requested = False
     while True:
         profiles = store.list_profiles()
         for index, profile in enumerate(profiles, 1):
@@ -103,10 +104,19 @@ def select_profile(store: ProfileStore) -> ProfileSession | None:
                 print("An empty password allows anyone to reopen this profile. "
                       "Losing a password permanently loses access. There is no reset or recovery.")
                 password = _password("Optional password: ")
-                if password and _password("Confirm password: ") != password:
-                    raise ProfileError("Passwords do not match.")
-                profile = store.create(name, password)
-                return store.unlock(profile.identifier, password)
+                try:
+                    if password:
+                        protection_requested = True
+                        if _password("Confirm password: ") != password:
+                            raise ProfileError("Passwords do not match.")
+                    elif protection_requested:
+                        choice = read_user_input("Type OPEN to create without a password or Enter to cancel: ")
+                        if choice != "OPEN":
+                            continue
+                    profile = store.create(name, password)
+                    return store.unlock(profile.identifier, password)
+                finally:
+                    del password
             if choice.isdecimal() and len(choice) <= 6 and 1 <= int(choice) <= len(profiles):
                 profile = profiles[int(choice) - 1]
                 return store.unlock(profile.identifier, _password("Password: ") if profile.protected else "")

@@ -115,7 +115,8 @@ def _start_process(current: LynxSettings, token: str) -> subprocess.Popen:
             key: value for key, value in os.environ.items()
             if not key.startswith("LLAMA_ARG_") and key.upper() not in excluded
         }
-        environment.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1")
+        environment.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1",
+                           DO_NOT_TRACK="1", ORT_DISABLE_TELEMETRY="1")
         if read_fd is not None:
             return start_child(command, cwd=LLAMA_CPP_DIR, pass_fds=(read_fd,), env=environment)
         return subprocess.Popen(

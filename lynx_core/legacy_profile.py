@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import struct
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
 from uuid import uuid4
@@ -18,10 +20,12 @@ from lynx_core.document_store import _SCHEMA
 from lynx_core.legacy_database import LegacyDatabase, read_legacy_database
 from lynx_core.legacy_inventory import CHANGED, DATABASES, LegacyFile, LegacyInventory, directory, inventory
 from lynx_core.paths import PROJECT_ROOT
+from lynx_core.private_sources import SourceBindings, bind_sources
 from lynx_core.profile_backup import atomic_move
 from lynx_core.profile_storage import DB_ERRORS, ProfileError, ProfileSession
 
-_PROOF = "No complete v0.4.1 migration proof. Keep the original files and the migration backup."
+_FORMAT = "lynx-legacy-042"
+_PROOF = "No complete v0.4.2 migration proof. Keep the original files and the migration backup."
 _RECOVERY = "Cleanup interrupted. Preserve remaining originals, hidden cleanup files and the verified backup."
 MISSING_NOTES = (
     "The old audit is incomplete or shows more playground saves than files. "
@@ -45,6 +49,20 @@ def legacy_inventory(root: Path, project_root: Path | None = None) -> LegacyInve
 
 def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _lock_input(stream: BinaryIO, *, removing: bool = False) -> None:
+    """Keep a writer from reserving SQLite's main file during immutable reads."""
+    try:
+        if removing:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Linux open-file-description locks survive other descriptors
+        # closing. A whole-file read lock conflicts with SQLite's reserved
+        # writer byte, even with BEGIN IMMEDIATE before a journal exists.
+        fcntl.fcntl(stream, fcntl.F_OFD_SETLK,
+                    struct.pack("@hhqqi4x", fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0))
+    except (AttributeError, OSError):
+        raise ProfileError("Cannot lock all legacy files. Stop writers and keep the originals.") from None
 
 
 def _missing_notes(files: tuple[LegacyFile, ...]) -> bool:
@@ -91,17 +109,31 @@ def _missing_notes(files: tuple[LegacyFile, ...]) -> bool:
 
 
 def cleanup_supported(manifest: bytes) -> bool:
-    """Flat v0.4.0 manifests, partial selections and WAL snapshots cannot authorize deletion."""
+    """Older proofs cannot distinguish a guessed folder from an identified project."""
     try:
         proof = json.loads(manifest)
-        if not isinstance(proof, dict) or proof.get("format") != "lynx-legacy-041":
+        if not isinstance(proof, dict) or proof.get("format") != _FORMAT:
             return False
         files = proof.get("files")
         return (proof.get("complete") is True and isinstance(files, dict) and bool(files)
                 and isinstance(proof.get("snapshots"), dict)
+                and isinstance(proof.get("locations"), dict) and isinstance(proof.get("sources"), str)
+                and proof.get("selection") in ("none", "data", "project", "identified")
                 and not any(db + suffix in files for db in DATABASES for suffix in ("-wal", "-shm")))
     except (TypeError, ValueError, RecursionError):
         return False
+
+
+def _locations(review: LegacyInventory) -> dict:
+    # These hashes can only reject a fresh, locally obtained inventory.
+    # Never construct a path or select a folder from archived metadata.
+    return {
+        "project": _hash(os.fsencode(review.project)),
+        "identified": _hash(os.fsencode(review.project_root)) if review.project_root else None,
+        "roots": [[_hash(os.fsencode(path)), review.origin(path)] for path in review.playgrounds],
+        "directories": [[_hash(os.fsencode(path)), device, inode]
+                        for path, device, inode in review.directories],
+    }
 
 
 @dataclass(repr=False)
@@ -112,16 +144,19 @@ class Migration:
     databases: dict[str, LegacyDatabase]
     snapshots: dict[str, bytes]
     missing_notes: bool
+    selection: str
+    sources: SourceBindings
 
     def manifest(self) -> bytes:
         # Bind roots, identities, committed data and independent snapshots.
         # Never use a path read from a manifest as filesystem authority.
         proof = {
-            "format": "lynx-legacy-041",
-            "complete": len(self.review.playgrounds) <= 1 and not self.missing_notes,
-            "roots": [_hash(os.fsencode(path)) for path in self.review.playgrounds],
-            "directories": [[_hash(os.fsencode(path)), device, inode]
-                            for path, device, inode in self.review.directories],
+            "format": _FORMAT,
+            "complete": (not self.review.needs_choice and not self.missing_notes
+                         and self.selection != "omitted" and not self.sources.incomplete),
+            "selection": self.selection,
+            "locations": _locations(self.review),
+            "sources": _hash(self.sources.encode()),
             "files": {item.name: [_hash(os.fsencode(item.path)), item.stamp, self.digests[item.name]]
                       for item in self.files},
             "snapshots": {name: _hash(content) for name, content in self.snapshots.items()},
@@ -140,6 +175,10 @@ class Migration:
             raise ProfileError(_PROOF)
         for database in self.databases.values():
             database.verify(db, allow_new=allow_new)
+        binding = db.execute("SELECT content FROM lynx_objects WHERE category='legacy' "
+                             "AND name='sources'").fetchone()
+        if not binding or binding[0] != self.sources.encode():
+            raise ProfileError(_PROOF)
         for item in self.files:
             if item.database_file:
                 continue
@@ -148,6 +187,10 @@ class Migration:
             if not row or _hash(row[0]) != self.digests[item.name]:
                 raise ProfileError("An imported file is missing or changed. Keep the originals.")
         if archive:
+            seal = db.execute("SELECT content FROM lynx_objects WHERE category='legacy_archive' "
+                              "AND name='inventory'").fetchone()
+            if not seal or seal[0] != hashlib.sha256(self.manifest()).digest():
+                raise ProfileError(_PROOF)
             stored = {r[0]: _hash(r[1]) for r in db.execute(
                 "SELECT name,content FROM lynx_objects WHERE category='legacy_snapshot'"
             )}
@@ -159,16 +202,25 @@ class Migration:
 
 @contextmanager
 def prepare_legacy(root: Path, review: LegacyInventory, playground: Path | None = None, *,
-                   allow_missing_notes: bool = False) -> Iterator[Migration]:
+                   allow_missing_notes: bool = False, omit_playground: bool = False) -> Iterator[Migration]:
     """Preflight every input before staging anything. Keep both SQLite read snapshots pinned."""
     if review != legacy_inventory(root, review.project_root):
         raise ProfileError(CHANGED)
-    files = review.select(playground)
+    files = review.select(playground, omit_playground=omit_playground)
+    selection = "omitted" if omit_playground else "none"
+    if review.playgrounds and not omit_playground:
+        selection = review.origin(playground or review.playgrounds[0])
     missing_notes = _missing_notes(files)
     if missing_notes and allow_missing_notes is not True:
         raise ProfileError(MISSING_NOTES)
-    digests = {item.name: item.digest() for item in files}
     with ExitStack() as stack:
+        # A WAL reader uses SQLite's own snapshot protocol. For a quiescent
+        # database, acquire the lock before even opening it for hashing.
+        names = {item.name for item in files}
+        for item in files:
+            if item.name in DATABASES and item.name + "-wal" not in names:
+                _lock_input(stack.enter_context(item.open(check_after=False)))
+        digests = {item.name: item.digest() for item in files}
         databases = {}
         for item in files:
             if item.name in DATABASES:
@@ -187,7 +239,9 @@ def prepare_legacy(root: Path, review: LegacyInventory, playground: Path | None 
             snapshots = {name: db.protected_copy() for name, db in databases.items()}
         except (OverflowError, MemoryError):
             raise ProfileError("Not enough memory for a complete legacy SQLite snapshot.") from None
-        migration = Migration(review, files, digests, databases, snapshots, missing_notes)
+        documents = databases.get("sources/index.sqlite3")
+        sources = bind_sources(documents.source if documents else None, review, files, digests)
+        migration = Migration(review, files, digests, databases, snapshots, missing_notes, selection, sources)
         migration.check()
         yield migration
 
@@ -205,6 +259,8 @@ def import_legacy(migration: Migration, db) -> None:
                 if not item.database_file:
                     content = item.content(migration.digests[item.name])
                     db.execute("INSERT INTO lynx_objects VALUES(?,?,?)", (*item.object_key, content))
+            db.execute("INSERT INTO lynx_objects VALUES('legacy','sources',?)",
+                       (migration.sources.encode(),))
             db.execute("INSERT INTO lynx_objects VALUES('legacy_cleanup','manifest',?)",
                        (migration.manifest(),))
             migration.verify(db)
@@ -223,18 +279,29 @@ class _Removal:
     temporary: Path
     moved: bool = False
     removed: bool = False
+    changed_at: int | None = None
 
     def move(self) -> None:
         source = Path(self.item.path.name)
         self.item.check(os.stat(source, dir_fd=self.parent, follow_symlinks=False))
         atomic_move(source, self.temporary, directory_fd=self.parent)
         self.moved = True
+        self.changed_at = os.fstat(self.stream.fileno()).st_ctime_ns
         self.check_identity()
 
     def check_identity(self) -> None:
         info = os.stat(self.temporary, dir_fd=self.parent, follow_symlinks=False)
         if ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != self.item.stamp[:4]
-                or info.st_nlink != 1):
+                or info.st_nlink != 1 or info.st_ctime_ns != self.changed_at):
+            raise ProfileError(CHANGED)
+
+    def check_bytes(self, digest: str) -> None:
+        self.stream.seek(0)
+        if hashlib.file_digest(self.stream, "sha256").hexdigest() != digest:
+            raise ProfileError(CHANGED)
+        info = os.fstat(self.stream.fileno())
+        if ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != self.item.stamp[:4]
+                or info.st_nlink != int(not self.removed)):
             raise ProfileError(CHANGED)
 
     def rollback(self) -> None:
@@ -251,19 +318,23 @@ class _Removal:
             atomic_move(self.temporary, Path(self.item.path.name), directory_fd=self.parent)
 
 
-def _remove_verified(migration: Migration, session: ProfileSession, check_backup: Callable[[], None]) -> None:
-    """Acquire every descriptor before the first rename. Roll back failures without replacing files."""
+def _remove_verified(review: LegacyInventory, session: ProfileSession, backup,
+                     check_backup: Callable[[], None]) -> None:
+    """Lock each input before reopening any database. Roll back without replacing files."""
     with ExitStack() as stack:
         removals = []
         parents = {}
-        for item in migration.files:
+        for item in review.files:
             if item.path.parent not in parents:
                 parents[item.path.parent] = stack.enter_context(directory(item.path.parent))
             parent = parents[item.path.parent]
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             stream = stack.enter_context(os.fdopen(os.open(item.path.name, flags, dir_fd=parent), "rb"))
             item.check(os.fstat(stream.fileno()))
+            _lock_input(stream, removing=True)
             removals.append(_Removal(item, parent, stream, Path(".lynx-cleanup-" + uuid4().hex)))
+        migration = stack.enter_context(prepare_legacy(review.root, review))
+        migration.verify(backup, archive=True)
         migration.check()
         with closing(session.connect()) as live:
             try:
@@ -274,10 +345,8 @@ def _remove_verified(migration: Migration, session: ProfileSession, check_backup
                     for removal in removals:
                         removal.move()
                     for removal in removals:
-                        if hashlib.file_digest(removal.stream, "sha256").hexdigest() != migration.digests[removal.item.name]:
-                            raise ProfileError(CHANGED)
+                        removal.check_bytes(migration.digests[removal.item.name])
                     moved = {r.item.path.parent / r.temporary: r.item for r in removals}
-                    review = migration.review
                     if inventory(review.root, PROJECT_ROOT, review.project_root, moved=moved) != review:
                         raise ProfileError(CHANGED)
                     check_backup()
@@ -287,6 +356,13 @@ def _remove_verified(migration: Migration, session: ProfileSession, check_backup
                         removal.removed = True
                     for parent in parents.values():
                         os.fsync(parent)
+                    check_backup()
+                    # No new originals, directory swaps, aliases or writes
+                    # through still-open descriptors during the unlink pass.
+                    if inventory(review.root, PROJECT_ROOT, review.project_root, moved={}) != replace(review, files=()):
+                        raise ProfileError(CHANGED)
+                    for removal in removals:
+                        removal.check_bytes(migration.digests[removal.item.name])
                     check_backup()
                     live.execute("DELETE FROM lynx_objects WHERE category='legacy_cleanup'")
             except BaseException:
@@ -309,8 +385,18 @@ def cleanup_legacy(root: Path, session: ProfileSession, backup, *, check_backup:
     if not manifest or not saved or manifest != saved[0] or not cleanup_supported(manifest):
         raise ProfileError(_PROOF)
     review = legacy_inventory(root, project_root)
+    proof = json.loads(manifest)
+    if review.needs_choice or proof.get("locations") != _locations(review):
+        raise ProfileError(_PROOF)
     if any(item.database_file and item.name not in DATABASES for item in review.files):
         raise ProfileError("SQLite sidecars are present. Keep the originals and close the old client.")
-    with prepare_legacy(root, review) as migration:
-        migration.verify(backup, archive=True)
-        _remove_verified(migration, session, check_backup)
+    # Reject replacements before opening a newly discovered file, even
+    # if its name and byte count happen to match a previously adopted note.
+    files = proof["files"]
+    if set(files) != set(review.names) or any(
+        not isinstance(files[item.name], list)
+        or files[item.name][:2] != [_hash(os.fsencode(item.path)), list(item.stamp)]
+        for item in review.files
+    ):
+        raise ProfileError("Legacy files or database schema changed. Keep the originals.")
+    _remove_verified(review, session, backup, check_backup)

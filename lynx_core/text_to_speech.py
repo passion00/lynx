@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import queue
 import re
 import shutil
 import subprocess
-import os
 import threading
 import wave
 from collections.abc import Callable
@@ -154,12 +154,15 @@ class PiperSynthesizer:
         return None
 
     def initialize(self) -> None:
+        # Reassert the startup policy if an embedding host changed the
+        # environment between discovery and the first actual voice request.
+        os.environ["ORT_DISABLE_TELEMETRY"] = "1"
         error = self.availability_error()
         if error:
             raise RuntimeError(error)
         if self._voice is None:
             # Keep both native libraries out of discovery and disabled sessions.
-            # Apply the process-wide opt-out before Piper constructs an ONNX session.
+            # Also disable events through the runtime API before Piper loads.
             import onnxruntime
 
             disable = getattr(onnxruntime, "disable_telemetry_events", None)

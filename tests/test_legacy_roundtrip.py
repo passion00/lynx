@@ -17,6 +17,8 @@ from uuid import uuid4
 from lynx_core.database import LynxDatabase
 from lynx_core.document_store import DocumentStore
 from lynx_core.file_tools import read_text_file_content, write_playground_file
+from lynx_core.legacy_inventory import LegacyFile
+from lynx_core.legacy_profile import cleanup_supported
 from lynx_core.memory_retriever import ranked_memories
 from lynx_core.model_http import Cancellation
 from lynx_core.permission_manager import PermissionKind, PermissionManager
@@ -132,11 +134,12 @@ class LegacyRoundTrip(unittest.TestCase):
         for path, data in self.originals.items():
             self.assertTrue(path.read_bytes() == data)
 
-    def check_copies(self, *, sources: bool = False, minimal: bool = False) -> None:
+    def check_copies(self, *, sources: bool = False, minimal: bool = False,
+                     playground: Path | None = None) -> None:
         review = self.store.legacy_inventory()
         self.assertEqual(review.playgrounds, (self.project / "playground",))
         self.assertIn("playground/gezi/İzmir.txt", review.names)
-        profile = self.store.adopt("İpek", self.password, inventory=review)
+        profile = self.store.adopt("İpek", self.password, inventory=review, playground=playground)
         archive, = (self.root / "backups").glob("*.lynx")
         with self.assertRaises(ProfileError):
             self.store.restore(archive, "wrong", "Copy")
@@ -214,7 +217,248 @@ class LegacyRoundTrip(unittest.TestCase):
         destination = self.home / "new project"
         destination.mkdir()
         with patch("lynx_core.legacy_profile.PROJECT_ROOT", destination):
-            self.check_copies()
+            # The previous fixture treated the sole sibling of data/ as
+            # consent. Check refusal first, then exercise the full round trip.
+            with self.assertRaisesRegex(ProfileError, "Choose"):
+                self.store.adopt("İpek", self.password, inventory=self.store.legacy_inventory())
+            self.assertFalse(self.store.list_profiles())
+            self.assertFalse((self.root / "backups").exists())
+            self.unchanged()
+            self.check_copies(playground=self.project / "playground")
+
+    def test_042_unrelated_sibling_refusal_and_omission_never_read_it(self) -> None:
+        root = self.home / "foreign" / "data"
+        store = ProfileStore(root)
+        with closing(LynxDatabase(root / "lynx.db")) as db:
+            db.save_message(db.start_conversation(), "user", self.marker)
+        other = root.parent / "playground" / "unrelated.txt"
+        other.parent.mkdir()
+        other.write_bytes(b"Unrelated bytes")
+        before = (root / "lynx.db").read_bytes()
+        original = LegacyFile.open
+
+        def monitored(item, **options):
+            self.assertNotEqual(item.path, other, "An unselected file was opened")
+            return original(item, **options)
+
+        with patch.object(LegacyFile, "open", monitored):
+            review = store.legacy_inventory()
+            self.assertTrue(review.needs_choice)
+            self.assertEqual(review.origin(other.parent), "suggested")
+            for options in ({}, {"inventory": review}, {"inventory": review, "allow_missing_notes": True},
+                            {"inventory": review, "playground": other.parent, "omit_playground": True}):
+                with self.assertRaises(ProfileError):
+                    store.adopt("First", self.password, **options)
+                self.assertFalse(store.list_profiles())
+                self.assertFalse((root / "backups").exists())
+            profile = store.adopt("First", self.password, inventory=review, omit_playground=True)
+            archive, = (root / "backups").glob("*.lynx")
+            restored = store.restore(archive, self.password, "Separate")
+            for copy in (profile, restored):
+                with closing(store.unlock(copy.identifier, self.password)) as session, session.bound():
+                    self.assertIsNone(session.read("playground", other.name))
+                    with closing(LynxDatabase()) as db:
+                        self.assertTrue(db.search_conversations(self.marker))
+                    for project in (None, other.parent.parent):
+                        with self.assertRaises(ProfileError):
+                            store.cleanup_legacy(session, self.password, confirmed=True, project_root=project)
+        self.assertEqual(other.read_bytes(), b"Unrelated bytes")
+        self.assertEqual((root / "lynx.db").read_bytes(), before)
+
+    def test_042_selection_and_matching_audit_count_do_not_prove_ownership(self) -> None:
+        self.root = self.project / "data"
+        self.root.mkdir()
+        self.install()
+        with patch("lynx_core.legacy_profile.PROJECT_ROOT", self.home / "new"):
+            review = self.store.legacy_inventory()
+            with self.assertRaises(ProfileError):
+                self.store.adopt("A", inventory=review)
+            selected = self.project / "playground"
+            profile = self.store.adopt("A", inventory=review, playground=selected)
+            archive, = (self.root / "backups").glob("*.lynx")
+            for copy in (profile, self.store.restore(archive, "", "Another")):
+                with closing(self.store.unlock(copy.identifier)) as session:
+                    self.assertEqual(session.read("playground", "gezi/İzmir.txt"), self.originals[self.note])
+                    if copy == profile:
+                        proof = session.read("legacy_cleanup", "manifest")
+                        self.assertEqual(json.loads(proof)["selection"], "suggested")
+                        self.assertFalse(cleanup_supported(proof))
+                    for parent in (None, self.project):
+                        with self.assertRaises(ProfileError):
+                            self.store.cleanup_legacy(session, "", confirmed=True, project_root=parent)
+            self.unchanged()
+
+    def test_042_unsafe_suggestion_can_only_be_left_out(self) -> None:
+        self.root = self.home / "unrelated" / "data"
+        self.root.mkdir(parents=True)
+        self.store = ProfileStore(self.root)
+        (self.root / "settings.json").write_text("{}")
+        candidate = self.root.parent / "playground"
+        outside = self.home / "outside"
+        outside.mkdir()
+        file = outside / "note.md"
+        file.write_text(self.marker)
+        candidate.symlink_to(outside, target_is_directory=True)
+        review = self.store.legacy_inventory()
+        self.assertEqual(review.unavailable, (candidate,))
+        self.assertFalse(review.playgrounds)
+        self.assertNotIn("playground/note.md", review.names)
+        with self.assertRaises(ProfileError):
+            self.store.legacy_inventory(project_root=self.root.parent)
+        with self.assertRaises(ProfileError):
+            self.store.adopt("A", inventory=review, playground=candidate)
+        profile = self.store.adopt("A", inventory=review, omit_playground=True)
+        with closing(self.store.unlock(profile.identifier)) as session:
+            self.assertIsNone(session.read("playground", file.name))
+            with self.assertRaises(ProfileError):
+                self.store.cleanup_legacy(session, "", confirmed=True)
+        self.assertTrue(candidate.is_symlink())
+        self.assertEqual(file.read_text(), self.marker)
+
+    def test_042_identified_moved_project_must_match_again_at_cleanup(self) -> None:
+        self.root = self.project / "data"
+        self.root.mkdir()
+        self.install()
+        another = self.home / "unrelated" / "playground" / "gezi" / self.note.name
+        another.parent.mkdir(parents=True)
+        another.write_text("other note")
+        with patch("lynx_core.legacy_profile.PROJECT_ROOT", self.home / "new"):
+            review = self.store.legacy_inventory(project_root=self.project)
+            self.assertEqual(review.origin(self.project / "playground"), "identified")
+            owner = self.store.adopt("Owner", self.password, inventory=review)
+            archive, = (self.root / "backups").glob("*.lynx")
+            restored = self.store.restore(archive, self.password, "Copy")
+            with closing(self.store.unlock(owner.identifier, self.password)) as session:
+                for parent in (None, self.home / "unrelated"):
+                    with self.assertRaises(ProfileError):
+                        self.store.cleanup_legacy(session, self.password, confirmed=True, project_root=parent)
+                    self.unchanged()
+                self.store.cleanup_legacy(session, self.password, confirmed=True, project_root=self.project)
+            self.assertFalse(self.note.exists())
+            self.assertFalse(self.history.exists())
+            self.assertEqual(another.read_text(), "other note")
+            with closing(self.store.unlock(restored.identifier, self.password)) as session:
+                self.assertEqual(session.read("playground", "gezi/İzmir.txt"), self.originals[self.note])
+
+    def test_042_previous_proofs_in_both_authenticated_copies_are_ineligible(self) -> None:
+        self.install()
+        profile = self.store.adopt("Owner", self.password)
+        archive, = (self.root / "backups").glob("*.lynx")
+        with closing(self.store.unlock(profile.identifier, self.password)) as session:
+            proof = json.loads(session.read("legacy_cleanup", "manifest"))
+            self.assertTrue(proof["complete"])
+            old = {key: proof[key] for key in ("complete", "files", "snapshots")}
+            old.update(format="lynx-legacy-041", directories=proof["locations"]["directories"],
+                       roots=[item[0] for item in proof["locations"]["roots"]])
+            for data in ({name: entry[-1] for name, entry in old["files"].items()}, old):
+                content = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+                self.assertFalse(cleanup_supported(content))
+                session.put("legacy_cleanup", "manifest", content, replace=True)
+                replacement = self.home / "previous.lynx"
+                with read_backup(archive, self.password, self.store.directory) as (identity, db):
+                    with db:
+                        db.execute("DELETE FROM lynx_objects WHERE category='legacy_archive'")
+                        db.execute("UPDATE lynx_objects SET content=? WHERE category='legacy_cleanup'", (content,))
+                    write_backup(db, identity, self.password, replacement)
+                os.replace(replacement, archive)
+                with self.assertRaisesRegex(ProfileError, "proof"):
+                    self.store.cleanup_legacy(session, self.password, confirmed=True)
+                self.unchanged()
+
+    def test_042_files_only_cleanup_needs_the_complete_migration_archive(self) -> None:
+        store = ProfileStore(self.root)
+        settings = self.root / "settings.json"
+        settings.write_text(json.dumps({"user_name": "Deniz"}))
+        original = self.project / "playground/note.txt"
+        original.parent.mkdir()
+        original.write_text(self.marker)
+        owner = store.adopt("First", self.password)
+        archive, = (self.root / "backups").glob("*.lynx")
+        saved = archive.read_bytes()
+        ordinary = self.home / "ordinary.lynx"
+        incomplete = self.home / "incomplete.lynx"
+        with read_backup(archive, self.password, store.directory) as (identity, db):
+            self.assertFalse(db.execute("SELECT 1 FROM lynx_objects WHERE category='legacy_snapshot'").fetchall())
+            with db:
+                self.assertEqual(db.execute("DELETE FROM lynx_objects WHERE category='playground'").rowcount, 1)
+            write_backup(db, identity, self.password, incomplete)
+        with closing(store.unlock(owner.identifier, self.password)) as session:
+            store.backup(session, self.password, ordinary)
+            for replacement in (ordinary, incomplete):
+                os.replace(replacement, archive)
+                with self.assertRaises(ProfileError):
+                    store.cleanup_legacy(session, self.password, confirmed=True)
+                self.assertEqual(original.read_text(), self.marker)
+                self.assertTrue(settings.is_file())
+            archive.write_bytes(saved)
+            separate = store.restore(archive, self.password, "Copy")
+            store.cleanup_legacy(session, self.password, confirmed=True)
+        self.assertFalse(settings.exists() or original.exists())
+        with closing(store.unlock(separate.identifier, self.password)) as restored:
+            self.assertEqual(restored.read("playground", original.name), self.marker.encode())
+            self.assertEqual(json.loads(restored.read("settings", "desktop"))["user_name"], "Deniz")
+            self.assertFalse(restored.contains("legacy_archive", "inventory"))
+            self.assertFalse(restored.contains("legacy_cleanup", "manifest"))
+
+    def test_042_pending_rollback_mode_writer_blocks_adoption_until_closed(self) -> None:
+        self.install()
+        review = self.store.legacy_inventory()
+        with closing(sqlite3.connect(self.history)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            self.assertFalse(self.history.with_name("lynx.db-journal").exists())
+            with self.assertRaisesRegex(ProfileError, "lock"):
+                self.store.adopt("Owner", self.password, inventory=review)
+            writer.rollback()
+        self.assertFalse(self.store.list_profiles())
+        self.assertFalse((self.root / "backups").exists())
+        self.unchanged()
+        self.check_copies()
+
+    def test_042_cleanup_refuses_writer_alias_and_same_bytes_at_new_identity(self) -> None:
+        self.install()
+        profile = self.store.adopt("Owner")
+        with closing(self.store.unlock(profile.identifier)) as session:
+            with closing(sqlite3.connect(self.history)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(ProfileError, "lock"):
+                    self.store.cleanup_legacy(session, "", confirmed=True)
+                writer.rollback()
+            self.unchanged()
+            alias = self.home / "alias.txt"
+            os.link(self.note, alias)
+            with self.assertRaises(ProfileError):
+                self.store.cleanup_legacy(session, "", confirmed=True)
+            self.note.unlink()
+            self.note.write_bytes(alias.read_bytes())
+            with (patch.object(LegacyFile, "open", side_effect=AssertionError("Opened a replacement")),
+                  self.assertRaises(ProfileError)):
+                self.store.cleanup_legacy(session, "", confirmed=True)
+            self.assertEqual(alias.read_bytes(), self.originals[self.note])
+            self.unchanged()
+
+    def test_042_rollback_does_not_overwrite_concurrent_recreation(self) -> None:
+        self.install()
+        owner = self.store.adopt("Owner")
+        unlink = os.unlink
+        recreated = False
+
+        def write_during_unlink(path, *args, **kwargs):
+            nonlocal recreated
+            unlink(path, *args, **kwargs)
+            if str(path).startswith(".lynx-cleanup-") and not recreated:
+                recreated = True
+                self.note.write_text("new version")
+
+        with closing(self.store.unlock(owner.identifier)) as session:
+            with (patch("lynx_core.legacy_profile.os.unlink", side_effect=write_during_unlink),
+                  self.assertRaisesRegex(ProfileError, "interrupted")):
+                self.store.cleanup_legacy(session, "", confirmed=True)
+            self.assertTrue(recreated)
+            self.assertTrue(session.contains("legacy_cleanup", "manifest"))
+        self.assertEqual(self.note.read_text(), "new version")
+        hidden, = self.note.parent.glob(".lynx-cleanup-*")
+        self.assertEqual(hidden.read_bytes(), self.originals[self.note])
+        self.assertEqual(self.history.read_bytes(), self.originals[self.history])
 
     def test_041_custom_030_without_fts_explicit_moved_root_cleanup(self) -> None:
         self.install(sources=True, fts=False)

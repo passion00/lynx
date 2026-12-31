@@ -12,14 +12,14 @@ from lynx_core.calculation import (
     stated_variable,
 )
 from lynx_core.document_search import (
-    WEEKDAYS, Passage, exercise_number, named_files, primary_terms, record_keywords, record_query,
+    WEEKDAYS, Passage, exercise_number, named_files, record_keywords, record_query,
     record_terms, terms,
 )
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fact_key, fold, tokenize
 from lynx_core.record_selection import (
-    DAILY, GROUPED_NUMBER, UNCERTAIN, RecordLabel, RecordScope, activities, expand_range, record_scope,
-    separate_step,
+    DAILY, GROUPED_NUMBER, RecordLabel, RecordScope, RowRole, activities, ambiguous_heading, expand_range,
+    measurement_fields, record_scope, row_role, separate_step,
 )
 from lynx_core.turn_types import FailureKind, TurnFailure
 from lynx_core.units import AREA_UNITS, UNITS, Unit, fold_units
@@ -45,6 +45,7 @@ _INSTRUCTION = re.compile(
 )
 _NUMBER = re.compile(r"(?<![\w.,])[-+]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:e[+-]?\d+)?", re.I)
 _ROW_NUMBER = re.compile(r"^[^\W\d_]+\s+\d+\s*[:|]")
+_NAMED_ROW = re.compile(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|=]")
 _PRODUCT = r"product|multiply|carp\w*"
 
 
@@ -229,16 +230,27 @@ def record_targets(query: str, task: str) -> frozenset[str]:
     if task not in {"sum", "mean", "difference", "area", "convert"} or terms(query) & WEEKDAYS:
         return frozenset()
     text = fold(query)
-    # Repeated identifiers are independent of the measurements and filenames.
+    # A rectangle has a single subject. It may be named with the dimensions
+    # long before the request for its area. Bind the identifier from the
+    # question for ranking, row selection and the independent inventory scan.
     marked: dict[str, set[str]] = {}
-    for noun, key in re.findall(r"\b([^\W\d_]+) ([a-z]\d*|\d+)\b(?!\.\w+)", text):
+    for noun, key in re.findall(r"\b([^\W\d_]+)\s+([a-z]\d*|\d+)\b(?!\.\w+)", text):
         if terms(noun):
             marked.setdefault(noun, set()).add(key)
-    labels = {f"{noun} {key}" for noun, keys in marked.items() if len(keys) > 1 for key in keys}
+    labels = {f"{noun} {key}" for noun, keys in marked.items()
+              if task == "area" or len(keys) > 1 for key in keys}
+    if task == "area":
+        # Keep explicit area subjects even with a stop word as the noun
+        # or a Turkish possessive suffix attached to the identifier.
+        heading = r"([^\W\d_]+\s+(?:[a-z]\d*|\d+))"
+        panel = (re.search(r"\b(?:area of (?:the )?|alan[i]? )" + heading + r"\b", text)
+                 or re.search(r"\b" + heading + r"(?:['’]?n?in)?\s+alani\w*\b", text))
+        if panel:
+            labels.add(" ".join(panel[1].split()))
+        if len(labels) > 1:
+            raise _question("Which single record supplies both the width and height?")
     if labels:
         return frozenset(labels)
-    if task == "area" and (panel := re.search(r"\b(?:area of|alan[i]?) ([^\W\d_]+ [a-z]\d*)\b", text)):
-        return frozenset({panel[1]})
     if task not in {"sum", "mean", "difference"}:
         return frozenset()
     series = re.search(r"\b(?:for|of) ((?:\w+,\s*)+\w+,? and \w+)\b(?!\.\w+)", text)
@@ -279,9 +291,11 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
     matched: list[tuple[str, str]] = []
     found_labels: list[str] = []
     dated: dict[str, list[set[str]]] = {}
-    subtotals = False
+    has_average = False
     for passage in passages:
         for row in passage.text.splitlines():
+            if ambiguous_heading(row):
+                raise _question("Which individual measurements are confirmed? Label each value on its own line.")
             line = fold_units(row).replace("−", "-")
             if scope:
                 if not scope.matches(row):
@@ -289,7 +303,7 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
             elif not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
                 continue
             # A named row such as "Panel B" cannot answer a request for "Panel A".
-            heading = re.match(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|]", line.strip())
+            heading = _NAMED_ROW.match(line.strip())
             if heading:
                 targets = re.findall(r"\b" + re.escape(heading[1]) + r"\s+([a-z]\d*|\d+)\b", query)
                 if targets:
@@ -303,14 +317,23 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 continue
             if _INSTRUCTION.search(line):
                 raise _question("Which record gives the measurement separately from the instructions?")
+            role = row_role(row)
+            if role == RowRole.SUMMARY:
+                raise _question("Which individual measurements should I use without counting a summary twice?")
+            if role == RowRole.INTENTION:
+                raise _question("Should I use only completed measurements and leave out plans and targets?")
+            if role == RowRole.UNCERTAIN:
+                raise _question("Which current, confirmed measurements should I use?")
+            if role == RowRole.AVERAGE:
+                if task != "mean":
+                    raise _question("Which individual measurements should I use instead of averages?")
+                has_average = True
+            if GROUPED_NUMBER.search(line):
+                raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
             if scope and (len(_NUMBER.findall(_ROW_NUMBER.sub("", line.strip()))) != 1
                           or re.search(r"\b(?:pending|missing|unavailable|eksik|yok)\b", line)):
                 raise _question("Which single measurement belongs to each record?")
             if scope:
-                if UNCERTAIN.search(line):
-                    raise _question("Which current, confirmed measurements should I use?")
-                if GROUPED_NUMBER.search(line):
-                    raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
                 label = RecordLabel.parse(row)
                 key = label.fields
                 if (re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", label.text)
@@ -320,11 +343,9 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                              "uphill", "downhill", "distance"}
                 if scope.quantity == "distance" and label.suffix and (
                     re.search(r"[.;!?]", label.suffix)
-                    or primary_terms(label.suffix) - activities(key) - WEEKDAYS - modifiers - scope.qualifiers
+                    or measurement_fields(label.suffix) - activities(key) - WEEKDAYS - modifiers - scope.qualifiers
                 ):
                     raise _question("Which activity belongs to the measurement? Keep comments on a separate line.")
-                if re.search(r"\b(?:total|subtotal|toplam\w*)\b", label.text):
-                    subtotals = True
                 if row_days := key & WEEKDAYS:
                     # "Monday" and "Monday distance" can describe the very
                     # same measurement. Walking and driving are distinct.
@@ -340,8 +361,12 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                 found_labels.extend(words & labels)
             lines.append(row.strip())
             contributed.add(passage.citation.filename)
-    if subtotals and len(lines) > 1:
-        raise _question("Which individual records should I use without double-counting a total?")
+    if scope and scope.quantity == "distance" and task in ("sum", "mean"):
+        fields = [RecordLabel.parse(row).fields for row in lines]
+        if {"distance"} in fields and any(activities(key) or key & WEEKDAYS for key in fields):
+            raise _question("Which activity or day does each distance belong to? Leave out any totals.")
+    if has_average and any(terms(row) & WEEKDAYS or activities(terms(row)) for row in lines):
+        raise _question("Which individual measurements should I average without mixing in summaries?")
     if named - contributed:
         raise _question("Which labeled value should I use from each named file?")
     if set(matched) != requested or len(matched) != len(requested):
@@ -521,15 +546,20 @@ def _aggregate(task: str, expression: str, source: Unit | None, target: Unit | N
     return MathRequest(MathKind.NUMERIC, expression, unit=target.symbol if target else "")
 
 
-def _area(lines: list[str], expected: Unit | None, target: Unit | None) -> MathRequest:
+def _area(lines: list[str], expected: Unit | None, target: Unit | None) -> tuple[MathRequest, Fraction]:
+    # Even without a name in the question, never borrow one side from
+    # another named record. Plain width and height fields may be separate.
+    if len(lines) > 1 and any(_NAMED_ROW.match(line) for line in lines):
+        raise _question("Which single record supplies both the width and height?")
     fields = []
     for line in lines:
         for name, value, symbol in re.findall(
             r"\b(width|height|genislik|yukseklik)\s*[:=]?\s*(\d+(?:[.,]\d+)?)\s*"
-            r"([a-zA-Z]+)\b(?!\s*[/^])", line,
+            r"([a-zA-Z]+)\b(?!\s*[/^*·×⁄%])", line,
         ):
             fields.append((name, value, _unit(symbol)))
     if (len(fields) != 2 or fields[0][2] != fields[1][2]
+            or sum(len(_NUMBER.findall(_ROW_NUMBER.sub("", line.strip()))) for line in lines) != 2
             or {item[0] for item in fields} not in ({"width", "height"}, {"genislik", "yukseklik"})):
         raise _question("Which width and height should I use, in the same unit?")
     source = fields[0][2]
@@ -543,7 +573,9 @@ def _area(lines: list[str], expected: Unit | None, target: Unit | None) -> MathR
     expression = f"{fields[0][1]} * {fields[1][1]}"
     if source != target:
         expression += f" * ({source.factor / target.factor})^2"
-    return MathRequest(MathKind.NUMERIC, expression, unit=target.symbol + "²")
+    width, height = (source.to_standard(literal(value.replace(",", "."))) for _, value, _ in fields)
+    request = MathRequest(MathKind.NUMERIC, expression, unit=target.symbol + "²")
+    return request, width * height / target.factor**2
 
 
 @dataclass(frozen=True)
@@ -597,8 +629,8 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
     fields = record_query(query, named)
     lines = _matching_lines(fields, task, passages, named)
     if task == "area":
-        math = _area([fold_units(row) for row in lines], expected, target)
-        return EvidenceCalculation(math, tuple(lines), (task,))
+        math, area = _area([fold_units(row) for row in lines], expected, target)
+        return EvidenceCalculation(math, tuple(lines), (task,), area)
     if task == "difference":
         lines = _subtraction(fields, lines)
     implicit_product = task == "product" and not re.search(rf"\b(?:{_PRODUCT})\b", fields)
@@ -622,18 +654,17 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
     if task == "product" and unit:
         raise _question("Which two dimensions should I use to calculate an area?")
     day_keys = day_totals = ()
-    observation_mean = False
+    # A mean of undated summary values may be shown as arithmetic on the
+    # supplied observations. It cannot certify the underlying measurements.
+    observation_mean = task == "mean" and any(row_role(row) == RowRole.AVERAGE for row in lines)
     if task == "mean" and scope and scope.group_by == "day":
         if len(lines) != len(values):
             raise _question("Which single measurement belongs to each day and activity?")
         labels = [RecordLabel.parse(row).fields for row in lines]
         day_keys = tuple(next(iter(fields & WEEKDAYS), "") for fields in labels)
-        if not any(day_keys) and all(scope.quantity in fields and not activities(fields) for fields in labels):
-            # An already summarized, undated series has no trip labels to
-            # combine. Keep its observation mean explicit, without inferring dates.
-            if any(fields & {"average", "mean", "ortalama"} for fields in labels):
-                day_keys = ()
-                observation_mean = True
+        if (observation_mean and not any(day_keys)
+                and all(scope.quantity in fields and not activities(fields) for fields in labels)):
+            day_keys = ()
         if day_keys and not all(day_keys):
             raise _question("Which day does each measurement belong to? Label every daily record.")
     if task == "mean":

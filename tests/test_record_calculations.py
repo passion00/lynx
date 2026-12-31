@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from collections.abc import Iterator
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,7 @@ from lynx_core.document_store import DocumentStore
 from lynx_core.permission_manager import PermissionManager
 from lynx_core.profile_storage import ProfileSession
 from lynx_core.profiles import ProfileStore
-from lynx_core.record_selection import RecordScope
+from lynx_core.record_selection import RecordScope, RowRole
 from lynx_core.settings import LynxSettings
 from lynx_core.turn import ForegroundTurn, TurnHooks, TurnServices
 from lynx_core.turn_types import FailureKind, Tool, TurnFailure, TurnOutput, TurnRequest, Verification
@@ -80,6 +81,244 @@ class RecordCalculations(unittest.TestCase):
                 self.assertEqual(results[2].inputs, inputs)
                 self.assertEqual(results[2].operations, operations)
                 self.assertEqual(output.report.answer_verification, Verification.VERIFIED)
+
+    def storage_modes(self) -> Iterator[tuple[bool, ProfileSession | None]]:
+        with tempfile.TemporaryDirectory() as folder:
+            catalog = ProfileStore(Path(folder).resolve() / "catalog")
+            profile = catalog.create("Routes", "synthetic")
+            self.assertTrue(profile.protected)
+            for fts in (True, False):
+                yield fts, None
+                with closing(catalog.unlock(profile.identifier, "synthetic")) as session:
+                    yield fts, session
+
+    def verified_records(self, output, value, inputs, steps) -> None:
+        report = output.report
+        self.assertFalse(report.clarification, output.answer)
+        self.assertEqual(report.answer_verification, Verification.VERIFIED)
+        self.assertIn("= " + value + "\n", output.answer)
+        self.assertEqual([step.tool for step in report.results],
+                         [Tool.SEARCH, Tool.READ, Tool.CALCULATOR, Tool.VERIFY])
+        self.assertEqual(report.successful_tools, {Tool.SEARCH, Tool.READ, Tool.CALCULATOR, Tool.VERIFY})
+        self.assertEqual(report.results[2].inputs, inputs)
+        self.assertEqual(report.results[2].operations, steps)
+        self.assertEqual(report.results[-1].verification, Verification.VERIFIED)
+        citation, = report.citations
+        self.assertEqual((citation.filename, citation.turn_id), ("route.md", report.turn_id))
+
+    def test_042_measured_rows_and_named_areas_across_storage_modes(self) -> None:
+        total = "In my notes, what is the total distance?"
+        trips = ("Monday walking distance: 8 km", "Monday driving distance: 16 km",
+                 "Tuesday walking distance: 6 km")
+        suffix = ("Monday: 12 km walking", "Tuesday: 3 km driving", "Wednesday walking distance: 4 km")
+        chosen = "Panel C: width 25 cm, height 4 cm."
+        turkish = "Panel B: genişlik 4 cm, yükseklik 6 cm."
+        for fts, session in self.storage_modes():
+            for rows, prompt, value, selected, steps in (
+                (("Walking distance: 4 km", "Swimming distance: 2 km"), total, "6 km", (0, 1), ("sum",)),
+                (("Walking: 4 km", "Swimming: 2 km"), total, "6 km", (0, 1), ("sum",)),
+                (("Swimming: 2 km", "Driving: 5 km", "Walking: 4 km"),
+                 "In my notes, find total distance for walking and swimming.",
+                 "6 km", (0, 2), ("sum",)),
+                (trips, "In my notes, what is my average distance per day?", "15 km",
+                 (0, 1, 2), ("sum by day", "mean")),
+                (("Tuesday: 7 km walking", "Monday driving distance: 10 km", "Monday: 5 km walking"),
+                 "In my notes, average distance per day in m, then add 4 m.", "11004 m",
+                 (0, 1, 2), ("sum by day", "mean", "convert km → m", "add 4 m")),
+                (suffix, "In my notes, what is the total walking distance?", "16 km", (0, 2), ("sum",)),
+                (("Pazartesi yürüyüş mesafesi: 4 km", "Salı: 7 km yürüyüş"),
+                 "Notlarımda toplam yürüyüş mesafesi nedir?", "11 km", (0, 1), ("sum",)),
+                ((turkish, chosen), "In my notes, calculate the area of Panel C in mm².",
+                 "10000 mm²", (1,), ("area",)),
+                ((chosen, turkish), "Notlarımda Panel B'nin alanını hesapla.", "24 cm²", (1,), ("area",)),
+            ):
+                with self.subTest(prompt=prompt, fts=fts, protected=bool(session), rows=rows):
+                    out = self.ask("\n".join(rows), prompt, fts=fts, session=session)
+                    self.verified_records(out, value, tuple(rows[i] for i in selected), steps)
+                    if rows == trips:
+                        self.assertIn("15 km/day", out.answer)
+
+    def test_042_area_binds_the_subject_of_the_dimensions_before_ranking_and_verification(self) -> None:
+        chosen = "Frame A: height 9 cm, width 5 cm."
+        prompt = ("Search the project for the height and width of frame A. "
+                  "Find its area in square millimeters. Return only a number.")
+        # Include a competing row in the selected passage and enough other
+        # matching files to overflow the passage limit without the identifier.
+        records = {f"other{i}.md": f"Frame B{i}: width 3 cm, height 8 cm." for i in range(4)}
+        records["route.md"] = "# Frame dimensions\nFrame B: width 8 cm, height 6 cm.\n" + chosen
+        turkish = "Pano 4: genişlik 7 cm, yükseklik 6 cm."
+        for fts, session in self.storage_modes():
+            with self.subTest(fts=fts, protected=bool(session)):
+                out = self.ask(records, prompt, fts=fts, session=session)
+                self.assertFalse(out.report.clarification, out.answer)
+                self.assertEqual(out.answer, "4500")
+                self.assertEqual(out.report.answer_verification, Verification.VERIFIED)
+                self.assertEqual(out.report.successful_tools,
+                                 {Tool.SEARCH, Tool.READ, Tool.CALCULATOR, Tool.VERIFY})
+                self.assertEqual(out.report.results[2].inputs, (chosen,))
+                self.assertEqual(out.report.results[2].operations, ("area",))
+                self.assertIn("= 4500 mm²", out.report.results[2].detail)
+                citation, = out.report.citations
+                self.assertEqual((citation.filename, citation.turn_id), ("route.md", out.report.turn_id))
+                out = self.ask(turkish + "\nPano 5: genişlik 3 cm, yükseklik 4 cm.",
+                               "Notlarımda Pano 4’ün genişliğini ve yüksekliğini bul. Alanını hesapla.",
+                               fts=fts, session=session)
+                self.verified_records(out, "42 cm²", (turkish,), ("area",))
+
+    def test_042_area_cannot_mix_rectangles_or_ignore_a_competing_dimension(self) -> None:
+        prompt = "In my notes, find the dimensions of Frame K7. Calculate its area."
+        measured = "Frame K7: width 8 cm, height 2 cm."
+        generic = "In my notes, calculate the area from the width and height."
+        for fts in (True, False):
+            for question, rows in (
+                (prompt, "Frame K8: width 9 cm, height 7 cm."),
+                (prompt, measured + "\nFrame K7: width 3 cm, height 4 cm."),
+                (prompt, {"route.md": measured, "update.md": "Frame K7 (corrected): width 6 cm."}),
+                (prompt, "Frame K7: width 4 cm, height 9 cm (target)"),
+                (prompt, "Frame K7: width 4 cm, height 9 mm."),
+                (generic, "Frame K7: width 8 cm\nFrame K8: height 2 cm"),
+                ("In my notes, find the width of Frame K7 and height of Frame K8. Calculate the area.",
+                 "Frame K7: width 8 cm\nFrame K8: height 2 cm"),
+            ):
+                with self.subTest(fts=fts, question=question, rows=rows):
+                    out = self.ask(rows, question, fts=fts)
+                    self.assertTrue(out.report.clarification, out.answer)
+                    self.assertNotIn("=", out.answer)
+                    self.assertNotEqual(out.report.answer_verification, Verification.VERIFIED)
+                    self.assertNotIn(Tool.CALCULATOR, out.report.successful_tools)
+                    self.assertNotIn(Tool.VERIFY, out.report.successful_tools)
+                    self.assertFalse(any(step.inputs or step.operations for step in out.report.results))
+            with self.subTest(fts=fts, changed=True):
+                with self.assertRaises(TurnFailure) as caught:
+                    self.ask(measured, prompt, fts=fts, change="route.md")
+                self.assertEqual(caught.exception.kind, FailureKind.STALE)
+                self.assertFalse(self.turn.report().citations)
+                self.assertFalse(self.turn.report().successful_tools)
+            with self.subTest(fts=fts, named=False):
+                rows = ("Width: 8 cm", "Height: 2 cm")
+                out = self.ask("\n".join(rows), generic, fts=fts)
+                self.verified_records(out, "16 cm²", rows, ("area",))
+
+    def test_042_completed_activity_excludes_clear_intentions_on_either_side(self) -> None:
+        walk = "In my notes, how much distance did I walk in total?"
+        turkish = "Notlarımda yürüdüğüm toplam mesafe nedir?"
+        for fts, session in self.storage_modes():
+            for prompt, recorded, plan, first, value in (
+                (walk, "Monday walking distance: 4 km", "Tuesday walking distance goal: 10 km", False, 4),
+                (walk, "Monday walking distance: 4 km", "Tuesday walking distance target: 10 km", False, 4),
+                (walk, "Monday walking distance: 7 km", "Tuesday walking distance goal: 13 km", True, 7),
+                (walk, "Thursday: 5 km walking", "Forecast Friday walking distance: 11 km", True, 5),
+                (walk, "Saturday: 3 km walking", "Next Sunday walking distance: 14 km", False, 3),
+                (walk, "Wednesday: 9 km walking", "Thursday: 80 km walking (planned)", False, 9),
+                (walk, "Thursday: 6 km walking (recorded)", "I intend to walk 10 km tomorrow", False, 6),
+                (turkish, "Pazartesi yürüyüş mesafesi: 4 km", "Salı yürüyüş mesafesi hedefi: 10 km", False, 4),
+                (turkish, "Pazartesi yürüyüş mesafesi: 3 km", "Salı yürüyüş mesafesi hedefi: 9 km", True, 3),
+                (turkish, "Cuma: 8 km yürüyüş", "Cumartesi: 28 km yürüyüş hedefimiz", False, 8),
+                (turkish, "Pazar: 5 km yürüyüş", "Planlanan Salı yürüyüş mesafesi: 21 km", True, 5),
+                (turkish, "Cuma: 8 km yürüyüş", "Pazartesi 3 km yürüyeceğim", True, 8),
+            ):
+                with self.subTest(fts=fts, protected=bool(session), plan=plan, first=first):
+                    rows = (plan, recorded) if first else (recorded, plan)
+                    out = self.ask("\n".join(rows), prompt, fts=fts, session=session)
+                    self.verified_records(out, f"{value} km", (recorded,), ("sum",))
+
+    def test_042_summaries_conflicts_and_uncertain_roles_cannot_certify_a_total(self) -> None:
+        total = "In my notes, what is the total distance?"
+        daily = "In my notes, what is my average distance per day?"
+        pair = "Walking distance: 4 km\nSwimming distance: 2 km"
+        trips = "Monday walking distance: 8 km\nMonday driving distance: 16 km"
+        cases = [
+            (total, pair + f"\n{heading} distance: 6 km")
+            for heading in ("Combined", "Overall", "Total", "Subtotal", "Cumulative")
+        ] + [
+            (total, "Combined distance: 14 km\nSwimming distance: 9 km\nWalking distance: 5 km"),
+            (total, "Swimming: 8 km\nWalking: 6 km\nDistance: 11 km (overall)"),
+            (daily, trips + "\nMonday combined distance: 24 km\nTuesday walking distance: 6 km"),
+            (daily, "Tuesday walking distance: 7 km\nMonday combined distance: 15 km\n"
+                    "Monday walking distance: 5 km\nMonday driving distance: 10 km"),
+            ("Notlarımda toplam mesafe nedir?", "Yüzme: 8 km\nGenel toplam: 12 km\nYürüyüş: 4 km"),
+            ("Notlarımda günlük ortalama mesafe nedir?",
+             "Salı yürüyüş mesafesi: 6 km\nSalı birleşik mesafesi: 9 km\nSalı yüzme mesafesi: 3 km"),
+            (total, "Walking: 5 km\nSwimming: 500 m"),
+            (total, "Walking: 9 km\nWalking distance: 4 km (maybe)"),
+            (total, "Tuesday walking distance: 3 km\nTuesday walking distance: 9 km"),
+            (total, "Tuesday actual walking distance: 3 km\nTuesday recorded walking distance: 9 km"),
+            (total, "Walking distance: 3 km\nDistance: 9 km\nSwimming: 6 km"),
+            (total, "Walking: 3 km\nWalking distance: 11 km (goal achieved)"),
+            (total, "Swimming: 4 km\nWalking distance forecast: 10 km"),
+            (total, "Walking: 3 km\n# Future goals\nTuesday walking distance: 15 km"),
+            (total, "Walking: 3 km\nTuesday walking distance: 10 km (didn't finish)"),
+            ("Notlarımda yürüdüğüm toplam mesafe nedir?", "Hedeflerim:\nPazar: 12 km yürüyüş"),
+            (total, "Pazartesi: 3 km yürüyüş\nYürüyüş mesafesi: 10 km olabilir"),
+            (total, "Sürüş: 1 km\nSalı yürüyüş mesafesi: 8 km (tamamlanmadı)"),
+            (total, "Pazar: 9 km yürüyüş\nPazartesi yürüyüş mesafesi tahmini: 8 km"),
+            ("In my notes, find total distance in meters, then add 2 m.", pair + "\nCombined distance: 6 km"),
+            ("In my notes, how much distance did I walk in total?",
+             "Tuesday walking distance goal: 9 km"),
+            ("In my notes, calculate the area of Panel C.", "Panel C: width 9 cm, height 6 cm (planned)"),
+        ]
+        for fts, session in self.storage_modes():
+            for prompt, body in cases:
+                with self.subTest(prompt=prompt, rows=body, fts=fts, protected=bool(session)):
+                    out = self.ask(body, prompt, fts=fts, session=session)
+                    report = out.report
+                    self.assertTrue(report.clarification, out.answer)
+                    self.assertTrue(out.answer.strip())
+                    self.assertNotIn("=", out.answer)
+                    self.assertNotIn(Tool.CALCULATOR, report.successful_tools)
+                    self.assertNotIn(Tool.VERIFY, report.successful_tools)
+                    self.assertNotEqual(report.answer_verification, Verification.VERIFIED)
+                    self.assertFalse(any(step.inputs or step.operations for step in report.results))
+                    self.assertIn(Tool.SEARCH, [step.tool for step in report.results])
+                    self.assertEqual(bool(report.citations), Tool.READ in report.successful_tools)
+                    for reference in report.citations:
+                        self.assertEqual((reference.turn_id, reference.filename), (report.turn_id, "route.md"))
+
+    def test_042_section_roles_survive_passage_boundaries(self) -> None:
+        prompt = "In my notes, what is the total distance?"
+        walk = "Monday walking distance: 8 km"
+        for fts, session in self.storage_modes():
+            for heading in ("Goals", "# Hedeflerim"):
+                # The heading itself cannot match a distance search. The
+                # record is in a later passage of the same source revision.
+                prefix = heading + "\n" + "Background information.\n" * 50
+                with self.subTest(fts=fts, protected=bool(session), heading=heading):
+                    out = self.ask(prefix + "## Trips\n" + walk, prompt, fts=fts, session=session)
+                    self.assertTrue(out.report.clarification)
+                    self.assertIn("Which labeled measurements", out.answer)
+                    self.assertNotEqual(out.report.answer_verification, Verification.VERIFIED)
+                    self.assertFalse(any(s.inputs or s.operations for s in out.report.results))
+                    self.assertNotIn("=", out.answer)
+                    current = self.ask(prefix + "# Completed\n" + walk, prompt, fts=fts, session=session)
+                    self.verified_records(current, "8 km", (walk,), ("sum",))
+
+    def test_042_undated_averages_certify_only_observation_arithmetic(self) -> None:
+        rows = ("Average distance: 5 km", "Trail distance: 7 km")
+        for fts, session in self.storage_modes():
+            out = self.ask("\n".join(rows), "Find the average distance in my notes.", fts=fts, session=session)
+            self.assertIn("= 6 km", out.answer)
+            self.assertIn("per observation", out.answer)
+            self.assertIn("Which measurements", out.answer)
+            self.assertEqual(out.report.results[2].inputs, rows)
+            self.assertEqual(out.report.results[2].operations, ("mean",))
+            self.assertEqual(out.report.results[-1].verification, Verification.VERIFIED)
+            self.assertFalse(out.report.results[-1].covers_question)
+            self.assertEqual(out.report.answer_verification, Verification.INCONCLUSIVE)
+            self.assertEqual([c.filename for c in out.report.citations], ["route.md"])
+
+    def test_042_unranked_role_check_rejects_a_misclassified_operand(self) -> None:
+        for fts in (True, False):
+            for row in ("Overall distance: 9 km", "Tuesday walking distance goal: 9 km",
+                        "Salı yürüyüş mesafesi hedefi: 9 km"):
+                with (self.subTest(row=row, fts=fts),
+                      patch("lynx_core.evidence.row_role", return_value=RowRole.MEASUREMENT)):
+                    out = self.ask("Walking distance: 4 km\n" + row,
+                                   "In my notes, what is the total distance?", fts=fts)
+                    self.assertTrue(out.report.clarification)
+                    self.assertIn("Which labeled measurements", out.answer)
+                    self.assertNotIn(Tool.CALCULATOR, out.report.successful_tools)
+                    self.assertNotEqual(out.report.answer_verification, Verification.VERIFIED)
+                    self.assertFalse(any(s.inputs or "=" in s.detail for s in out.report.results))
 
     def test_activity_filters_and_unfiltered_distance(self) -> None:
         walking, driving = "Walking distance: 16 km", "Driving distance: 3 km"

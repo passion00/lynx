@@ -26,6 +26,7 @@ from lynx_core.document_store import DocumentStore
 from lynx_core.model_http import ModelError
 from lynx_core.model_response import ModelResponse
 from lynx_core.panels import PathPicker, SettingsPage
+from lynx_core.profile_backup import read_backup
 from lynx_core.profile_storage import ProfileError, active_session
 from lynx_core.profiles import ProfileStore
 from lynx_core.settings import load_settings, save_settings
@@ -475,6 +476,258 @@ class ProfileDesktop(unittest.TestCase):
         self.assertFalse((self.store.root / "backups").exists())
         self.assertEqual((playground / "first.txt").read_text(), "Deneme")
         self.assertEqual((self.home / "separate.txt").read_text(), "Deneme")
+
+    def adoption_form(self, *, missing: bool = False):
+        from lynx_core.file_tools import write_playground_file
+        from lynx_core.permission_manager import PermissionManager
+
+        with closing(LynxDatabase(self.store.root / "lynx.db")) as db:
+            db.save_message(db.start_conversation(), "user", "Synthetic chat")
+        playground = self.home / "playground"
+        manager = PermissionManager(home_dir=self.home, playground_dir=playground,
+                                    audit_path=self.store.root / "permission_audit.jsonl")
+        write_playground_file("day.md", self.marker, permission_manager=manager)
+        if missing:
+            write_playground_file("lost.md", "second", permission_manager=manager)
+            (playground / "lost.md").rename(self.home / "elsewhere.md")
+        self.window.picker.refresh()
+        self.window.picker.adopt.click()
+        return self.window.pages.current
+
+    def retry_blocked(self, form) -> None:
+        form.apply.click()
+        self.settled()
+        self.assertIs(self.window.pages.current, form)
+        self.assertFalse(self.store.list_profiles())
+        self.assertFalse(list((self.store.root / "backups").glob("*.lynx")))
+        for entry in (form.new, form.confirm):
+            self.assertFalse(entry.text())
+            self.assertFalse(entry.isUndoAvailable())
+        self.assertIn("password", form.notice.text().lower())
+        self.assertTrue(form.unprotected.isVisible())
+        self.assertFalse(form.unprotected.isChecked())
+        self.one_window()
+
+    def check_adoption_password(self, password: str) -> None:
+        profile, = self.store.list_profiles()
+        archive, = (self.store.root / "backups").glob("*.lynx")
+        self.assertEqual(profile.protected, bool(password))
+        for attempt in ({"", "incorrect", self.password} - {password}):
+            with self.assertRaises(ProfileError), closing(self.store.unlock(profile.identifier, attempt)):
+                self.fail("Unexpected access to the live profile")
+            with self.assertRaises(ProfileError), read_backup(archive, attempt, self.store.directory):
+                self.fail("Unexpected access to the migration backup")
+        with closing(self.store.unlock(profile.identifier, password)) as session:
+            self.assertEqual(session.read("playground", "day.md"), self.marker.encode())
+        with read_backup(archive, password, self.store.directory) as (identity, copy):
+            self.assertEqual(identity, profile)
+            self.assertEqual(copy.execute("SELECT content FROM lynx_objects WHERE category='playground' "
+                                          "AND name='day.md'").fetchone()[0], self.marker.encode())
+        self.assertEqual((self.home / "playground/day.md").read_text(), self.marker)
+        self.assertNotIn(self.marker.encode(), archive.read_bytes())
+
+    def test_042_correcting_name_and_repeated_errors_require_fresh_protection(self):
+        form = self.adoption_form()
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        self.retry_blocked(form)
+        form.name.setText("Ada")
+        self.retry_blocked(form)
+        form.new.setText(self.password)
+        form.confirm.setText("incorrect")
+        self.retry_blocked(form)
+        self.assertIn("match", form.notice.text())
+        self.retry_blocked(form)
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        form.apply.click()
+        self.settled()
+        self.assertIsNone(self.window.pages.current)
+        self.check_adoption_password(self.password)
+
+    def test_042_partial_import_consent_cannot_clear_protection(self):
+        form = self.adoption_form(missing=True)
+        form.name.setText("Test")
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        self.retry_blocked(form)
+        self.assertIn("partial import", form.notice.text())
+        self.assertTrue(form.consent.isVisible())
+        form.consent.click()
+        self.retry_blocked(form)
+        self.assertTrue(form.consent.isChecked())
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        form.apply.click()
+        self.settled()
+        self.check_adoption_password(self.password)
+        self.assertEqual((self.home / "elsewhere.md").read_text(), "second")
+        self.enter("Test", self.password)
+        self.assertNotIn("Clean up originals", self.security().actions)
+
+    def test_042_failed_archive_write_and_scope_changes_reset_passwordless_consent(self):
+        form = self.adoption_form()
+        form.name.setText("First")
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        with patch("lynx_core.profiles.write_backup", side_effect=OSError("interrupted")) as failed:
+            self.retry_blocked(form)
+        failed.assert_called_once()
+        self.assertEqual((self.home / "playground/day.md").read_text(), self.marker)
+        self.retry_blocked(form)
+        form.unprotected.click()
+        self.assertTrue(form.unprotected.isChecked())
+        form.omit.click()
+        self.assertFalse(form.unprotected.isChecked())
+        form.omit.click()
+        self.retry_blocked(form)
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        form.apply.click()
+        self.settled()
+        self.check_adoption_password(self.password)
+
+    def test_042_path_change_and_opt_out_are_separate_decisions(self):
+        form = self.adoption_form()
+        form.name.setText("Example")
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        form.project.setText(str(self.home / "wrong project"))
+        form.review_button.click()
+        self.assertIsNone(form.review)
+        self.assertFalse(form.new.text() or form.confirm.text())
+        form.project.setText(str(self.home))
+        form.review_button.click()
+        self.assertIsNotNone(form.review)
+        self.retry_blocked(form)
+        form.unprotected.click()
+        form.new.setText(self.password)
+        self.assertFalse(form.unprotected.isChecked())
+        form.new.clear()
+        self.retry_blocked(form)
+        form.unprotected.click()
+        self.assertTrue(form.unprotected.isChecked())
+        form.apply.click()
+        self.settled()
+        self.check_adoption_password("")
+
+    def test_042_cancelled_adoption_and_fresh_blank_password_form(self):
+        form = self.adoption_form()
+        form.confirm.setText(self.password)
+        self.retry_blocked(form)
+        form.new.setText(self.password)
+        form.cancel.click()
+        self.assertFalse(form.new.text() or form.confirm.text())
+        self.assertFalse(self.store.list_profiles())
+        self.assertFalse((self.store.root / "backups").exists())
+        self.window.picker.adopt.click()
+        fresh = self.window.pages.current
+        self.assertFalse(fresh.protection_requested)
+        self.assertTrue(fresh.unprotected.isHidden())
+        fresh.name.setText("New")
+        fresh.apply.click()
+        self.settled()
+        self.check_adoption_password("")
+
+    def test_042_create_profile_protection_survives_validation_and_resets_on_cancel(self):
+        win = self.window
+        win.picker.create.click()
+        form = win.pages.current
+        form.name.setText("../invalid")
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        self.retry_blocked(form)
+        form.name.setText("New")
+        self.retry_blocked(form)
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        form.apply.click()
+        self.settled()
+        profile, = self.store.list_profiles()
+        self.assertTrue(profile.protected)
+        for wrong in ("", "wrong"):
+            with self.assertRaises(ProfileError):
+                self.store.unlock(profile.identifier, wrong)
+        self.enter("New", self.password)
+        self.lock()
+        win.picker.create.click()
+        other = win.pages.current
+        other.new.setText(self.password)
+        other.cancel.click()
+        self.assertFalse(self.create("Open").protected)
+        win.picker.create.click()
+        other = win.pages.current
+        other.name.setText("Scratch")
+        other.new.setText(self.password)
+        other.apply.click()
+        self.assertTrue(other.unprotected.isVisible())
+        other.unprotected.click()
+        other.testing.setChecked(True)
+        other.apply.click()
+        self.settled()
+        self.enter("Scratch")
+        self.assertEqual(win.session.kind, "testing")
+        self.assertFalse(win.session.profile.protected)
+
+    def test_042_inline_sole_suggestion_requires_choice_and_can_be_omitted(self):
+        self.window.request_exit()
+        self.wait(lambda: not self.window.isVisible())
+        self.store = ProfileStore(self.home / "other" / "data")
+        with closing(LynxDatabase(self.store.root / "lynx.db")) as db:
+            db.save_message(db.start_conversation(), "user", "Keep this")
+        sibling = self.store.root.parent / "playground/foreign.md"
+        sibling.parent.mkdir()
+        sibling.write_text(self.marker)
+        self.open_shell()
+        self.window.picker.adopt.click()
+        form = self.window.pages.current
+        self.assertTrue(form.playground.isVisible())
+        self.assertFalse(form.playground.currentData())
+        self.assertTrue(form.omit.isVisible())
+        form.name.setText("Owner")
+        form.apply.click()
+        self.assertIn("Choose", form.notice.text())
+        self.assertFalse(self.window.busy)
+        self.assertFalse(self.store.list_profiles())
+        form.playground.setCurrentIndex(1)
+        form.omit.click()
+        self.assertFalse(form.playground.currentData())
+        self.assertFalse(form.playground.isEnabled())
+        form.apply.click()
+        self.settled()
+        self.enter("Owner")
+        self.assertIsNone(self.window.session.read("playground", "foreign.md"))
+        self.assertNotIn("Clean up originals", self.security().actions)
+        self.assertEqual(sibling.read_text(), self.marker)
+        self.one_window()
+
+    def test_042_unresolved_private_collection_has_a_visible_notice_before_cleanup(self):
+        from lynx_core.permission_manager import PermissionManager
+
+        note = self.home / "playground/field.md"
+        note.parent.mkdir()
+        note.write_text(self.marker)
+        manager = PermissionManager(home_dir=self.home, audit_path=self.store.root / "permission_audit.jsonl")
+        index = self.store.root / "sources/index.sqlite3"
+        with closing(DocumentStore(index, manager=manager)) as old:
+            key = old.add("Old notes", note)
+            self.assertEqual(old.refresh(key).indexed, 1)
+        note.write_text("Edited since indexing")
+        self.store.adopt("First", self.password)
+        self.window.picker.refresh()
+        view = self.enter("First", self.password)
+        view.show_chat()
+        view.open_sources()
+        panel = view.sources_dialog
+        self.wait(lambda: not panel.busy)
+        self.assertEqual(panel.current().id, key)
+        self.assertTrue(panel.issues.isVisible())
+        self.assertIn("Keep the originals", panel.issues.toPlainText())
+        self.assertNotIn(self.marker, panel.issues.toPlainText())
+        view.pages.back()
+        self.assertNotIn("Clean up originals", self.security().actions)
+        self.assertEqual(note.read_text(), "Edited since indexing")
+        self.one_window()
 
     def test_settings_navigation_file_selection_preview_and_inline_errors(self):
         win = self.window

@@ -22,7 +22,8 @@ def start_child(command: list[str], *, pass_fds: tuple[int, ...], cwd: Path | No
         try:
             process = subprocess.Popen(
                 [sys.executable, "-I", "-S", "-B", __file__, str(os.getpid()), *command],
-                pass_fds=pass_fds, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                pass_fds=pass_fds, cwd=cwd, stdin=subprocess.DEVNULL,
+                env=dict(os.environ if env is None else env, ORT_DISABLE_TELEMETRY="1"),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
         except BaseException as error:
