@@ -667,16 +667,21 @@ with session.bound():
 
     def test_managed_child_uses_ephemeral_authentication_and_forgets_it_on_restart(self) -> None:
         from http.client import HTTPConnection
-        from http.server import ThreadingHTTPServer
 
         from lynx_core import model_server
         from lynx_core.model_http import CHAT_ROUTE, ModelError, request_json
-        from tests.local_http import Handler
+        from tests.local_http import Handler, LoopbackServer
 
         program = self.home / "loopback"
         program.write_text(f"#!{sys.executable}\n" + """
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
+class LocalServer(HTTPServer):
+    def server_bind(self):
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
 args = sys.argv
 def option(name):
     return args[args.index(name) + 1]
@@ -685,6 +690,8 @@ with open(option("--api-key-file")) as f:
     key = f.read().strip()
 assert len(key) == 64 and key not in str(args) and key not in str(os.environ)
 assert "LLAMA_API_KEY" not in os.environ and "LLAMA_ARG_LOG_FILE" not in os.environ
+assert "--offline" in args and os.environ["HF_HUB_OFFLINE"] == "1"
+assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         public = self.path == "/health"
@@ -699,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     do_POST = do_GET
-HTTPServer((option("--host"), int(option("--port"))), Handler).serve_forever()
+LocalServer((option("--host"), int(option("--port"))), Handler).serve_forever()
 """)
         program.chmod(0o700)
         with socket.socket() as probe:
@@ -733,7 +740,7 @@ HTTPServer((option("--host"), int(option("--port"))), Handler).serve_forever()
                 self.assertFalse(session.model_token)
                 # A new service can reclaim the same endpoint. Never send it a prompt.
                 traffic = []
-                with ThreadingHTTPServer((settings.host, settings.port), Handler) as httpd:
+                with LoopbackServer((settings.host, settings.port), Handler) as httpd:
                     httpd.handle_request_data = lambda *args: traffic.append(True)
                     httpd.timeout = 2
                     worker = threading.Thread(target=httpd.handle_request)

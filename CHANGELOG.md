@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1 · Repair candidate · 2026-12-31
+
+- Inventory the original project playground independently of the data root. Support moved installations and require an inline choice between roots. Preserve undated facts, IDs, provenance and committed SQLite records.
+- Reject unknown persistent schema and unsafe files before conversion. Verify the staged vault and a separate encrypted migration archive containing consistent SQLite snapshots. Require complete, current evidence in both copies before explicit cleanup. Disable cleanup for legacy 0.4.0 manifests and partial selections. See the [safe upgrade path](docs/MIGRATION.md).
+- Calculate daily means from day totals. Preserve English and Turkish activity labels before and after the value. Check operands, days and citations against the unranked collection before verifying the arithmetic.
+- Keep the Sources viewport and list items across reopening. Deliver results after the indexing thread exits and discard pending data when the session ends.
+- Keep the optional speech runtime out of discovery, request its telemetry opt-out before voice loading and avoid hostname lookups in loopback fixtures. The [previous network alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert) remains unresolved.
+- Keep the existing pins, CPU defaults, vault format, fullscreen shell and profile boundaries. [Validation status](PROJECT_STATUS.md) distinguishes the repair candidate from earlier results.
+
 ## 0.4.0 · Local profiles · 2026-12-31
 
 - Preserve activity filters, labeled records, explicit days and inclusive weekday ranges in English and Turkish document calculations. Apply conversion and a final operation in order. Recheck selected records, units, source revisions and displayed results. Show inputs and operations in **Actions** with distinct answer and source checks.

@@ -18,7 +18,7 @@ from lynx_core import __version__
 from lynx_core.appearance import ACCENT, BUNDLED, Appearance
 from lynx_core.cold_signal import Artwork, typeface, wordmark
 from lynx_core.desktop import style_sheet
-from lynx_core.panels import InlineInteraction, Pages, Panel, PathPicker, button, note, present
+from lynx_core.panels import Choice, InlineInteraction, Pages, Panel, PathPicker, button, note, present
 from lynx_core.profile_storage import DB_ERRORS, Profile, ProfileError, ProfileSession
 from lynx_core.profiles import ProfileStore
 
@@ -247,9 +247,36 @@ class ProfileForm(Panel):
 
         if action == "Adopt":
             content.addWidget(note(
-                "Copy the previous installation into the first personal profile. A verified backup "
-                "is made before activation. Original files remain readable in plaintext. "
-                "After verification you can choose cleanup in Privacy & security."
+                "Review the previous installation before copying it. The old client saved notes "
+                "in its project’s playground, even with a separate data folder. If Lynx moved, "
+                "enter the old project folder and review again. Originals remain in plaintext."
+            ))
+        if action in ("Adopt", "Clean up originals"):
+            self.project = QLineEdit()
+            self.project.setPlaceholderText("Old project folder, if Lynx moved")
+            self.project.setAccessibleName("Original project folder")
+            content.addWidget(self.project)
+        if action == "Adopt":
+            self.review = None
+            self.review_button = button("Review inventory", self.preview)
+            self.project.returnPressed.connect(self.preview)
+            self.project.textChanged.connect(self.invalidate_inventory)
+            self.inventory_label = note()
+            self.inventory_items = QListWidget()
+            self.inventory_items.setAccessibleName("Legacy file inventory")
+            self.inventory_items.setFixedHeight(108)
+            self.playground = Choice()
+            self.playground.setAccessibleName("Original playground")
+            self.playground.setMinimumContentsLength(12)
+            self.playground.setSizeAdjustPolicy(Choice.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            for widget in (self.review_button, self.inventory_label, self.inventory_items, self.playground):
+                content.addWidget(widget)
+            self.consent.setText("I checked for missing notes. Allow a partial import without cleanup")
+            self.playground.currentIndexChanged.connect(lambda: self.consent.setChecked(False))
+            content.addWidget(self.consent)
+            content.addWidget(note(
+                "Shared models, voices, backups and external documents stay separate. "
+                "Lynx verifies the profile and migration backup before activation."
             ))
         if self.keep_legacy:
             content.addWidget(note(
@@ -330,6 +357,54 @@ class ProfileForm(Panel):
                 field_widget.setParent(self)
                 field_widget.hide()
         self.initial_focus = self.initial_focus or self.cancel
+        if action == "Adopt":
+            self.preview()
+
+    def invalidate_inventory(self) -> None:
+        self.review = None
+        self.inventory_items.clear()
+        self.playground.clear()
+        self.playground.hide()
+        self.consent.setChecked(False)
+        self.consent.hide()
+        self.inventory_label.setText("Review the inventory again before adopting.")
+
+    def project_root(self) -> Path | None:
+        text = self.project.text().strip()
+        return Path(text) if text else None
+
+    def preview(self) -> None:
+        self.invalidate_inventory()
+        self.notice.hide()
+        try:
+            review = self.shell.store.legacy_inventory(project_root=self.project_root())
+        except ProfileError as error:
+            self.error(str(error))
+            return
+        self.review = review
+        self.inventory_items.addItems([
+            f"{item.path}  ·  {item.stamp[2]} bytes" if len(item.stamp) > 2 else f"{item.path}  ·  SQLite locks"
+            for item in review.files
+        ])
+        description = f"{len(review.files)} files found. "
+        if len(review.playgrounds) > 1:
+            description += ("Choose one original playground. Other folders will stay separate. "
+                            "Cleanup will be unavailable for this partial selection.")
+            self.playground.addItem("Choose a playground…", "")
+            for root in review.playgrounds:
+                count = sum(item.path.is_relative_to(root) for item in review.files)
+                self.playground.addItem(f"{root}  ·  {count} files", str(root))
+            self.playground.show()
+        elif review.playgrounds:
+            description += f"Playground at {review.playgrounds[0]}"
+        else:
+            description += "No playground found. Check the old project location if you saved notes."
+        if ("permission_audit.jsonl" in review.names
+                and not any(name.startswith("playground/") for name in review.names)):
+            self.consent.show()
+            description += (" No notes listed. If the old audit suggests missing notes, continuing "
+                            "without them needs confirmation and disables cleanup.")
+        self.inventory_label.setText(description)
 
     def browse(self) -> None:
         picker = PathPicker("Select backup" if self.action == "Restore" else "Choose backup folder",
@@ -353,11 +428,27 @@ class ProfileForm(Panel):
     def error(self, text: str) -> None:
         self.notice.setText(text)
         self.notice.show()
+        if self.action == "Adopt":
+            from lynx_core.legacy_profile import MISSING_NOTES
+
+            if text == MISSING_NOTES:
+                self.notice.setText(text + " Re-enter your password to protect the new profile.")
+                self.consent.show()
+                self.consent.setFocus()
+                return
         (self.password if self.password.isVisible() else self.initial_focus).setFocus()
 
     def submit(self) -> None:
         if self.shell.busy:
             return
+        if self.action == "Adopt":
+            if self.review is None:
+                self.preview()
+                return
+            if len(self.review.playgrounds) > 1 and not self.playground.currentData():
+                self.error("Choose the original playground or cancel adoption.")
+                self.playground.setFocus()
+                return
         if self.keep_legacy and not self.consent.isChecked():
             self.error("Choose whether to adopt the existing data first.")
             self.consent.setFocus()
@@ -403,9 +494,15 @@ class SecurityPanel(Panel):
             names = ["Rename", "Change password", "Backup"]
             if session.kind == "testing":
                 names.append("Reset")
-            if session.read("legacy_cleanup", "manifest"):
-                names.append("Clean up originals")
+            if manifest := session.read("legacy_cleanup", "manifest"):
+                from lynx_core.legacy_profile import cleanup_supported
+
                 layout.addWidget(note("Legacy originals may still be readable in plaintext."))
+                if cleanup_supported(manifest):
+                    names.append("Clean up originals")
+                else:
+                    layout.addWidget(note("This migration lacks complete cleanup proof. "
+                                          "Keep the originals and your protected backup."))
             for name in names:
                 self.actions[name] = button(name, partial(shell.open_form, name, session.profile))
                 layout.addWidget(self.actions[name])
@@ -541,22 +638,25 @@ class ProfileWindow(QMainWindow):
     @Slot()
     def _finished(self) -> None:
         job = self.job
+        if job is None:
+            return
         if not job.wait(0):
-            QTimer.singleShot(5, self._finished)
+            QTimer.singleShot(5, self, self._finished)
             return
         self.job = None
         done, failed = self._handlers
         self._handlers = None
         self.status.setText("LYNX")
         self.stack.setEnabled(True)
-        job.deleteLater()
         result, job.result = job.result, None
+        message = job.message
+        job.deleteLater()
         if self.leaving:
             if isinstance(result, ProfileSession):
                 result.close()
             self._settle()
-        elif job.message:
-            failed(job.message)
+        elif message:
+            failed(message)
         else:
             done(result)
 
@@ -609,7 +709,10 @@ class ProfileWindow(QMainWindow):
             return
         if action in ("Adopt", "Create Profile", "Restore"):
             if action == "Adopt":
-                work = partial(self.store.adopt, name, new)
+                choice = form.playground.currentData()
+                work = partial(self.store.adopt, name, new, inventory=form.review,
+                               playground=Path(choice) if choice else None,
+                               allow_missing_notes=form.consent.isChecked())
             elif action == "Restore":
                 work = partial(self.store.restore, path, password, name)
             else:
@@ -624,7 +727,7 @@ class ProfileWindow(QMainWindow):
                 work = partial(self.store.backup, session, password, path)
             else:
                 work = partial(self.store.cleanup_legacy, session, password, confirmed=True,
-                               backup_password=previous)
+                               backup_password=previous, project_root=form.project_root())
 
             def saved(result) -> None:
                 form.accept()
@@ -730,7 +833,7 @@ class ProfileWindow(QMainWindow):
 
     def _quit(self) -> None:
         self._allow_close = True
-        QTimer.singleShot(0, self.close)
+        QTimer.singleShot(0, self, self.close)
 
     def closeEvent(self, event) -> None:
         if self._allow_close:

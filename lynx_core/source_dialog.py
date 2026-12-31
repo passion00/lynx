@@ -8,7 +8,7 @@ from enum import StrEnum
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, Signal, Slot
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QDialogButtonBox, QHBoxLayout, QLabel, QListWidget,
@@ -61,13 +61,15 @@ class SourceWorker(QObject):
 
     finished = Signal(object)
     error = Signal(str)
-    progress = Signal(int)
+    progress = Signal(object, int)
 
     def __init__(self, job: SourceJob):
         super().__init__()
         self.session = active_session()
         self.job = job
         self.cancel = Cancellation()
+        self.output: Library | Excerpt | None = None
+        self.message = ""
 
     def _execute(self, store: DocumentStore) -> Library | Excerpt:
         self.cancel.check()
@@ -79,7 +81,7 @@ class SourceWorker(QObject):
         if action == SourceAction.ADD:
             added = collection = store.add(job.name, job.path)
         if action in (SourceAction.ADD, SourceAction.REFRESH):
-            store.refresh(collection, self.cancel, self.progress.emit)
+            store.refresh(collection, self.cancel, lambda count: self.progress.emit(self.cancel, count))
         elif action == SourceAction.RENAME:
             store.rename(collection, job.name)
         elif action == SourceAction.CLEAR:
@@ -93,24 +95,39 @@ class SourceWorker(QObject):
     @Slot()
     @session_worker
     def run(self) -> None:
+        """Compute a plain result off-thread. Delivery waits for native thread teardown."""
         try:
             job = self.job
             citation = job.report.lookup(job.handle) if job.action == SourceAction.OPEN and job.report else None
             if job.action == SourceAction.OPEN and not citation:
-                self.error.emit("This source link has expired. Ask again to refresh it.")
+                self.message = "This source link has expired. Ask again to refresh it."
                 return
             with closing(DocumentStore(temporary=bool(citation and citation.attachment))) as store:
                 output = self._execute(store)
             self.cancel.check()
-            self.finished.emit(output)
+            self.output = output
         except Cancelled:
-            self.error.emit("Indexing stopped. Refresh to finish any remaining documents.")
+            self.message = "Indexing stopped. Refresh to finish any remaining documents."
         except TurnFailure as error:
-            self.error.emit(str(error))
+            self.message = str(error)
         except (OSError, *DB_ERRORS, ValueError):
-            self.error.emit("Sources unavailable. Check access to the local index.")
+            self.message = "Sources unavailable. Check access to the local index."
         except Exception:
-            self.error.emit("Source operation failed. Try refreshing the collection.")
+            self.message = "Source operation failed. Try refreshing the collection."
+
+    def deliver(self) -> None:
+        if self.cancel.event.is_set():
+            self.error.emit("Indexing stopped. Refresh to finish any remaining documents.")
+        elif self.output is None:
+            self.error.emit(self.message or "Source operation failed. Try refreshing the collection.")
+        else:
+            result, self.output = self.output, None
+            self.finished.emit(result)
+
+    def release(self) -> None:
+        """Drop private payloads even if Qt has not processed DeferredDelete yet."""
+        self.output = self.job = self.session = None
+        self.message = ""
 
 
 def _note(text: str) -> QLabel:
@@ -158,6 +175,7 @@ class SourcesDialog(Panel):
         self.resize(640, 410)
         self.active: Collection | None = None
         self.busy = False
+        self._retired = False
         self.select_added = False
         self.pending: SourceJob | None = None
         self.items = QListWidget()
@@ -212,6 +230,8 @@ class SourcesDialog(Panel):
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def _selection(self) -> None:
+        if self._retired:
+            return
         current = self.current()
         for button in (self.add_folder, self.add_file):
             button.setEnabled(not self.busy)
@@ -273,6 +293,8 @@ class SourcesDialog(Panel):
             ))
 
     def submit(self, job: SourceJob) -> None:
+        if self._retired:
+            return
         if self.busy:
             if job.action == SourceAction.REMOVE:
                 self.pending = job
@@ -289,10 +311,23 @@ class SourcesDialog(Panel):
 
     @Slot(int)
     def progress(self, count: int) -> None:
-        self.notice.setText(f"Indexing · {count} files ready")
+        if self.busy and not self._retired:
+            self.notice.setText(f"Indexing · {count} files ready")
+
+    def retire(self) -> None:
+        self._retired = True
+        self.active = self.pending = None
+        self.busy = self.select_added = False
+        self.setEnabled(False)
+        with QSignalBlocker(self.items):
+            self.items.clear()
+        self.issues.clear()
+        self.notice.clear()
 
     @Slot(object)
     def updated(self, library: Library) -> None:
+        if self._retired:
+            return
         self.busy = False
         self.stop.hide()
         previous = self.current()
@@ -300,20 +335,28 @@ class SourcesDialog(Panel):
         self.select_added = False
         select = library.added or (previous.id if previous else active)
         self.active = None
-        self.items.clear()
-        selected_row = 0
-        for index, item in enumerate(library.collections):
-            using = item.id == active and item.enabled
-            if using:
-                self.active = item
-            marker = "● " if using else ""
-            row = QListWidgetItem(f"{marker}{item.name}   ·   {status(item)}")
-            row.setData(Qt.ItemDataRole.UserRole, item)
-            row.setToolTip(status(item))
-            self.items.addItem(row)
-            if item.id == select:
-                selected_row = index
-        self.items.setCurrentRow(selected_row)
+        # A LIST on reopen usually changes nothing. Retain the view's items
+        # and selection instead of resetting the model during a pending layout.
+        with QSignalBlocker(self.items):
+            while self.items.count() > len(library.collections):
+                self.items.takeItem(self.items.count() - 1)
+            selected_row = 0
+            for index, item in enumerate(library.collections):
+                using = item.id == active and item.enabled
+                if using:
+                    self.active = item
+                marker = "● " if using else ""
+                text = f"{marker}{item.name}   ·   {status(item)}"
+                row = self.items.item(index)
+                if row is None:
+                    row = QListWidgetItem(self.items)
+                if row.text() != text or row.data(Qt.ItemDataRole.UserRole) != item:
+                    row.setText(text)
+                    row.setData(Qt.ItemDataRole.UserRole, item)
+                    row.setToolTip(status(item))
+                if item.id == select:
+                    selected_row = index
+            self.items.setCurrentRow(selected_row)
         self._selection()
         self.selected.emit(self.active)
         self._next()
@@ -325,6 +368,8 @@ class SourcesDialog(Panel):
 
     @Slot(str)
     def failed(self, message: str) -> None:
+        if self._retired:
+            return
         self.busy = False
         self.stop.hide()
         self._selection()
@@ -354,6 +399,8 @@ class DetailsDialog(Panel):
                 elif step < len(report.results) and report.results[step].tool == Tool.VERIFY:
                     state = "Evaluated"
             label = "Read · Source revision" if result.tool == Tool.READ else result.tool.title()
+            if result.success and not result.covers_question:
+                label = "Arithmetic only"
             lines.append(f"{step}   {label}  ·  {state}\n{result.detail}")
             if result.inputs:
                 if report.citations:

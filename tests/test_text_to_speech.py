@@ -178,6 +178,8 @@ class TextToSpeechServiceTests(unittest.TestCase):
         voice.synthesize.side_effect = chunks
         synth = PiperSynthesizer("synthetic.onnx")
         synth._voice = voice
+        # Stub both outputs of initialize so cancellation uses no native runtime.
+        synth._synthesis_config = Mock()
         player = FakePlayer()
         player.stop = stopping.set
         service = TextToSpeechService(
@@ -203,6 +205,7 @@ class TextToSpeechServiceTests(unittest.TestCase):
                 closing.join(3)
             self.assertFalse(closing.is_alive())
             self.assertIsNone(synth._voice)
+            self.assertIsNone(synth._synthesis_config)
             self.assertEqual(sentences, [1])
             self.assertEqual(player.played, [])
             self.assertFalse(list(Path(directory).glob("lynx-tts-*.wav")))

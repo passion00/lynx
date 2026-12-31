@@ -1,4 +1,4 @@
-# Lynx 0.4.0 · Local profiles
+# Lynx 0.4.1 · Local profiles
 
 Lynx is a local-first English and Turkish assistant for Linux. The Cold Signal desktop streams answers from llama.cpp, remembers facts across conversations and can speak completed replies through Piper. Ordinary chat runs offline on a CPU. No paid API, online account, embedding model or dedicated GPU is required.
 
@@ -16,7 +16,11 @@ In Chat, choose **Instant**, **Auto** or **Deep**. Ask a question about a select
 
 The launcher resolves its own directory. Use `./run_lynx_gui.sh --version` to check the installation without starting a server. The legacy text client is available through `.venv/bin/python lynx.py`. The desktop provides the full memory, search, streaming and voice controls.
 
-**Upgrading from 0.2.1 or 0.3.0**  Close the old clients first. Keep the previous application and a consistent backup. Install the new pinned requirements into a Python 3.13 environment, check the version, then choose **Adopt existing Lynx data** before creating the first profile. Adoption is optional. It builds and verifies a new profile and a matching backup. The old plaintext files remain until deliberate cleanup. See [migration, backup and restore](docs/MIGRATION.md) for prerequisites, older schemas and rollback. Keep your existing model, voices and compatible server build.
+**Upgrading from 0.2.1 or 0.3.0**  Close all clients. Keep the old installation and a consistent, independently protected copy of the data and project `playground/`. Those versions saved notes there even with a custom `LYNX_DATA_DIR`. Before creating the first profile, choose **Adopt existing Lynx data**. Review every filename. If the installation moved, enter the original project folder and choose **Review inventory**. Cancel if anything is missing. Check the live profile and [restore the migration archive under a separate name](docs/MIGRATION.md) before considering cleanup. Originals stay in plaintext.
+
+**Already on 0.4.0**  Keep using the same vault, password, local models, voices, compatible server and dependency pins. The update cannot recover content missing from an earlier adoption. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-profiles). Old migration manifests cannot authorize deletion.
+
+Version 0.4.1 also groups trips by day for daily means and reads activity labels on either side of a measurement. **Actions** shows the rows, units and operations. See the [bilingual examples](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md) before relying on this repair.
 
 ## New installation
 
@@ -102,7 +106,9 @@ The **speaker** in the Chat header toggles Piper. With speech enabled, **Stop Vo
 
 The default data root is `data/` next to the application. Set `LYNX_DATA_DIR` before launch to use a separate catalog. Both clients still require explicit selection and unlock. The terminal supports `lock`, `switch` and `kill`. Use a private terminal because the terminal emulator controls scrollback.
 
-Profile names, lock status and minimal unlock metadata are visible. SQLite data, settings, indexes, note contents, imported assets and audit records use a per-profile vault. Original documents, previous copies and operating system storage remain separate. [Review the security boundaries](docs/PROFILE_SECURITY.md#what-stays-outside) and [test a restore](docs/MIGRATION.md#restore-a-backup) before relying on a backup. Lynx has no telemetry.
+Profile names, lock status and minimal unlock metadata are visible. SQLite data, settings, indexes, note contents, imported assets and audit records use a per-profile vault. Original documents, previous copies and operating system storage remain separate. [Review the security boundaries](docs/PROFILE_SECURITY.md#what-stays-outside) and [test a restore](docs/MIGRATION.md#restore-a-backup) before relying on a backup.
+
+Diagnostics stay in memory. The managed model runs with offline flags, and speech initialization requests the ONNX Runtime telemetry opt-out before loading Piper. A network alert during a previous review remains unattributed. See [offline behavior and the open alert](docs/PROFILE_SECURITY.md#offline-behavior-and-the-open-alert).
 
 **Settings → Diagnostics** shows in-memory timings, generation counts, context usage and server throughput when reported. See [performance](docs/PERFORMANCE.md), [project status](PROJECT_STATUS.md) and the [changelog](CHANGELOG.md).
 

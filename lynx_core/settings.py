@@ -128,6 +128,12 @@ def validate_host(host: str) -> None:
         raise ValueError("The local model requires a loopback address")
 
 
+def model_address(host: str) -> str:
+    """Use the same numeric loopback for binds and requests, bypassing DNS."""
+    validate_host(host)
+    return "127.0.0.1" if host.lower() == "localhost" else host
+
+
 def cls_default(field_name: str) -> Any:
     return getattr(LynxSettings(), field_name)
 

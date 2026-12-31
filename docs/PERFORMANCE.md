@@ -1,8 +1,12 @@
 # Performance and reproducibility
 
+## Repair checks in 0.4.1
+
+The inventory preview lists bounded filesystem metadata. The storage worker checks the complete legacy schema, snapshots committed pages in RAM and verifies the encrypted destination and separate migration archive. Allow memory for the source databases as well as password derivation. Deletion requires an open handle per input. Labeled calculations check rows outside the ranked hits, so large collections can cost more even with FTS5. The existing cancellation and action limits still apply. See [candidate validation](../PROJECT_STATUS.md) for the outstanding checks. No new timing or display-scale result is claimed here.
+
 ## Profiles in 0.4.0
 
-The current release uses a per-profile SQLCipher database. Unlock validates the database and derives a key using Argon2id with 64 MiB of memory. The desktop runs authentication, staged copies, migration and backups on a separate storage worker. Full integrity checks and backups read the database and can take longer as the archive grows. Allow enough local space for encrypted staged copies. See [security](PROFILE_SECURITY.md) and [migration](MIGRATION.md).
+Version 0.4.0 introduced a per-profile SQLCipher database. Unlock validates the database and derives a key using Argon2id with 64 MiB of memory. The desktop runs authentication, staged copies, migration and backups on a separate storage worker. Full integrity checks and backups read the database and can take longer as the archive grows. Allow enough local space for encrypted staged copies. See [security](PROFILE_SECURITY.md) and [migration](MIGRATION.md).
 
 A local synthetic check walked a flat folder of 500 small Markdown files three times through the profile-backed document manifest. Each walk retained exactly 1,002 encrypted discovery audit events, a decision and an outcome per file and one pair for the folder. Median elapsed time fell from 2.534 s with individual connections to 0.412 s with read-only discovery batches of up to 128 events. These are local wall times during development, excluding parsing, indexing and inference. Read audit records in an unfinished batch can be lost on a crash. A playground write still requires its own committed audit decision first.
 

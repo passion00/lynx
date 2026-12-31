@@ -18,7 +18,8 @@ from lynx_core.document_search import (
 from lynx_core.math_parser import literal
 from lynx_core.memory_text import fact_key, fold, tokenize
 from lynx_core.record_selection import (
-    GROUPED_NUMBER, UNCERTAIN, RecordScope, expand_range, record_scope, separate_step,
+    DAILY, GROUPED_NUMBER, UNCERTAIN, RecordLabel, RecordScope, activities, expand_range, record_scope,
+    separate_step,
 )
 from lynx_core.turn_types import FailureKind, TurnFailure
 from lynx_core.units import AREA_UNITS, UNITS, Unit, fold_units
@@ -134,6 +135,11 @@ def requested_task(prompt: str) -> str:
     }
     if follow and not operations.intersection({"sum", "mean", "difference"}):
         raise _question("Which total, mean or difference should the final operation follow?")
+    if operations == {"sum", "mean"} and DAILY.search(text) and re.search(
+        r"\b(?:daily total|(?:mean|average) (?:of (?:the )?)?total|"
+        r"ortalama (?:gunluk )?toplam\w*|gunluk toplam\w* ortalama\w*)\b", text
+    ):
+        return "mean"
     if len(operations) > 1:
         raise _question("Which single operation should I apply to the records?")
     # A rate can imply a product in a count question. It never changes
@@ -256,7 +262,10 @@ def selection(query: str, task: str) -> RecordScope | None:
         return None
     if task == "difference" and re.search(r"\bsubtract\b", query) and not re.search(r"\bfrom\b", query):
         raise _question("Which value should I subtract from which other value?")
-    return record_scope(query, record_targets(query, task))
+    scope = record_scope(query, record_targets(query, task))
+    if scope.group_by and task != "mean":
+        raise _question("Should I calculate one total or the average of the daily totals?")
+    return scope
 
 
 def _matching_lines(query: str, task: str, passages: list[Passage], named: set[str]) -> list[str]:
@@ -268,6 +277,7 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
     lines = []
     requested: set[tuple[str, str]] = set()
     matched: list[tuple[str, str]] = []
+    found_labels: list[str] = []
     dated: dict[str, list[set[str]]] = {}
     subtotals = False
     for passage in passages:
@@ -279,14 +289,14 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
             elif not (terms(line) & (days or keywords)) or (labels and not (record_terms(line) & labels)):
                 continue
             # A named row such as "Panel B" cannot answer a request for "Panel A".
-            label = re.match(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|]", line.strip())
-            if label:
-                targets = re.findall(r"\b" + re.escape(label[1]) + r"\s+([a-z]\d*|\d+)\b", query)
+            heading = re.match(r"^([^\W\d_]+)\s+([a-z]\d*|\d+)\s*[:|]", line.strip())
+            if heading:
+                targets = re.findall(r"\b" + re.escape(heading[1]) + r"\s+([a-z]\d*|\d+)\b", query)
                 if targets:
-                    requested.update((label[1], value) for value in targets)
-                    if label[2] not in targets:
+                    requested.update((heading[1], value) for value in targets)
+                    if heading[2] not in targets:
                         continue
-                    matched.append((label[1], label[2]))
+                    matched.append((heading[1], heading[2]))
             if not _NUMBER.search(_ROW_NUMBER.sub("", line.strip())):
                 if re.search(r"[:|=]|\b(?:pending|missing|unavailable|eksik|yok)\b", line) or days or labels:
                     raise _question("Which record supplies the missing measurement?")
@@ -301,12 +311,20 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                     raise _question("Which current, confirmed measurements should I use?")
                 if GROUPED_NUMBER.search(line):
                     raise _question("Is the comma a decimal point? Please use digits without grouping separators.")
-                prefix = scope.prefix(row)
-                if re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", fold(prefix)):
+                label = RecordLabel.parse(row)
+                key = label.fields
+                if (re.search(r"\b(?:and|or|ve|veya|ile)\b|[&+/]", label.text)
+                        or len(activities(key)) > 1):
                     raise _question("Which separate measurement belongs to each requested label?")
-                if re.search(r"\b(?:total|subtotal|toplam\w*)\b", fold(prefix)):
+                modifiers = {"morning", "evening", "afternoon", "night", "sabah", "aksam", "gece",
+                             "uphill", "downhill", "distance"}
+                if scope.quantity == "distance" and label.suffix and (
+                    re.search(r"[.;!?]", label.suffix)
+                    or primary_terms(label.suffix) - activities(key) - WEEKDAYS - modifiers - scope.qualifiers
+                ):
+                    raise _question("Which activity belongs to the measurement? Keep comments on a separate line.")
+                if re.search(r"\b(?:total|subtotal|toplam\w*)\b", label.text):
                     subtotals = True
-                key = primary_terms(prefix)
                 if row_days := key & WEEKDAYS:
                     # "Monday" and "Monday distance" can describe the very
                     # same measurement. Walking and driving are distinct.
@@ -315,6 +333,11 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
                     if len(row_days) != 1 or any(fields <= old or old <= fields for old in other):
                         raise _question("Which single current measurement belongs to each day and field?")
                     other.append(fields)
+            if labels:
+                # Use the same label grammar as retrieval. An area row has
+                # two dimensions and only its heading identifies the record.
+                words = label.words if scope else record_terms(line)
+                found_labels.extend(words & labels)
             lines.append(row.strip())
             contributed.add(passage.citation.filename)
     if subtotals and len(lines) > 1:
@@ -324,14 +347,15 @@ def _matching_lines(query: str, task: str, passages: list[Passage], named: set[s
     if set(matched) != requested or len(matched) != len(requested):
         raise _question("Which passage gives one record for every requested label?")
     if labels:
-        found = [name for row in lines for name in record_terms(row) & labels]
-        if set(found) != labels or len(found) != len(labels) or len(lines) != len(labels):
+        repeated = task in {"sum", "mean"} and labels <= activities(set(labels))
+        if (set(found_labels) != labels or len(found_labels) != len(lines)
+                or not repeated and len(lines) != len(labels)):
             raise _question("Which passage gives one record for every requested label?")
     if days:
         found = [day for row in lines for day in terms(row) & days]
         if (set(found) != days or len(found) != len(lines)
-                or task != "sum" and len(lines) != len(days)
-                or any(len(_NUMBER.findall(row)) != 1 for row in lines)):
+                or task != "sum" and not (scope and scope.group_by) and len(lines) != len(days)
+                or any(len(_NUMBER.findall(_ROW_NUMBER.sub("", row))) != 1 for row in lines)):
             if scope and scope.quantity:
                 raise scope.missing()
             raise _question("Which passage gives one value for each requested day?")
@@ -352,11 +376,7 @@ def _subtraction(prompt: str, lines: list[str]) -> list[str]:
 
     labels = []
     for row in lines:
-        row = fold(row)
-        prefix = re.split(r"[:|=]", row, maxsplit=1)[0]
-        if prefix == row:
-            prefix = _NUMBER.split(row, maxsplit=1)[0]
-        labels.append(words(prefix))
+        labels.append(words(RecordLabel.parse(row).text))
     unique = [labels[i] - labels[1 - i] for i in range(2)]
 
     def position(phrase: str) -> int:
@@ -532,6 +552,9 @@ class EvidenceCalculation:
     inputs: tuple[str, ...] = field(default=(), repr=False)
     operations: tuple[str, ...] = field(default=(), repr=False)
     expected: Fraction | None = field(default=None, repr=False)
+    day_keys: tuple[str, ...] = field(default=(), repr=False)
+    day_totals: tuple[str, ...] = field(default=(), repr=False)
+    observation_mean: bool = False
 
     def confirms(self, result: MathResult) -> bool:
         """Bind the text shown to the user to the checked value, expression and unit."""
@@ -598,14 +621,42 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
         raise _question("Which values in the selected passages should I combine?")
     if task == "product" and unit:
         raise _question("Which two dimensions should I use to calculate an area?")
+    day_keys = day_totals = ()
+    observation_mean = False
+    if task == "mean" and scope and scope.group_by == "day":
+        if len(lines) != len(values):
+            raise _question("Which single measurement belongs to each day and activity?")
+        labels = [RecordLabel.parse(row).fields for row in lines]
+        day_keys = tuple(next(iter(fields & WEEKDAYS), "") for fields in labels)
+        if not any(day_keys) and all(scope.quantity in fields and not activities(fields) for fields in labels):
+            # An already summarized, undated series has no trip labels to
+            # combine. Keep its observation mean explicit, without inferring dates.
+            if any(fields & {"average", "mean", "ortalama"} for fields in labels):
+                day_keys = ()
+                observation_mean = True
+        if day_keys and not all(day_keys):
+            raise _question("Which day does each measurement belong to? Label every daily record.")
     if task == "mean":
-        expression = "mean(" + "; ".join(values) + ")"
+        operands = values
+        if day_keys:
+            groups: dict[str, list[str]] = {}
+            for key, amount in zip(day_keys, values, strict=True):
+                groups.setdefault(key, []).append(amount)
+            if unit and unit.dimension == "temperature" and len(groups) < len(values):
+                raise _question("Which single temperature should I use for each day?")
+            suffix = " " + unit.symbol if unit else ""
+            day_totals = tuple(
+                f"{key.title()} {sum(literal(v.replace(',', '.')) for v in group)}{suffix}"
+                for key, group in groups.items()
+            )
+            operands = [" + ".join(group) for group in groups.values()]
+        expression = "mean(" + "; ".join(operands) + ")"
     elif task in ("sum", "product", "difference"):
         expression = {"sum": " + ", "product": " * ", "difference": " - "}[task].join(values)
     else:
         raise _question("Which calculation should I apply to the passages?")
     math = _aggregate(task, expression, unit, target)
-    operations = [task]
+    operations = ["sum by day", task] if day_keys else [task]
     # Compute the expected value from the bound records in standard units,
     # independently of the expression dispatched to the arithmetic worker.
     numbers = [literal(value.replace(",", ".")) for value in values]
@@ -618,7 +669,7 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
     else:
         value = sum(numbers, Fraction())
         if task == "mean":
-            value /= len(numbers)
+            value /= len(set(day_keys)) if day_keys else len(numbers)
     result_unit = target or unit
     if unit and result_unit:
         if result_unit != unit:
@@ -639,7 +690,8 @@ def passage_calculation(prompt: str, task: str, passages: list[Passage]) -> Evid
             value *= amount
         else:
             value /= amount
-    return EvidenceCalculation(math, tuple(lines), tuple(operations), value)
+    return EvidenceCalculation(math, tuple(lines), tuple(operations), value, day_keys,
+                               day_totals, observation_mean)
 
 
 def memory_conflict(memory: str, passages: list[Passage]) -> str:

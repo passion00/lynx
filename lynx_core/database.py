@@ -167,7 +167,9 @@ class LynxDatabase(MemoryStore):
                 fact TEXT NOT NULL,
                 source_conversation_id INTEGER,
                 source_message_id INTEGER,
-                created_at TEXT NOT NULL,
+                -- Earlier minimal facts upgraded to schema 4 can have no known date.
+                -- save_fact still records both timestamps for all new facts.
+                created_at TEXT,
                 updated_at TEXT,
                 confidence REAL DEFAULT 1.0,
                 is_active INTEGER DEFAULT 1,

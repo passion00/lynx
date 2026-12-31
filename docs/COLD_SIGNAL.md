@@ -4,6 +4,8 @@ Lynx launches fullscreen at a public profile picker. No chat, speaker label, pre
 
 ![Profile picker on a 1366×768 display at 150 percent scaling](images/profiles-150.png)
 
+**Adopt existing Lynx data** opens an inventory inside the same window. If you moved the application, enter the old project folder and choose **Review inventory**. Check the full paths and sizes. Several playgrounds require a choice. **Cancel** returns to the picker without importing files. Review [backup, restore and cleanup eligibility](MIGRATION.md) before proceeding. In Memory Manager, an older fact without a recorded timestamp shows **unknown**.
+
 Inside a profile, Home and Chat share the same window, conversation, scheduler and managed server. Home is available while the model starts. Resizing the window, switching pages and previewing a style do not request a new reply.
 
 ## Navigation
@@ -70,6 +72,8 @@ Hover over **Actions** for the mode explanation. Open it to see the server fallb
 4. Ask “Find exercise 3 in my notes” or “Seçili belgelerde atölye saatini ara.” A reference such as **Lab.md · lines 12–18** opens a read-only, highlighted excerpt. The same links can be reached with Tab in **Actions**. A missing or changed source shows an unavailable message. Ask again after refreshing.
 5. **Rename…** changes the display name. **Refresh** incrementally indexes changed files. **Disable** blocks the collection and keeps its text. **Enable** makes it available for selection again. **Clear text** retains the root and name for a later **Refresh**. **Remove** deletes the collection and its index after confirmation.
 
+The Chat shortcut and **Settings → Sources** share one collection view for this unlock. You can return through Home and Continue without losing your draft. Reopening keeps the same scroll viewport while the list refreshes. A worker finishes and joins before the GUI accepts its result. Lock and Exit cancel outstanding indexing and prevent late progress or results from entering the next session.
+
 The active profile database holds the file locations and extracted text. Use a profile password for protection at rest. Original files remain external. Chat history can contain the text of completed answers, including quotes. Removing a collection leaves earlier chats and saved facts in place. Source handles and action details are temporary. They expire after leaving the conversation, restarting, or exceeding the most recent 32 reports. Source files are never modified.
 
 Use the paperclip for one-turn input. Leave **Search passages** unchecked to send all selected text within the original attachment limits. Check it to search up to ten selected TXT, MD, PDF or DOCX files in memory instead of the active collection. Temporary references reopen the original file and check its revision. The paperclip selection clears after a successful answer. See [format and size limits](REASONING.md#document-limits).
@@ -114,7 +118,9 @@ The first exit request stops new work and interrupts active requests. Repeated r
 
 ## Reproduce the screenshots
 
-The [Home and Chat images](../README.md) and guide images are offscreen Qt captures using synthetic conversations and facts. The tool sets a private temporary home, supplies fake startup and speech services, checks for one visible window and the bundled wallpaper, and exits through normal cleanup. With `--reasoning` it also indexes a synthetic document and performs a verified calculation. Choose a new output folder per run.
+The [Home and Chat images](../README.md) and guide images are earlier offscreen Qt captures using synthetic conversations and facts. They predate the 0.4.1 repairs. The tool sets a private temporary home, supplies fake startup and speech services, checks for one visible window and the bundled wallpaper, and exits through normal cleanup. With `--reasoning` it also indexes a synthetic document and performs a verified calculation. Choose a new output folder per run.
+
+Add `--inventory` to capture `adoption.png` and `playgrounds.png` from a separate synthetic installation with two different notes named `İzmir.txt`. The tool cancels before adoption and checks the catalog remains empty. These captures are pending validation.
 
 ```bash
 output=$(mktemp -d)

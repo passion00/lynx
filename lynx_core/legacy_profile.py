@@ -1,171 +1,316 @@
-"""Opt-in adoption of v0.2.1/v0.3.0 data. Never open legacy files during catalog listing."""
+"""Opt-in adoption and proof of complete, protected conversion. No discovery-time database reads."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
-import sqlite3
-from contextlib import closing
+import shutil
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
+from uuid import uuid4
 
-from lynx_core.database import SCHEMA_VERSION, LynxDatabase
-from lynx_core.document_search import index_text
+from lynx_core.database import LynxDatabase
 from lynx_core.document_store import _SCHEMA
+from lynx_core.legacy_database import LegacyDatabase, read_legacy_database
+from lynx_core.legacy_inventory import CHANGED, DATABASES, LegacyFile, LegacyInventory, directory, inventory
 from lynx_core.paths import PROJECT_ROOT
-from lynx_core.profile_storage import ProfileError, ProfileSession, private_file
+from lynx_core.profile_backup import atomic_move
+from lynx_core.profile_storage import DB_ERRORS, ProfileError, ProfileSession
 
-_CHAT_TABLES = ("conversations", "messages", "conversation_summaries", "web_sources",
-                "facts", "fact_terms", "fact_embeddings")
-_DOCUMENT_TABLES = ("collections", "documents", "passages")
-_DATABASES = ("lynx.db", "sources/index.sqlite3")
-_CHANGED = "Legacy data changed. Close the old client and review the originals before continuing."
+_PROOF = "No complete v0.4.1 migration proof. Keep the original files and the migration backup."
+_RECOVERY = "Cleanup interrupted. Preserve remaining originals, hidden cleanup files and the verified backup."
+MISSING_NOTES = (
+    "The old audit is incomplete or shows more playground saves than files. "
+    "Review the old project folder. If all available notes are listed, you can confirm "
+    "a partial import. Cleanup will stay disabled."
+)
 
 
 def legacy_present(root: Path) -> bool:
-    return any((root / name).is_file() for name in (*_DATABASES, "settings.json"))
+    # Check only the names under the prepared data root. Never descend
+    # through a possibly linked Sources directory while listing profiles.
+    with os.scandir(root) as entries:
+        return any(entry.name in {"lynx.db", "settings.json", "permission_audit.jsonl",
+                                  "sources", "appearance", "attachments", "notes", "playground"}
+                   for entry in entries)
 
 
-def _legacy_files(root: Path) -> dict[str, Path]:
-    files = {}
-    for name in (*_DATABASES, "settings.json", "permission_audit.jsonl"):
-        path = root / name
-        if path.exists() or path.is_symlink():
-            private_file(path)
-            files[name] = path
-            if name in _DATABASES:
-                for suffix in ("-journal", "-wal", "-shm"):
-                    sidecar = path.with_name(path.name + suffix)
-                    if sidecar.exists() or sidecar.is_symlink():
-                        private_file(sidecar)
-                        if suffix != "-shm":
-                            files[name + suffix] = sidecar
-    for category in ("appearance", "attachments", "notes", "playground"):
-        base = root / category
-        if category == "playground" and root == PROJECT_ROOT / "data":
-            base = PROJECT_ROOT / category
-        if base.is_symlink():
-            raise ProfileError("Linked legacy directories cannot be adopted.")
-        if not base.exists():
-            continue
-        if not base.is_dir():
-            raise ProfileError("Invalid legacy folder.")
-        for directory, children, names in base.walk(on_error=_failed_walk):
-            for name in names:
-                path = directory / name
-                private_file(path)
-                files[category + "/" + path.relative_to(base).as_posix()] = path
-                if len(files) > 10000:
-                    raise ProfileError("Too many legacy files. Keep the originals and review the folder.")
-    return files
+def legacy_inventory(root: Path, project_root: Path | None = None) -> LegacyInventory:
+    return inventory(root, PROJECT_ROOT, project_root)
 
 
-def _failed_walk(error: OSError) -> None:
-    raise error
+def _hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
-def _digest(files: dict[str, Path]) -> dict[str, str]:
-    result = {}
-    for name, path in files.items():
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as stream:
-            result[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return result
-
-
-def _copy_database(path: Path, destination, tables: tuple[str, ...]) -> None:
-    # Each legacy SQLite transaction is a consistent read, including committed
-    # WAL data. Import known columns only, never schema SQL, views or triggers.
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as old:
-        old.execute("PRAGMA trusted_schema=OFF")
-        old.execute("PRAGMA temp_store=MEMORY")
-        old.execute("BEGIN")
-        if old.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            raise ProfileError("The legacy database failed its integrity check.")
-        if old.execute("PRAGMA foreign_key_check").fetchone():
-            raise ProfileError("Invalid legacy references. Keep the original for repair.")
-        if tables == _CHAT_TABLES and old.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-            raise ProfileError("Expected a Lynx v0.2.1 or v0.3.0 database (schema 4).")
-        existing = {name for (name,) in old.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not set(tables) <= existing:
-            raise ProfileError("Required legacy tables are missing.")
-        with destination:
-            destination.execute("BEGIN IMMEDIATE")
-            destination.execute("PRAGMA defer_foreign_keys=ON")
-            for table in tables:
-                columns = [row[1] for row in destination.execute(f"PRAGMA table_info({table})")]
-                original = {row[1] for row in old.execute(f"PRAGMA table_info({table})")}
-                if original != set(columns):
-                    raise ProfileError("Unknown legacy columns. No data has been replaced.")
-                fields = ",".join(columns)
-                placeholders = ",".join("?" for _ in columns)
-                rows = old.execute(f"SELECT {fields} FROM {table}")
-                while batch := rows.fetchmany(128):
-                    destination.executemany(f"INSERT INTO {table}({fields}) VALUES({placeholders})", batch)
-                if (destination.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-                        != old.execute(f"SELECT count(*) FROM {table}").fetchone()[0]):
-                    raise ProfileError("Legacy row validation failed.")
-            if tables == _CHAT_TABLES and "sqlite_sequence" in existing:
-                for table, seq in old.execute("SELECT name,seq FROM sqlite_sequence"):
-                    if table in tables:
-                        destination.execute("DELETE FROM sqlite_sequence WHERE name=?", (table,))
-                        destination.execute("INSERT INTO sqlite_sequence VALUES(?,?)", (table, seq))
-            if tables == _DOCUMENT_TABLES:
-                passages = destination.execute(
-                    "SELECT p.id,d.relative,p.text FROM passages p JOIN documents d USING(revision)"
-                )
-                while batch := passages.fetchmany(128):
-                    destination.executemany("UPDATE passages SET terms=? WHERE id=?", [
-                        (index_text(Path(relative).name, text), pid) for pid, relative, text in batch
-                    ])
-
-
-def import_legacy(root: Path, db) -> None:
-    files = _legacy_files(root)
-    before = _digest(files)
-    if not files:
-        raise ProfileError("No legacy data found.")
-    LynxDatabase(connection=db)
-    db.executescript(_SCHEMA)
-    for name, tables in zip(_DATABASES, (_CHAT_TABLES, _DOCUMENT_TABLES)):
-        if name in files:
-            _copy_database(files[name], db, tables)
-    with db:
-        for name, path in files.items():
-            if name.startswith(_DATABASES):
+def _missing_notes(files: tuple[LegacyFile, ...]) -> bool:
+    """The old path-free audit can warn about an omission, never locate a file."""
+    audit = next((item for item in files if item.name == "permission_audit.jsonl"), None)
+    if audit is None:
+        return False
+    available = sum(item.name.startswith("playground/") for item in files)
+    pending: set[str] = set()
+    with audit.open() as stream:
+        while line := stream.readline(65537):
+            if len(line) > 65536:
+                return True
+            try:
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                return True
+            if not isinstance(entry, dict):
+                return True
+            if entry.get("operation") != "write_playground_file":
                 continue
-            if path.stat().st_size > 64 * 1024 * 1024:
-                raise ProfileError("Legacy file exceeds the 64 MiB import limit. Review the originals.")
-            content = path.read_bytes()
-            if name == "settings.json":
-                if not isinstance(json.loads(content), dict):
-                    raise ProfileError("Invalid legacy preferences.")
-                category, label = "settings", "desktop"
-            elif name == "permission_audit.jsonl":
-                category, label = "legacy", "audit"
+            # Both writers were create-only. A failed overwrite did not add
+            # a file, but an allowed write with no outcome is inconclusive.
+            event_id = entry.get("event_id")
+            if not isinstance(event_id, str) or not event_id:
+                return True
+            if entry.get("event") == "decision":
+                if entry.get("allowed") is False:
+                    continue
+                if entry.get("allowed") is not True or event_id in pending:
+                    return True
+                pending.add(event_id)
+            elif entry.get("event") == "outcome" and event_id in pending:
+                pending.remove(event_id)
+                if entry.get("status") == "success":
+                    available -= 1
+                    if available < 0:
+                        return True
+                elif entry.get("status") != "failed":
+                    return True
             else:
-                category, label = name.split("/", 1)
-            db.execute("INSERT INTO lynx_objects VALUES(?,?,?)", (category, label, content))
-        if _digest(_legacy_files(root)) != before:
-            raise ProfileError(_CHANGED)
-        db.execute("INSERT INTO lynx_objects VALUES('legacy_cleanup','manifest',?)",
-                   (json.dumps(before, sort_keys=True).encode(),))
+                return True
+    return bool(pending)
 
 
-def cleanup_legacy(root: Path, session: ProfileSession, backup) -> None:
-    """Only delete the exact verified migration inputs, never dereference stored paths."""
+def cleanup_supported(manifest: bytes) -> bool:
+    """Flat v0.4.0 manifests, partial selections and WAL snapshots cannot authorize deletion."""
+    try:
+        proof = json.loads(manifest)
+        if not isinstance(proof, dict) or proof.get("format") != "lynx-legacy-041":
+            return False
+        files = proof.get("files")
+        return (proof.get("complete") is True and isinstance(files, dict) and bool(files)
+                and isinstance(proof.get("snapshots"), dict)
+                and not any(db + suffix in files for db in DATABASES for suffix in ("-wal", "-shm")))
+    except (TypeError, ValueError, RecursionError):
+        return False
+
+
+@dataclass(repr=False)
+class Migration:
+    review: LegacyInventory
+    files: tuple[LegacyFile, ...]
+    digests: dict[str, str]
+    databases: dict[str, LegacyDatabase]
+    snapshots: dict[str, bytes]
+    missing_notes: bool
+
+    def manifest(self) -> bytes:
+        # Bind roots, identities, committed data and independent snapshots.
+        # Never use a path read from a manifest as filesystem authority.
+        proof = {
+            "format": "lynx-legacy-041",
+            "complete": len(self.review.playgrounds) <= 1 and not self.missing_notes,
+            "roots": [_hash(os.fsencode(path)) for path in self.review.playgrounds],
+            "directories": [[_hash(os.fsencode(path)), device, inode]
+                            for path, device, inode in self.review.directories],
+            "files": {item.name: [_hash(os.fsencode(item.path)), item.stamp, self.digests[item.name]]
+                      for item in self.files},
+            "snapshots": {name: _hash(content) for name, content in self.snapshots.items()},
+        }
+        return json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()
+
+    def check(self) -> None:
+        if (legacy_inventory(self.review.root, self.review.project_root) != self.review
+                or any(item.digest() != self.digests[item.name] for item in self.files)):
+            raise ProfileError(CHANGED)
+
+    def verify(self, db, *, archive: bool = False, allow_new: bool = False) -> None:
+        row = db.execute("SELECT content FROM lynx_objects WHERE category='legacy_cleanup' "
+                         "AND name='manifest'").fetchone()
+        if not row or row[0] != self.manifest():
+            raise ProfileError(_PROOF)
+        for database in self.databases.values():
+            database.verify(db, allow_new=allow_new)
+        for item in self.files:
+            if item.database_file:
+                continue
+            row = db.execute("SELECT content FROM lynx_objects WHERE category=? AND name=?",
+                             item.object_key).fetchone()
+            if not row or _hash(row[0]) != self.digests[item.name]:
+                raise ProfileError("An imported file is missing or changed. Keep the originals.")
+        if archive:
+            stored = {r[0]: _hash(r[1]) for r in db.execute(
+                "SELECT name,content FROM lynx_objects WHERE category='legacy_snapshot'"
+            )}
+            if stored.keys() != self.databases.keys() or stored != {
+                name: _hash(content) for name, content in self.snapshots.items()
+            }:
+                raise ProfileError(_PROOF)
+
+
+@contextmanager
+def prepare_legacy(root: Path, review: LegacyInventory, playground: Path | None = None, *,
+                   allow_missing_notes: bool = False) -> Iterator[Migration]:
+    """Preflight every input before staging anything. Keep both SQLite read snapshots pinned."""
+    if review != legacy_inventory(root, review.project_root):
+        raise ProfileError(CHANGED)
+    files = review.select(playground)
+    missing_notes = _missing_notes(files)
+    if missing_notes and allow_missing_notes is not True:
+        raise ProfileError(MISSING_NOTES)
+    digests = {item.name: item.digest() for item in files}
+    with ExitStack() as stack:
+        databases = {}
+        for item in files:
+            if item.name in DATABASES:
+                databases[item.name] = stack.enter_context(
+                    read_legacy_database(item, wal=item.name + "-wal" in digests)
+                )
+            elif item.name == "settings.json":
+                try:
+                    if not isinstance(json.loads(item.content(digests[item.name])), dict):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    raise ProfileError("Invalid legacy preferences. Expected a JSON object.") from None
+        # On cleanup, reconstruct the expected images from the checked
+        # originals as well. The archive cannot supply its own expected hash.
+        try:
+            snapshots = {name: db.protected_copy() for name, db in databases.items()}
+        except (OverflowError, MemoryError):
+            raise ProfileError("Not enough memory for a complete legacy SQLite snapshot.") from None
+        migration = Migration(review, files, digests, databases, snapshots, missing_notes)
+        migration.check()
+        yield migration
+
+
+def import_legacy(migration: Migration, db) -> None:
+    LynxDatabase(connection=db, use_fts=False)
+    db.executescript(_SCHEMA)
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("PRAGMA defer_foreign_keys=ON")
+            for database in migration.databases.values():
+                database.copy_into(db)
+            for item in migration.files:
+                if not item.database_file:
+                    content = item.content(migration.digests[item.name])
+                    db.execute("INSERT INTO lynx_objects VALUES(?,?,?)", (*item.object_key, content))
+            db.execute("INSERT INTO lynx_objects VALUES('legacy_cleanup','manifest',?)",
+                       (migration.manifest(),))
+            migration.verify(db)
+    except DB_ERRORS:
+        raise ProfileError("Unsupported legacy values or references. The schema cannot round-trip safely.") from None
+    # Build the contentless index from verified data using only our own triggers.
+    LynxDatabase(connection=db)
+    migration.check()
+
+
+@dataclass(repr=False)
+class _Removal:
+    item: LegacyFile
+    parent: int
+    stream: BinaryIO
+    temporary: Path
+    moved: bool = False
+    removed: bool = False
+
+    def move(self) -> None:
+        source = Path(self.item.path.name)
+        self.item.check(os.stat(source, dir_fd=self.parent, follow_symlinks=False))
+        atomic_move(source, self.temporary, directory_fd=self.parent)
+        self.moved = True
+        self.check_identity()
+
+    def check_identity(self) -> None:
+        info = os.stat(self.temporary, dir_fd=self.parent, follow_symlinks=False)
+        if ((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != self.item.stamp[:4]
+                or info.st_nlink != 1):
+            raise ProfileError(CHANGED)
+
+    def rollback(self) -> None:
+        if self.removed:
+            # Even after an unlink the pinned descriptor still owns the bytes.
+            # Recreate only a missing file, never overwrite a concurrent writer.
+            self.stream.seek(0)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_EXCL
+            with os.fdopen(os.open(self.temporary, flags, 0o600, dir_fd=self.parent), "wb") as target:
+                shutil.copyfileobj(self.stream, target)
+                target.flush()
+                os.fsync(target.fileno())
+        if self.moved:
+            atomic_move(self.temporary, Path(self.item.path.name), directory_fd=self.parent)
+
+
+def _remove_verified(migration: Migration, session: ProfileSession, check_backup: Callable[[], None]) -> None:
+    """Acquire every descriptor before the first rename. Roll back failures without replacing files."""
+    with ExitStack() as stack:
+        removals = []
+        parents = {}
+        for item in migration.files:
+            if item.path.parent not in parents:
+                parents[item.path.parent] = stack.enter_context(directory(item.path.parent))
+            parent = parents[item.path.parent]
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            stream = stack.enter_context(os.fdopen(os.open(item.path.name, flags, dir_fd=parent), "rb"))
+            item.check(os.fstat(stream.fileno()))
+            removals.append(_Removal(item, parent, stream, Path(".lynx-cleanup-" + uuid4().hex)))
+        migration.check()
+        with closing(session.connect()) as live:
+            try:
+                with live:
+                    live.execute("BEGIN IMMEDIATE")
+                    migration.verify(live, allow_new=True)
+                    check_backup()
+                    for removal in removals:
+                        removal.move()
+                    for removal in removals:
+                        if hashlib.file_digest(removal.stream, "sha256").hexdigest() != migration.digests[removal.item.name]:
+                            raise ProfileError(CHANGED)
+                    moved = {r.item.path.parent / r.temporary: r.item for r in removals}
+                    review = migration.review
+                    if inventory(review.root, PROJECT_ROOT, review.project_root, moved=moved) != review:
+                        raise ProfileError(CHANGED)
+                    check_backup()
+                    for removal in removals:
+                        removal.check_identity()
+                        os.unlink(removal.temporary, dir_fd=removal.parent)
+                        removal.removed = True
+                    for parent in parents.values():
+                        os.fsync(parent)
+                    check_backup()
+                    live.execute("DELETE FROM lynx_objects WHERE category='legacy_cleanup'")
+            except BaseException:
+                failed = False
+                for removal in reversed(removals):
+                    try:
+                        removal.rollback()
+                    except OSError:
+                        failed = True
+                if failed:
+                    raise ProfileError(_RECOVERY) from None
+                raise
+
+
+def cleanup_legacy(root: Path, session: ProfileSession, backup, *, check_backup: Callable[[], None],
+                   project_root: Path | None = None) -> None:
     manifest = session.read("legacy_cleanup", "manifest")
-    saved = backup.execute(
-        "SELECT content FROM lynx_objects WHERE category='legacy_cleanup' AND name='manifest'"
-    ).fetchone()
-    if not manifest or not saved or manifest != saved[0]:
-        raise ProfileError("No matching verified migration backup.")
-    files = _legacy_files(root)
-    if _digest(files) != json.loads(manifest):
-        raise ProfileError(_CHANGED)
-    for path in files.values():
-        path.unlink()
-    for name in _DATABASES:
-        if name in files:
-            (root / (name + "-shm")).unlink(missing_ok=True)
-    with closing(session.connect()) as db, db:
-        db.execute("DELETE FROM lynx_objects WHERE category='legacy_cleanup'")
+    saved = backup.execute("SELECT content FROM lynx_objects WHERE category='legacy_cleanup' "
+                           "AND name='manifest'").fetchone()
+    if not manifest or not saved or manifest != saved[0] or not cleanup_supported(manifest):
+        raise ProfileError(_PROOF)
+    review = legacy_inventory(root, project_root)
+    if any(item.database_file and item.name not in DATABASES for item in review.files):
+        raise ProfileError("SQLite sidecars are present. Keep the originals and close the old client.")
+    with prepare_legacy(root, review) as migration:
+        migration.verify(backup, archive=True)
+        _remove_verified(migration, session, check_backup)

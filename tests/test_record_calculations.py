@@ -13,6 +13,9 @@ from lynx_core.calculation import calculate
 from lynx_core.database import LynxDatabase
 from lynx_core.document_store import DocumentStore
 from lynx_core.permission_manager import PermissionManager
+from lynx_core.profile_storage import ProfileSession
+from lynx_core.profiles import ProfileStore
+from lynx_core.record_selection import RecordScope
 from lynx_core.settings import LynxSettings
 from lynx_core.turn import ForegroundTurn, TurnHooks, TurnServices
 from lynx_core.turn_types import FailureKind, Tool, TurnFailure, TurnOutput, TurnRequest, Verification
@@ -20,17 +23,20 @@ from lynx_core.turn_types import FailureKind, Tool, TurnFailure, TurnOutput, Tur
 
 class RecordCalculations(unittest.TestCase):
     def ask(self, records: str | dict[str, str] | None, prompt: str, *, fts: bool = True,
-            change: str = "") -> TurnOutput:
+            change: str = "", session: ProfileSession | None = None) -> TurnOutput:
         with ExitStack() as stack:
             home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
             files = home / "trips"
             files.mkdir()
             private = home / "profile"
-            db = stack.enter_context(closing(LynxDatabase(private / "lynx.db")))
+            if session:
+                stack.enter_context(session.bound())
+            db = stack.enter_context(closing(LynxDatabase(None if session else private / "lynx.db")))
             manager = PermissionManager(home_dir=home, audit_path=private / "audit.jsonl")
 
             def open_store(**kwargs):
-                return DocumentStore(private / "index.db", manager=manager, use_fts=fts, **kwargs)
+                return DocumentStore(None if session else private / "index.db",
+                                     manager=manager, use_fts=fts, **kwargs)
 
             collection = None
             if records:
@@ -338,3 +344,226 @@ class RecordCalculations(unittest.TestCase):
         self.check(a + "\nWednesday: driving distance 1 km\n" + b,
                    "Find total walking distance in my notes.",
                    "8 km", (a, b), ("sum",))
+
+    def test_041_review_examples_foreground_fts_fallback_and_protected_profile(self) -> None:
+        trips = ("Monday walking distance: 8 km", "Monday driving distance: 16 km",
+                 "Tuesday walking distance: 6 km")
+        walks = ("Pazartesi yürüyüş mesafesi: 4 km", "Salı: 7 km yürüyüş")
+        suffix = ("Monday: 12 km walking", "Tuesday: 3 km driving", "Wednesday walking distance: 4 km")
+        activity = ("Walking distance: 16 km", "Driving distance: 3 km")
+        short = ("Walking: 4 km", "Swimming: 2 km")
+        control = ("Walking distance: 4 km", "Swimming distance: 2 km")
+        days = ("Monday: 12 km", "Tuesday: 4 km", "Wednesday: 9 km")
+        route = ("Monday distance: 12 km", "Tuesday distance: 4 km")
+        turkish = ("Pazartesi: 8 km", "Salı: 6 km", "Çarşamba: 2 km")
+        travel = ("Sürüş mesafesi: 18 km", "Yürüyüş mesafesi: 7 km")
+        duration = ("Monday duration: 2 hours", "Tuesday duration: 4 hours")
+        all_distance = "In my notes, what is the total distance?"
+        walking = "In my notes, what is the total walking distance?"
+        cases = (
+            (trips, "In my notes, what is my average distance per day?",
+             "15 km", trips, ("sum by day", "mean")),
+            (walks, "Notlarımda toplam yürüyüş mesafesi nedir?", "11 km", walks, ("sum",)),
+            (short, all_distance, "6 km", short, ("sum",)),
+            (control, all_distance, "6 km", control, ("sum",)),
+            (suffix, walking, "16 km", (suffix[0], suffix[2]), ("sum",)),
+            (activity, walking, "16 km", activity[:1], ("sum",)),
+            (activity, "In my notes, what is the total driving distance?", "3 km", activity[1:], ("sum",)),
+            (activity, all_distance, "19 km", activity, ("sum",)),
+            (days, "In my notes, calculate total distance Monday through Wednesday.",
+             "25 km", days, ("sum",)),
+            (days, "In my notes, calculate total distance for Monday and Wednesday.",
+             "21 km", days[::2], ("sum",)),
+            (route, "In my notes, find the total distance in meters, then add 2 m.",
+             "16002 m", route, ("sum", "convert km → m", "add 2 m")),
+            (days[:2], "In my notes, subtract Tuesday from Monday, then halve the result.",
+             "4 km", days[:2], ("difference", "divide by 2")),
+            (turkish, "Notlarımda Pazartesi’den Çarşamba’ya kadar toplam mesafeyi hesapla.",
+             "16 km", turkish, ("sum",)),
+            (travel, "Notlarımda toplam yürüyüş mesafesi nedir?", "7 km", travel[1:], ("sum",)),
+        )
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        catalog = ProfileStore(home / "profiles-home")
+        profile = catalog.create("Bilingual", "synthetic")
+        testing = catalog.create("Testing", testing=True)
+        for fts in (True, False):
+            with closing(catalog.unlock(profile.identifier, "synthetic")) as unlocked:
+                for session in (None, unlocked):
+                    for rows, prompt, expected, inputs, operations in cases:
+                        with self.subTest(prompt=prompt, fts=fts, protected=bool(session), rows=rows):
+                            output = self.ask("\n".join(rows), prompt, fts=fts, session=session)
+                            report = output.report
+                            self.assertFalse(report.clarification, output.answer)
+                            self.assertIn("= " + expected + "\n", output.answer)
+                            self.assertEqual(report.answer_verification, Verification.VERIFIED)
+                            self.assertEqual([step.tool for step in report.results],
+                                             [Tool.SEARCH, Tool.READ, Tool.CALCULATOR, Tool.VERIFY])
+                            self.assertEqual(report.results[2].inputs, inputs)
+                            self.assertEqual(report.results[2].operations, operations)
+                            self.assertEqual([c.filename for c in report.citations], ["route.md"])
+                            self.assertEqual(report.results[-1].verification, Verification.VERIFIED)
+                            self.assertEqual(report.citations[0].turn_id, report.turn_id)
+                            if rows == trips:
+                                self.assertIn("mean(8 + 16; 6)", output.answer)
+                                self.assertIn("Monday 24 km", output.answer)
+                                self.assertIn("Tuesday 6 km", output.answer)
+                                self.assertIn("15 km/day", output.answer)
+                    missing = self.ask("\n".join(duration),
+                                       "In my notes, what is the average distance for Monday and Tuesday?",
+                                       fts=fts, session=session)
+                    self.assertTrue(missing.report.clarification)
+                    self.assertNotEqual(missing.report.answer_verification, Verification.VERIFIED)
+                    self.assertNotIn(Tool.CALCULATOR, missing.report.successful_tools)
+                    arithmetic = self.ask(None, "Calculate (12-4)/2.", fts=fts, session=session)
+                    self.assertIn("= 4", arithmetic.answer)
+                    self.assertEqual(arithmetic.report.answer_verification, Verification.VERIFIED)
+        with closing(catalog.unlock(testing.identifier)) as session, session.bound(), closing(DocumentStore()) as store:
+            self.assertFalse(store.collections())
+            with closing(LynxDatabase()) as db:
+                self.assertFalse(db.list_recent_messages())
+        with (closing(catalog.unlock(profile.identifier, "synthetic")) as session, session.bound(),
+              closing(DocumentStore()) as store, closing(LynxDatabase()) as db):
+            self.assertEqual(len(store.collections()), 2 * (len(cases) + 1))
+            count = db.connection.execute("SELECT count(*) FROM conversations").fetchone()[0]
+            self.assertEqual(count, 2 * (len(cases) + 2))
+
+    def test_041_grouped_rows_with_older_index_terms_and_changed_files(self) -> None:
+        a, b, c = "Salı: 13 km yürüyerek", "Friday: 2 km kayaking", "Cuma: 9 km yüzerek"
+        records = {"a.txt": a, "b.txt": b, "c.txt": c, "d.txt": "Cuma süre: 7 saat"}
+        with patch("lynx_core.document_store.index_text", return_value="legacy vocabulary"):
+            for question in (
+                "In my notes, what is the average total distance per day?",
+                "Notlarımdaki gün başına ortalama mesafe nedir?",
+            ):
+                self.check(records, question, "12 km", (a, b, c), ("sum by day", "mean"),
+                           ("a.txt", "b.txt", "c.txt"))
+        for fts in (True, False):
+            with self.assertRaises(TurnFailure) as caught:
+                self.ask(records, "In my notes, what is the daily average distance?", fts=fts, change="c.txt")
+            self.assertEqual(caught.exception.kind, FailureKind.STALE)
+            self.assertFalse(self.turn.report().citations)
+            self.assertNotEqual(self.turn.report().answer_verification, Verification.VERIFIED)
+
+    def test_041_distinct_trip_labels_and_explicit_activity_lists(self) -> None:
+        a, b = "Salı: 3 km walking morning", "Tuesday: 6 km evening walk"
+        c, d = "Sunday: 5 km swimming", "Saturday: 10 km skating"
+        rows = "\n".join((d, a, c, b))
+        self.check(rows, "In my notes, find the average walking distance per day.",
+                   "9 km", (a, b), ("sum by day", "mean"))
+        self.check(rows, "In my notes, find total distance for walking and swimming.",
+                   "14 km", (a, c, b), ("sum",))
+        self.check(rows, "Notlarımda toplam paten mesafesi nedir?", "10 km", (d,), ("sum",))
+
+    def test_041_named_rows_keep_identifiers_separate_from_dimensions_and_activities(self) -> None:
+        first = "Panel A: width 3 cm, height 6 cm."
+        chosen = "Panel C: width 25 cm, height 4 cm."
+        question = "In my notes, calculate the area of Panel C in mm²."
+        self.check(first + "\n" + chosen, question, "10000 mm²", (chosen,), ("area",))
+        self.check(chosen + "\n" + first, "Search the project for the area of Panel A.",
+                   "18 cm²", (first,), ("area",))
+        a, b = "Trip 2: 7 km walking", "Trip 3: swimming distance 2 km"
+        self.check("\n".join((a, "Trip 4: 8 km running", b)),
+                   "In my notes, find the total distance of Trip 2 and Trip 3.",
+                   "9 km", (a, b), ("sum",))
+        monday = ("Trip 9: Monday: 8 km walking", "Trip 2: Monday swimming distance: 6 km")
+        tuesday = "Trip 3: Tuesday: 4 km swimming"
+        self.check("\n".join((tuesday, *monday)),
+                   "In my notes, find the average distance per day for Monday and Tuesday.",
+                   "9 km", (*monday, tuesday), ("sum by day", "mean"))
+        for fts in (True, False):
+            for records in (first, chosen + "\nPanel C: width 7 cm, height 8 cm."):
+                with self.subTest(fts=fts, records=records):
+                    result = self.ask(records, question, fts=fts)
+                    self.assertTrue(result.report.clarification)
+                    self.assertNotIn(Tool.CALCULATOR, result.report.successful_tools)
+                    self.assertNotEqual(result.report.answer_verification, Verification.VERIFIED)
+
+    def test_041_undated_summaries_cannot_certify_a_daily_answer(self) -> None:
+        for fts in (True, False):
+            result = self.ask("Average distance: 6 km\nAverage distance: 10 km",
+                              "In my notes, find average distance per day.", fts=fts)
+            self.assertIn("= 8 km", result.answer)
+            self.assertIn("per observation", result.answer)
+            self.assertIn("Which measurements", result.answer)
+            self.assertNotIn("km/day", result.answer)
+            self.assertNotEqual(result.report.answer_verification, Verification.VERIFIED)
+
+    def test_041_group_keys_activity_variants_and_ordered_conversions(self) -> None:
+        a, b, c = "Friday: 6 km kayaking", "Saturday: 4 km swimming", "Friday: 8 km cycling"
+        for prompt in ("Find the daily average distance in my notes.",
+                       "In my notes, calculate the mean distance per day for Friday and Saturday."):
+            self.check("\n".join((a, c, b)), prompt, "9 km", (a, c, b), ("sum by day", "mean"))
+        self.check("\n".join((b, a, c)), "In my notes, average distance per day in m, then add 4 m.",
+                   "9004 m", (b, a, c), ("sum by day", "mean", "convert km → m", "add 4 m"))
+        a, b, c = "Cuma: 8 km yüzme", "Pazar: 3 km bisiklet", "Cuma koşu mesafesi: 5 km"
+        self.check("\n".join((b, a, c)), "Notlarımda günlük ortalama mesafe nedir?",
+                   "8 km", (b, a, c), ("sum by day", "mean"))
+        self.check("\n".join((b, a, c)), "Notlarımda toplam yüzme mesafesi nedir?", "8 km", (a,), ("sum",))
+        one, two = "Pazar: 1,5 km yürüyüş", "Monday: 2.5 km walked"
+        self.check({"a.txt": one, "b.txt": two, "c.txt": "Salı: 5 km sürüş",
+                    "d.txt": "Saturday walking duration: 4 h"},
+                   "In my notes, what is the total walking distance?", "4 km", (one, two),
+                   ("sum",), ("a.txt", "b.txt"))
+        self.check({"a.md": "Kayaking: 3 km", "b.md": "Swimming: 8 km", "c.md": "Yürüyüş: 2 km"},
+                   "In my notes, what is the total distance?", "13 km",
+                   ("Kayaking: 3 km", "Swimming: 8 km", "Yürüyüş: 2 km"), ("sum",),
+                   ("a.md", "b.md", "c.md"))
+
+    def test_041_conflicting_suffix_mixed_units_and_incomplete_day_groups(self) -> None:
+        for prompt, body in (
+            ("average distance per day", "Monday: 8 km walking\nSwimming: 6 km"),
+            ("daily average distance", "Walking: 4 km\nSwimming: 6 km"),
+            ("daily average distance", "Friday: 8 km walking\nFriday walking distance: 7 km"),
+            ("daily average distance", "Monday and Tuesday: 5 km walking\nFriday: 6 km"),
+            ("total walking distance", "Monday: 8 km walking\nTuesday: 7 km walking and driving"),
+            ("total walking distance", "Walking: 5 km\nTuesday driving distance: 2 km walking"),
+            ("total walking distance", "Walking: 5 km\nTuesday: 2 km"),
+            ("total distance for walking and swimming", "Walking: 5 km\nSwimming: 2 km\nTuesday: 3 km"),
+            ("total walking distance", "Walking: 5 km\nTuesday: 2 km walking (estimated)"),
+            ("total distance", "Walking: 5 km\nSwimming: 400 m"),
+            ("total distance", "Walking: 5 km\nSwimming: unavailable"),
+            ("total distance", "Walking: 5 km\nSwimming: 2 h"),
+        ):
+            for fts in (True, False):
+                with self.subTest(prompt=prompt, body=body, fts=fts):
+                    result = self.ask(body, f"In my notes, calculate the {prompt}.", fts=fts)
+                    self.assertTrue(result.report.clarification, result.answer)
+                    self.assertNotEqual(result.report.answer_verification, Verification.VERIFIED)
+                    self.assertNotIn(Tool.CALCULATOR, result.report.successful_tools)
+                    self.assertNotIn("=", result.answer)
+
+    def test_041_revocation_during_unranked_scan_discards_operands_and_citations(self) -> None:
+        original = DocumentStore.record_inventory
+
+        def revoke(store, collections, filenames, cancel):
+            records = original(store, collections, filenames, cancel)
+            yield next(records)
+            store.enable(collections[0], False)
+            yield from records
+
+        for fts in (True, False):
+            with (self.subTest(fts=fts), patch.object(DocumentStore, "record_inventory", revoke),
+                  self.assertRaises(TurnFailure) as caught):
+                self.ask("Monday: 8 km walking\nTuesday: 3 km swimming",
+                         "In my notes, find the average distance per day.", fts=fts)
+            self.assertEqual(caught.exception.kind, FailureKind.STALE)
+            report = self.turn.report()
+            self.assertFalse(report.citations)
+            self.assertFalse(report.successful_tools)
+            self.assertFalse(any(step.inputs or step.operations or "=" in step.detail for step in report.results))
+            self.assertNotEqual(report.answer_verification, Verification.VERIFIED)
+
+    def test_041_independent_inventory_catches_selector_and_passage_omissions(self) -> None:
+        original = RecordScope.matches
+        prompt = "In my notes, what is the total walking distance?"
+        first, second = "Walking: 4 km", "Monday: 9 km walking"
+        for fts in (True, False):
+            for body in (first + "\n" + second, {"left.md": first, "right.md": second}):
+                with (self.subTest(fts=fts, body=body),
+                      patch.object(RecordScope, "matches", lambda scope, row: row != second and original(scope, row))):
+                    result = self.ask(body, prompt, fts=fts)
+                    self.assertTrue(result.report.clarification, result.answer)
+                    self.assertIn("Which labeled measurements", result.answer)
+                    self.assertNotEqual(result.report.answer_verification, Verification.VERIFIED)
+                    self.assertNotIn(Tool.CALCULATOR, result.report.successful_tools)
+                    self.assertFalse(any(step.inputs or "=" in step.detail for step in result.report.results))

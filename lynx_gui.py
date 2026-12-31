@@ -427,10 +427,22 @@ class WorkerThread(QThread):
         # finished() precedes deferred deletes and thread-local finalizers.
         # They may need the event loop, so never block it with a joining wait.
         if not self.wait(0):
-            QTimer.singleShot(5, self._check_exit)
+            QTimer.singleShot(5, self, self._check_exit)
             return
-        self.deleteLater()
         self.joined.emit(self)
+        self.deleteLater()
+
+
+class SourceThread(WorkerThread):
+    """Single blocking job. No worker event loop or queued quit racing the next submission."""
+
+    def __init__(self, parent: QObject, worker: SourceWorker):
+        super().__init__(parent)
+        self.worker = worker
+        worker.setParent(self)
+
+    def run(self) -> None:
+        self.worker.run()
 
 
 class StartServerWorker(QObject):
@@ -641,6 +653,7 @@ class SessionView(QWidget):
             opening.pop_all()
 
     def _build_workspace(self, opening: ExitStack) -> None:
+        self._session = active_session()
         self.settings = load_settings()
         self.diagnostics = Diagnostics()
         self.db = LynxDatabase()
@@ -875,20 +888,30 @@ class SessionView(QWidget):
 
     @Slot()
     def open_sources(self) -> None:
-        if not self.shutting_down:
+        if self._current_session():
             self.pages.clear_panels()
             self.pages.present(self.sources_dialog)
             self.sources_dialog.submit(SourceJob(SourceAction.LIST))
 
+    def _current_session(self) -> bool:
+        """Deferred callbacks from a hidden view cannot join a subsequent unlock."""
+        return (not self.shutting_down and not (self._session and self._session.closed)
+                and self._session is active_session())
+
     @Slot(object)
     def _launch_source_job(self, job: SourceJob) -> None:
-        if self.shutting_down:
+        if not self._current_session():
             return
         worker = SourceWorker(job)
         self._source_cancel = worker.cancel
-        worker.progress.connect(self.sources_dialog.progress)
+        worker.progress.connect(self._source_progress, Qt.ConnectionType.QueuedConnection)
         self._start_worker(worker, self.sources_dialog.updated, self.sources_dialog.failed,
                            foreground=False)
+
+    @Slot(object, int)
+    def _source_progress(self, token: Cancellation, count: int) -> None:
+        if token is self._source_cancel and self._current_session():
+            self.sources_dialog.progress(count)
 
     @Slot()
     def _stop_index(self) -> None:
@@ -1146,6 +1169,14 @@ class SessionView(QWidget):
             self.memory = build_active_memory_from_history(self.db.recent_history(chat_id))
 
     def _start_worker(self, worker: QObject, success, error, *, foreground: bool = True) -> None:
+        if isinstance(worker, SourceWorker):
+            thread = SourceThread(self, worker)
+            self._threads[thread] = worker
+            worker.finished.connect(success)
+            worker.error.connect(error)
+            thread.joined.connect(self._worker_stopped)
+            thread.start()
+            return
         thread = WorkerThread(self)
         self._threads[thread] = worker
         if foreground:
@@ -1165,7 +1196,16 @@ class SessionView(QWidget):
     @Slot(object)
     def _worker_stopped(self, thread: WorkerThread) -> None:
         worker = self._threads.pop(thread, None)
-        if worker is not None:
+        if isinstance(worker, SourceWorker):
+            current = worker.job.action == SourceAction.OPEN or self._source_cancel is worker.cancel
+            if worker.cancel is self._source_cancel:
+                self._source_cancel = None
+            try:
+                if current and worker.session is self._session and self._current_session():
+                    worker.deliver()
+            finally:
+                worker.release()
+        elif worker is not None:
             worker.deleteLater()
         if self.shutting_down and not self._threads:
             if self._shutdown_started:
@@ -1191,8 +1231,6 @@ class SessionView(QWidget):
         self.conversation_list.clear()
         self.attachment_list.clear()
         self.selected_file_paths.clear()
-        self.sources_dialog.items.clear()
-        self.sources_dialog.active = self.sources_dialog.pending = None
         self._source_selected(None)
         self._reports.clear()
         self._choice = self._turn = None
@@ -1204,6 +1242,7 @@ class SessionView(QWidget):
         self.desktop.look = self.desktop.footer.look = Appearance()
         self.desktop.art = Artwork()
         self.tts_service = None
+        self._session = None
 
     def restart_server_in_background(self) -> None:
         if self._cancel or self.shutting_down:
@@ -1250,7 +1289,7 @@ class SessionView(QWidget):
         self.search_timer.start()
 
     def refresh_conversation_sidebar(self) -> None:
-        if self.shutting_down:
+        if not self._current_session():
             return
         self.search_timer.stop()
         query = self.conversation_search.text().strip()
@@ -1476,7 +1515,7 @@ class SessionView(QWidget):
             self.context_timer.start()
 
     def preview_context(self) -> None:
-        if self._turn or self.shutting_down:
+        if self._turn or not self._current_session():
             return
         messages = self.memory.get_messages()
         draft = self.input_box.text()
@@ -1857,6 +1896,7 @@ class SessionView(QWidget):
                 self.skip_summary()
             return
         self.shutting_down = True
+        self.sources_dialog.retire()
         self.pages.clear_panels()
         self.context_timer.stop()
         self.search_timer.stop()

@@ -184,7 +184,7 @@ class MemoryManager(Panel):
             )
             if row["conflict"] and row["is_active"]:
                 state = "Current"
-            date = (row["updated_at"] or row["created_at"] or "").replace("T", " ")[:16]
+            date = (row["updated_at"] or row["created_at"] or "unknown").replace("T", " ")[:16]
             for column, value in enumerate(
                 (row["fact"], row["category"] or "general", state, date)
             ):

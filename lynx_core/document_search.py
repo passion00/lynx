@@ -7,6 +7,7 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 
 from lynx_core.profile_storage import OPERATIONAL_ERRORS
 from lynx_core.memory_text import fold, tokenize
@@ -29,13 +30,29 @@ hesap hesapla makinesiyle makinesini kullanarak yalnizca sadece toplam sayi sayi
 cevap sonuc kontrol et acikla cozumumu coz icin yapilacak kullan
 txt md pdf docx
 """.split())
+_ACTIVITY_ALIASES = {
+    "walking": "yuruyus yuruyusu yuruyusum yurume yuruyerek yaya yurudugum yurudum walked walk walks",
+    "driving": "surus surusu araba arabayla aracla surdugum surdum drove driven drive drives",
+    "running": "kosu kosusu kostugum kostum kosarak ran run runs",
+    "cycling": "bisiklet bisikletle cycled cycle biking biked bike",
+    "swimming": "yuzme yuzdugum yuzdum yuzerek swim swam swum swims",
+    "hiking": "trekking hike hiked",
+    "skiing": "kayak ski skied",
+    "rowing": "kurek rowed",
+    "kayaking": "kano kanoyla kayaked",
+    "jogging": "jog jogged",
+    "skating": "paten skated",
+    "riding": "rode ride ridden binicilik",
+    "sailing": "yelken sailed",
+    "flying": "ucus uctum flew flown",
+    "climbing": "tirmanis tirmanma climbed climb",
+    "commuting": "commute commuted",
+}
+ACTIVITIES = frozenset(_ACTIVITY_ALIASES)
 _ALIASES = {
+    **_ACTIVITY_ALIASES,
     "distance": ("mesafe mesafesi mesafesini mesafeyi mesafeleri mesafelerini mesafenin mesafesinin "
                  "mesafem mesafemi mesafemin mesafelerim mesafelerimi mesafemiz mesafemizi distances"),
-    "walking": "yuruyus yurume yaya yurudugum yurudum walked walk walking",
-    "driving": "surus araba arabayla aracla surdugum drove driven drive driving",
-    "running": "kosu kostugum running ran",
-    "cycling": "bisiklet cycling cycled",
     "duration": "sure suresi suresini sureyi durations",
     "time": "zaman zamani",
     "mass": "kutle kutlesi kutlesini",
@@ -192,15 +209,20 @@ def ranked_rows(
           JOIN collections c ON d.collection_id=c.id
          WHERE c.id=? AND c.enabled=1
     """
-    params: list[str] = [collection]
+    queries = [(data, [collection])]
     if fts and not selected:
-        data += " AND p.id IN (SELECT rowid FROM source_fts WHERE source_fts MATCH ?)"
-        params.append(" OR ".join('"' + word + '"' for word in keywords))
+        match = "(SELECT rowid FROM source_fts WHERE source_fts MATCH ?)"
+        params = [collection, " OR ".join('"' + word + '"' for word in keywords)]
+        queries = [(data + " AND p.id IN " + match, params)]
+        if require_complete and row_filter:
+            # The index may use an older vocabulary. Include lexical misses
+            # before ranking and applying the calculation passage limit.
+            queries.append((data + " AND p.id NOT IN " + match, params))
     name_terms = {name: terms(name) for name in names}
     wanted = set(keywords)
 
     def candidates() -> Iterator[tuple[float, sqlite3.Row]]:
-        for row in connection.execute(data, params):
+        for row in chain.from_iterable(connection.execute(sql, args) for sql, args in queries):
             cancel.check()
             name = row["relative"].rsplit("/", 1)[-1]
             if selected and name not in selected:
@@ -210,12 +232,12 @@ def ranked_rows(
             if row_filter and not any(row_filter(line) for line in row["text"].splitlines()):
                 continue
             indexed = row["terms"].split()
-            if require_days and require_days.isdisjoint(indexed):
+            if not row_filter and require_days and require_days.isdisjoint(indexed):
                 continue
             overlap = wanted.intersection(indexed)
-            if not overlap and not (selected or number):
+            if not overlap and not (selected or number or row_filter):
                 continue
-            if require_labels and not any(
+            if not row_filter and require_labels and not any(
                 require_labels & record_terms(line) for line in row["text"].splitlines()
             ):
                 continue

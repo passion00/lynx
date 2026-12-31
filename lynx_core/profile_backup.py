@@ -21,12 +21,13 @@ MAGIC = b"LYNX-BACKUP-1\n"
 _CHUNK = 1024 * 1024
 
 
-def atomic_move(source: Path, destination: Path, *, exchange: bool = False) -> None:
+def atomic_move(source: Path, destination: Path, *, exchange: bool = False, directory_fd: int = -100) -> None:
     """Linux renameat2 with RENAME_NOREPLACE or an explicit RENAME_EXCHANGE."""
     rename = ctypes.CDLL(None, use_errno=True).renameat2
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     rename.restype = ctypes.c_int
-    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 2 if exchange else 1):
+    if rename(directory_fd, os.fsencode(source), directory_fd, os.fsencode(destination),
+              2 if exchange else 1):
         raise OSError(ctypes.get_errno(), "Could not publish storage.")
 
 
@@ -58,7 +59,15 @@ def archive_path(path: Path, root: Path) -> Path:
     return path
 
 
-def write_backup(source, profile: Profile, password: str, destination: Path) -> None:
+def storage_stamp(path: Path) -> tuple[int, ...]:
+    """Bind publication to the identity and modification times of a checked file."""
+    private_file(path)
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def write_backup(source, profile: Profile, password: str, destination: Path, *,
+                 legacy_snapshots: dict[str, bytes] | None = None) -> None:
     if destination.exists() or destination.is_symlink():
         raise ProfileError("Choose a new backup filename. Existing files are never replaced.")
     with tempfile.TemporaryDirectory(prefix=".lynx-backup-", dir=destination.parent) as temp:
@@ -66,6 +75,12 @@ def write_backup(source, profile: Profile, password: str, destination: Path) -> 
         key = os.urandom(32)
         with closing(open_database(snapshot_path, key, create=True)) as target:
             snapshot(source, target)
+            if legacy_snapshots:
+                # Preserve original SQLite pages only in the protected migration
+                # archive. No original schema is ever executed during restore.
+                with target:
+                    target.executemany("INSERT INTO lynx_objects VALUES('legacy_snapshot',?,?)",
+                                       list(legacy_snapshots.items()))
             validate_database(target, profile.identifier)
             target.execute("PRAGMA journal_mode=DELETE")
         with snapshot_path.open("rb") as data:

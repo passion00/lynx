@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def capture(folder: Path, width: int, height: int, *, reasoning: bool = False,
-            fullscreen: bool = False) -> None:
+            fullscreen: bool = False, inventory: bool = False) -> None:
     # Set the profile before Qt or any Lynx module is imported.
     sys.path.insert(0, str(ROOT))
     from PySide6.QtTest import QTest
@@ -118,6 +118,46 @@ def capture(folder: Path, width: int, height: int, *, reasoning: bool = False,
         window.input_box.setText("Toplam mesafeyi kilometre olarak göster.")
         shot("attachments")
 
+    def capture_inventory() -> None:
+        # Work in a different temporary catalog. Never preview a checkout's
+        # real playground or point an importer at the synthetic chat profiles.
+        nonlocal shell
+        with tempfile.TemporaryDirectory() as demo:
+            project = Path(demo) / "Old Lynx"
+            legacy = ProfileStore(Path(demo) / "Chat data")
+            for root, value in ((project, "Yürüyüş · Walking"), (legacy.root, "Separate note")):
+                notes = root / "playground"
+                notes.mkdir(parents=True)
+                (notes / "İzmir.txt").write_text(value, encoding="utf-8")
+            with closing(LynxDatabase(legacy.root / "lynx.db")) as history:
+                history.start_conversation("Synthetic history")
+            with patch("lynx_core.legacy_profile.PROJECT_ROOT", project):
+                shell = LynxMainWindow(legacy)
+                show()
+                try:
+                    shell.picker.adopt.click()
+                    form = shell.pages.current
+                    if form.inventory_items.count() != 3 or form.playground.count() != 3:
+                        raise RuntimeError("Expected two separate synthetic playgrounds")
+                    shot("adoption")
+                    form.playground.showPopup()
+                    shot("playgrounds")
+                    shell.pages.back()
+                    form.cancel.click()
+                    if legacy.list_profiles() or (legacy.root / "backups").exists():
+                        raise RuntimeError("Inventory preview changed the catalog")
+                finally:
+                    shell.request_exit()
+                    wait(lambda: not shell.isVisible())
+                    shell.deleteLater()
+
+    def show() -> None:
+        if fullscreen:
+            shell.showFullScreen()
+        else:
+            shell.showNormal()
+            shell.resize(width, height)
+
     with (
         patch("lynx_gui.start_llama_server"),
         patch("lynx_gui.TextToSpeechService") as piper,
@@ -127,12 +167,10 @@ def capture(folder: Path, width: int, height: int, *, reasoning: bool = False,
         patch("lynx_core.reasoning.request_json", side_effect=ModelError()),
     ):
         piper.return_value.availability_error.return_value = None
+        if inventory:
+            capture_inventory()
         shell = LynxMainWindow(store)
-        if fullscreen:
-            shell.showFullScreen()
-        else:
-            shell.showNormal()
-            shell.resize(width, height)
+        show()
         try:
             shot("profiles")
             shell.picker.create.click()
@@ -182,6 +220,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="New folder for synthetic PNGs")
     parser.add_argument("--reasoning", action="store_true", help="Also capture an indexed calculation")
+    parser.add_argument("--inventory", action="store_true", help="Preview two synthetic legacy playgrounds")
     parser.add_argument("--fullscreen", action="store_true",
                         help="Use a full display in physical pixels instead of a logical window size")
     parser.add_argument("--width", type=int, default=1366)
@@ -207,7 +246,7 @@ def main() -> None:
             ]}))
             os.environ["QT_QPA_PLATFORM"] = f"offscreen:configfile={configuration}"
         capture(options.output, options.width, options.height, reasoning=options.reasoning,
-                fullscreen=options.fullscreen)
+                fullscreen=options.fullscreen, inventory=options.inventory)
 
 
 if __name__ == "__main__":

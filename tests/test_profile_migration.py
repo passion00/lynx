@@ -24,6 +24,7 @@ from lynx_core.settings import load_settings
 class LegacyAdoption(unittest.TestCase):
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch("lynx_core.legacy_profile.PROJECT_ROOT", self.home))
         self.root = self.home / "data"
         self.root.mkdir()
         self.catalog = ProfileStore(self.root)

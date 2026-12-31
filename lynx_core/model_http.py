@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from time import monotonic
 
 from lynx_core.profile_storage import active_session
-from lynx_core.settings import LynxSettings, validate_host
+from lynx_core.settings import LynxSettings, model_address
 
 CHAT_ROUTE = "/v1/chat/completions"
 
@@ -114,12 +114,12 @@ def open_response(
     *,
     timeout: float | None = None,
 ) -> Iterator[http.client.HTTPResponse]:
-    validate_host(settings.host)
+    address = model_address(settings.host)
     cancel = _current.get() or Cancellation()
     cancel.check()
     timeout = timeout or settings.request_timeout
     connection = http.client.HTTPConnection(
-        settings.host, settings.port, timeout=min(3, timeout)
+        address, settings.port, timeout=min(3, timeout)
     )
     try:
         try:

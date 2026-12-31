@@ -135,6 +135,7 @@ class PiperSynthesizer:
             self.voice_model_path = Path()
         self.voice_config_path = Path(str(self.voice_model_path) + ".json")
         self._voice = None
+        self._synthesis_config = None
 
     def availability_error(self) -> str | None:
         if importlib.util.find_spec("piper") is None:
@@ -157,12 +158,22 @@ class PiperSynthesizer:
         if error:
             raise RuntimeError(error)
         if self._voice is None:
+            # Keep both native libraries out of discovery and disabled sessions.
+            # Apply the process-wide opt-out before Piper constructs an ONNX session.
+            import onnxruntime
+
+            disable = getattr(onnxruntime, "disable_telemetry_events", None)
+            if not callable(disable):
+                raise RuntimeError("Speech runtime telemetry control unavailable.")
+            disable()
             from piper import PiperVoice
+            from piper.config import SynthesisConfig
 
             self._voice = PiperVoice.load(
                 self.voice_model_path,
                 config_path=self.voice_config_path,
             )
+            self._synthesis_config = SynthesisConfig
 
     def synthesize(
         self,
@@ -174,9 +185,7 @@ class PiperSynthesizer:
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.initialize()
-        from piper.config import SynthesisConfig
-
-        synthesis_config = SynthesisConfig(
+        synthesis_config = self._synthesis_config(
             volume=volume,
             length_scale=length_scale,
         )
@@ -199,6 +208,7 @@ class PiperSynthesizer:
 
     def shutdown(self) -> None:
         self._voice = None
+        self._synthesis_config = None
 
 
 class SubprocessAudioPlayer:

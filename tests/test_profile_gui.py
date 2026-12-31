@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from uuid import uuid4
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, Qt, QTimer
 from PySide6.QtGui import QContextMenuEvent, QHelpEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QPlainTextEdit, QPushButton
@@ -41,6 +42,7 @@ class ProfileDesktop(unittest.TestCase):
 
     def setUp(self) -> None:
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch("lynx_core.legacy_profile.PROJECT_ROOT", self.home))
         self.store = ProfileStore(self.home / "profiles-home")
         self.password = uuid4().hex
         self.marker = "Synthetic" + uuid4().hex
@@ -387,6 +389,93 @@ class ProfileDesktop(unittest.TestCase):
         self.assertNotIn("Clean up originals", self.security().actions)
         self.assertTrue(original.exists())
 
+    def test_041_inline_inventory_choice_cancel_and_unknown_fact_display(self):
+        project = self.home / "former installation"
+        original = self.store.root / "lynx.db"
+        with closing(sqlite3.connect(original)) as connection:
+            connection.executescript("""
+                CREATE TABLE facts(id INTEGER PRIMARY KEY, fact TEXT);
+                INSERT INTO facts VALUES(45, 'My cat is named Luna.');
+            """)
+        with closing(LynxDatabase(original)) as db:
+            self.assertIsNone(db.list_facts()[0]["created_at"])
+        before = original.read_bytes()
+        for place in (project, self.store.root):
+            (place / "playground").mkdir(parents=True)
+            (place / "playground/one.txt").write_text(place.name)
+        win = self.window
+        win.picker.refresh()
+
+        def review():
+            win.picker.adopt.click()
+            form = win.pages.current
+            form.project.setText(str(project))
+            self.assertIsNone(form.review)
+            form.review_button.click()
+            self.assertEqual(form.inventory_items.count(), 3)
+            self.assertEqual(form.playground.count(), 3)
+            self.assertFalse(form.playground.currentData())
+            self.one_window()
+            return form
+
+        form = review()
+        form.name.setText("İpek")
+        form.apply.click()
+        self.assertFalse(win.busy)
+        self.assertIn("Choose", form.notice.text())
+        form.cancel.click()
+        self.assertFalse(self.store.list_profiles())
+        self.assertFalse((self.store.root / "backups").exists())
+        self.assertTrue(original.read_bytes() == before)
+        form = review()
+        form.playground.setCurrentIndex(form.playground.findData(str(project / "playground")))
+        form.name.setText("İpek")
+        form.apply.click()
+        self.settled()
+        view = self.enter()
+        self.assertEqual(win.session.read("playground", "one.txt"), project.name.encode())
+        view.memory_action.trigger()
+        manager = view.pages.current
+        manager.search.setText("Luna")
+        self.assertEqual(manager.table.item(0, 3).text(), "unknown")
+        self.assertIn("Created unknown", manager.detail.toPlainText())
+        self.assertTrue(original.read_bytes() == before)
+
+    def test_041_partial_playground_requires_new_consent_after_inventory_review(self):
+        from lynx_core.file_tools import write_playground_file
+        from lynx_core.permission_manager import PermissionManager
+
+        playground = self.home / "playground"
+        audit = self.store.root / "permission_audit.jsonl"
+        manager = PermissionManager(home_dir=self.home, playground_dir=playground, audit_path=audit)
+        for name in ("first.txt", "second.txt"):
+            write_playground_file(name, "Deneme", permission_manager=manager)
+        (playground / "second.txt").rename(self.home / "separate.txt")
+        win = self.window
+        win.picker.refresh()
+        win.picker.adopt.click()
+        form = win.pages.current
+        form.name.setText("Deneme")
+        form.new.setText(self.password)
+        form.confirm.setText(self.password)
+        self.assertTrue(form.consent.isHidden())
+        form.apply.click()
+        self.settled()
+        self.assertTrue(form.consent.isVisible())
+        self.assertIn("old project folder", form.notice.text())
+        self.assertEqual(form.new.text(), "")
+        self.assertEqual(form.confirm.text(), "")
+        self.assertFalse(self.store.list_profiles())
+        form.consent.setChecked(True)
+        form.review_button.click()
+        self.assertFalse(form.consent.isChecked())
+        form.cancel.click()
+        self.one_window()
+        self.assertFalse(self.store.list_profiles())
+        self.assertFalse((self.store.root / "backups").exists())
+        self.assertEqual((playground / "first.txt").read_text(), "Deneme")
+        self.assertEqual((self.home / "separate.txt").read_text(), "Deneme")
+
     def test_settings_navigation_file_selection_preview_and_inline_errors(self):
         win = self.window
         self.create()
@@ -586,6 +675,95 @@ class ProfileDesktop(unittest.TestCase):
         self.one_window()
         self.lock()
         self.assertNotIn(b"Monday distance", next(self.store.directory.glob("*/vault.db")).read_bytes())
+
+    def test_041_details_distinguish_checked_arithmetic_from_an_unresolved_daily_answer(self):
+        from lynx_core.turn_types import Mode, ModeDecision, Tool, ToolResult, TurnReport, Verification
+
+        decision = ModeDecision(Mode.AUTO, Mode.INSTANT, "Local calculation")
+        check = ToolResult("turn", "check", Tool.VERIFY, "Which day does each measurement belong to?",
+                           Verification.VERIFIED, covers_question=False)
+        dialog = DetailsDialog(TurnReport("turn", decision, (check,)), self.window)
+        text = dialog.findChild(QPlainTextEdit).toPlainText()
+        self.assertIn("Answer  ·  Inconclusive", text)
+        self.assertIn("Arithmetic only  ·  Verified", text)
+        self.assertIn(check.detail, text)
+        self.one_window()
+
+    def test_041_sources_reopen_rename_deferred_delete_switch_and_exit(self):
+        """Use a real dispatcher so posted paint, focus, thread and deletion events interleave."""
+        def run_until(condition):
+            loop = QEventLoop()
+            deadline = QTimer()
+            deadline.setSingleShot(True)
+            deadline.timeout.connect(loop.quit)
+            poll = QTimer()
+            poll.timeout.connect(lambda: loop.quit() if condition() else None)
+            deadline.start(8000)
+            poll.start(0)
+            loop.exec()
+            poll.stop()
+            deadline.stop()
+            self.assertTrue(condition())
+            self.assertFalse(self.callback_errors)
+
+        self.create("First")
+        self.create("Second")
+        view = self.enter("First")
+        win = self.window
+        view.show_chat()
+        panel = view.sources_dialog
+        for _ in range(20):
+            panel.submit(SourceJob(SourceAction.LIST))
+            run_until(lambda: not panel.busy)
+            self.assertFalse(view._threads)
+        source = self.home / "İstanbul uzun çalışma belgesi örneği.txt"
+        source.write_text("Çizim dersi İzmir'de yapılacak.")
+        view.open_sources()
+        run_until(lambda: not panel.busy)
+        panel.submit(SourceJob(SourceAction.ADD, name="İş projesi", path=source))
+        run_until(lambda: not panel.busy)
+        owner = panel.parentWidget()
+        panel.use.click()
+        view.input_box.setText("Draft")
+        for iteration in range(8):
+            view.show_home()
+            view.home.resume.click()
+            if iteration % 2:
+                view._settings("Sources")
+            else:
+                view.open_sources()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            run_until(lambda: not panel.busy)
+            self.assertTrue(panel.isVisible())
+            self.assertIs(panel.parentWidget(), owner)
+            panel.rename.click()
+            name = f"Matematik {iteration}"
+            view.pages.current.entry.setText(name)
+            view.pages.current.confirm.click()
+            run_until(lambda: not panel.busy)
+            self.assertEqual(panel.active.name, name)
+            self.assertEqual(panel.current().name, name)
+            (panel.close if iteration % 3 else panel.use.click)()
+            self.assertFalse(panel.isVisible())
+            self.assertIsNone(view.pages.current)
+            self.one_window()
+        self.assertEqual(view.input_box.text(), "Draft")
+        view.open_sources()
+        win.lock_button.click()
+        run_until(lambda: not win.busy)
+        self.assertFalse(view._threads)
+        other = self.enter("Second")
+        other.open_sources()
+        run_until(lambda: not other.sources_dialog.busy)
+        self.assertEqual(other.sources_dialog.items.count(), 0)
+        self.assertIsNone(other.collection_id)
+        other.pages.back()
+        other.open_sources()
+        win.request_exit()
+        run_until(lambda: not win.isVisible())
+        self.assertFalse(other._threads)
+        self.assertTrue(other._shutdown_complete)
+        self.assertIsNone(active_session())
 
     def test_hints_and_edit_commands_are_inline_and_cleared_on_lock(self):
         self.create()

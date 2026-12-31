@@ -1,6 +1,6 @@
 # Memory architecture
 
-Lynx 0.4.0 separates the visible transcript, the context sent on one turn, explicitly selected documents and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
+Lynx 0.4.1 separates the visible transcript, the context sent on one turn, explicitly selected documents and durable memories. A chat can remain readable and searchable even when its text is ineligible for automatic recall.
 
 ## Session ownership
 
@@ -61,5 +61,7 @@ To prevent resurfacing through arbitrary paraphrases, forgetting also marks **al
 Title and transcript search uses a contentless SQLite FTS5 trigram index maintained by triggers. Short queries and SQLite builds without the required tokenizer use a case- and accent-folded substring scan. Search terms are treated literally. Search is an explicit user action and does not add results to prompts.
 
 ## Backup and migration
+
+Earlier upgrades of minimal facts could reach chat schema 4 with a missing creation time. Adoption keeps that value as SQL `NULL` and preserves the source conversation and message IDs. Memory Manager shows unknown dates explicitly. Searches and recall still use the text and provenance. A new fact records both timestamps. Later edits can supply a modification time while the creation time stays unknown.
 
 The profile format wraps the schema 4 chat tables and stores the document tables, settings, private objects and permissions alongside them. Standard SQLite cannot open a locked profile. Use the per-profile **Backup** and **Restore** actions. [Migration and recovery](MIGRATION.md) describes opt-in adoption of 0.2.1 and 0.3.0 without rewriting the originals. [Profile security](PROFILE_SECURITY.md) explains password loss, storage, session isolation and remaining plaintext boundaries.

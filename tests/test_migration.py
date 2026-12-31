@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from lynx_core.database import SCHEMA_VERSION, LynxDatabase
 from lynx_core.memory_retriever import ranked_memories
+from lynx_core.profile_storage import ProfileError
+from lynx_core.profiles import ProfileStore
 
 
 class MigrationTests(unittest.TestCase):
@@ -109,3 +111,30 @@ class MigrationTests(unittest.TestCase):
             self.assertIsNone(fact["source_message_id"])
             self.assertIsNone(db.list_recent_web_sources()[0]["conversation_id"])
             self.assertFalse(db.search_conversations("Luna"))
+
+    def test_041_older_upgrade_without_sequences_or_declared_foreign_keys(self):
+        home = self.path.parent.resolve()
+        self.enterContext(patch("lynx_core.legacy_profile.PROJECT_ROOT", home))
+        store = ProfileStore(home / "data")
+        store.root.mkdir()
+        legacy = self.path.rename(store.root / "lynx.db")
+        with closing(LynxDatabase(legacy, use_fts=False)) as upgraded:
+            db = upgraded.connection
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='sqlite_sequence'").fetchone())
+            with db:
+                db.execute("UPDATE messages SET conversation_id=404 WHERE id=42")
+            self.assertFalse(db.execute("PRAGMA foreign_key_check").fetchall())
+            before = legacy.read_bytes()
+            with (patch.object(store, "_stage", side_effect=AssertionError("late check")),
+                  self.assertRaisesRegex(ProfileError, "references")):
+                store.adopt("Ada")
+            self.assertTrue(legacy.read_bytes() == before)
+            with db:
+                db.execute("UPDATE messages SET conversation_id=9 WHERE id=42")
+        owner = store.adopt("Ada")
+        archive, = (store.root / "backups").glob("*.lynx")
+        for profile in (owner, store.restore(archive, "", "Copy")):
+            with (closing(store.unlock(profile.identifier)) as session,
+                  session.bound(), closing(LynxDatabase()) as restored):
+                self.check_original(restored.connection)
+                self.assertEqual(restored.save_message(9, "user", "next"), 44)

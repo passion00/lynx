@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from lynx_core.evidence import (
     EvidenceCalculation, measurement_query, passage_calculation, record_targets, requested_task, selection,
 )
 from lynx_core.memory_text import fold
+from lynx_core.record_selection import DAILY, possible_operand
 from lynx_core.tool_plan import ACTION_LIMIT, plan_tools, validate_expression
 from lynx_core.turn_types import (
     ExerciseChoice, FailureKind, Mode, ModeDecision, Operation, Tool, ToolResult, TurnFailure,
@@ -82,6 +84,7 @@ class Actions:
         self.results: list[ToolResult] = []
         self.passages: list[Passage] = []
         self.choice: ExerciseChoice | None = None
+        self._collections: list[str] = []
         self._values: dict[str, list[Passage] | MathResult] = {}
 
     def _search(self, query: str, task: str) -> list[Passage]:
@@ -107,6 +110,7 @@ class Actions:
         labels = record_targets(fields, task)
 
         def matches(collection_id: str) -> list[Passage]:
+            self._collections.append(collection_id)
             try:
                 return store.search(collection_id, query, request.turn_id, request.cancel,
                                     require_complete=complete, require_days=days, require_labels=labels,
@@ -154,22 +158,66 @@ class Actions:
                               "Some named files have no current match. Which files should I use?")
         return hits
 
+    def _complete(self, bound: EvidenceCalculation, task: str) -> bool:
+        """Account for input multiplicity, citations and days independently of ranked matches."""
+        if task not in {"sum", "mean", "difference", "convert"}:
+            return True
+        if not self.store or not self._collections:
+            return False
+        query, _, _ = measurement_query(self.request.question, task)
+        filenames = {name for key in self._collections for name in self.store.filenames(key)}
+        named, covered = named_files(query, filenames)
+        fields = record_query(query, named)
+        scope = selection(fields, task)
+        if not covered or not scope:
+            return False
+        remaining = Counter(bound.inputs)
+        citations = {(p.citation.collection_id, p.citation.revision, p.citation.passage_id)
+                     for p in self.passages}
+        used = set()
+        daily = task == "mean" and bool(DAILY.search(fields))
+        if (daily != bool(bound.day_keys or bound.observation_mean)
+                or bound.day_keys and len(bound.day_keys) != len(bound.inputs)
+                or bound.day_keys and bound.observation_mean):
+            return False
+        groups = Counter(zip(bound.inputs, bound.day_keys))
+        for collection, revision, position, row in self.store.record_inventory(
+            self._collections, named, self.request.cancel,
+        ):
+            if not possible_operand(scope, row):
+                continue
+            source = (collection, revision, position)
+            if source not in citations or remaining[row] <= 0:
+                return False
+            remaining[row] -= 1
+            used.add(source)
+            if daily:
+                days = terms(row) & WEEKDAYS
+                if days or bound.day_keys:
+                    if len(days) != 1:
+                        return False
+                    groups[row, next(iter(days))] -= 1
+        return used == citations and not any(remaining.values()) and not any(groups.values())
+
+    def _discard_sources(self) -> TurnFailure:
+        """No stale operands, handles or successful checks may survive in the report."""
+        failure = unavailable()
+        self.results = [
+            ToolResult(step.turn_id, step.result_id, step.tool, str(failure), failure=failure.kind)
+            for step in self.results
+        ]
+        self._values.clear()
+        self._collections.clear()
+        self.passages = []
+        self.choice = None
+        return failure
+
     def revalidate(self) -> None:
         if self.store and self.passages:
             try:
                 self.store.revalidate(self.passages, self.request.turn_id, self.request.cancel)
             except TurnFailure as error:
-                # No stale operands, handles or successful checks may survive
-                # in the report, even if the worker already returned a value.
-                failure = unavailable()
-                self.results = [
-                    ToolResult(step.turn_id, step.result_id, step.tool, str(failure), failure=failure.kind)
-                    for step in self.results
-                ]
-                self._values.clear()
-                self.passages = []
-                self.choice = None
-                raise failure from error
+                raise self._discard_sources() from error
 
     def execute(self, steps: tuple[Operation, ...]) -> str:
         """Resolve only completed local references and count checks inside the same limit."""
@@ -188,6 +236,7 @@ class Actions:
             seen.add(key)
             prior = self._values.get(step.source_id)
             state = Verification.UNCHECKED
+            covers_question = True
             citations = inputs = operations = ()
             try:
                 if step.tool == Tool.SEARCH:
@@ -260,16 +309,40 @@ class Actions:
                     detail = "\n".join(filter(None, (prior.check, prior.correction)))
                     if bound:
                         current = passage_calculation(request.question, task, self.passages)
-                        if current != bound or not current.confirms(prior):
+                        if current != bound or not current.confirms(prior) or not self._complete(bound, task):
                             previous = self.results[-1]
                             self.results[-1] = ToolResult(
                                 request.turn_id, previous.result_id, previous.tool,
                                 "Discarded an inconsistent calculation.", failure=FailureKind.AMBIGUOUS,
                             )
-                            raise TurnFailure(FailureKind.AMBIGUOUS,
-                                              "I could not confirm the records, units and requested steps.")
+                            raise TurnFailure(
+                                FailureKind.AMBIGUOUS,
+                                "I could not confirm all the records and requested steps. "
+                                "Which labeled measurements and units should I use?",
+                            )
                         if bound.expected is not None:
-                            detail += "\nRechecked the selected records, units and operations."
+                            detail += "\nRechecked the records, units and operations."
+                        if bound.day_keys:
+                            count = len(set(bound.day_keys))
+                            label = "day" if count == 1 else "days"
+                            unit = bound.request.unit
+                            rate = f"{prior.value} {unit}/day" if unit else f"{prior.value} per day"
+                            groups = " · ".join(bound.day_totals)
+                            adjusted = any(op.startswith(("add ", "subtract ", "multiply ", "divide "))
+                                           for op in bound.operations)
+                            heading = "Adjusted daily average" if adjusted else "Daily average"
+                            summary = f"{groups}\n{heading} over {count} {label} · {rate}"
+                            detail += "\n" + summary
+                            if not concise_requested(request.question):
+                                answer += "\n" + summary
+                        elif bound.observation_mean:
+                            # The arithmetic is checkable. A daily result is
+                            # not established by previously summarized rows.
+                            covers_question = False
+                            summary = ("This is the mean per observation. There are no day labels. "
+                                       "Which measurements belong to each day?")
+                            detail += "\n" + summary
+                            answer = prior.answer() + "\n" + summary
                     if state == Verification.UNCHECKED:
                         state = Verification.INCONCLUSIVE
                         detail = "No independent check available for this operation."
@@ -280,8 +353,13 @@ class Actions:
                 if not self.results or self.results[-1].result_id != step.result_id:
                     self.results.append(ToolResult(request.turn_id, step.result_id, step.tool,
                                                    str(error), failure=error.kind))
+                # An epoch change can also be detected during the unranked
+                # inventory, after revalidation and before publishing the check.
+                if error.kind == FailureKind.STALE and self.passages:
+                    raise self._discard_sources() from error
                 raise
             self.results.append(ToolResult(request.turn_id, step.result_id, step.tool, detail,
-                                           state, citations=citations, inputs=inputs, operations=operations))
+                                           state, citations=citations, inputs=inputs, operations=operations,
+                                           covers_question=covers_question))
         request.cancel.check()
         return answer

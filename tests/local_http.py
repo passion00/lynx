@@ -6,6 +6,14 @@ import json
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
+
+
+class LoopbackServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind looks up an FQDN even for a numeric bind.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -40,7 +48,7 @@ class Handler(BaseHTTPRequestHandler):
 
 @contextmanager
 def server(handle):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as httpd:
+    with LoopbackServer(("127.0.0.1", 0), Handler) as httpd:
         httpd.handle_request_data = handle
         thread = threading.Thread(target=httpd.serve_forever, args=(0.02,), daemon=True)
         thread.start()

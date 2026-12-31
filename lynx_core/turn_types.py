@@ -151,6 +151,7 @@ class ToolResult:
     citations: tuple[Citation, ...] = ()
     inputs: tuple[str, ...] = field(default=(), repr=False)
     operations: tuple[str, ...] = field(default=(), repr=False)
+    covers_question: bool = True
 
     @property
     def success(self) -> bool:
@@ -175,6 +176,8 @@ class TurnReport:
         if (last.turn_id != self.turn_id or not last.success
                 or last.tool not in (Tool.VERIFY, Tool.SYMBOLIC, Tool.CALCULATOR)):
             return Verification.UNCHECKED
+        if not last.covers_question:
+            return Verification.INCONCLUSIVE
         return last.verification
 
     @property

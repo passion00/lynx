@@ -376,6 +376,26 @@ class DocumentStore:
             "SELECT relative FROM documents WHERE collection_id=?", (collection_id,)
         ))
 
+    def record_inventory(
+        self, collections: list[str], filenames: set[str], cancel: Cancellation,
+    ) -> Iterator[tuple[str, str, int, str]]:
+        """Stream the unranked evidence, without MATCH, cached tokens, a row selector or a hit cap."""
+        for collection in collections:
+            cancel.check()
+            epoch = self._current(collection)["epoch"]
+            for revision, relative, passage_id, text in self.connection.execute(
+                """SELECT d.revision, d.relative, p.id, p.text
+                   FROM documents d JOIN passages p ON p.revision=d.revision
+                   WHERE d.collection_id=?""", (collection,),
+            ):
+                cancel.check()
+                if filenames and Path(relative).name not in filenames:
+                    continue
+                for row in text.splitlines():
+                    if row.strip():
+                        yield collection, revision, passage_id, row.strip()
+            self._current(collection, epoch)
+
     def search(
         self, collection_id: str, query: str, turn_id: str, cancel: Cancellation,
         *, limit: int = MAX_HITS, require_complete: bool = False,

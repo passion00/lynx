@@ -18,7 +18,7 @@ from lynx_core.paths import PROJECT_ROOT
 from lynx_core.permission_manager import get_permission_manager
 from lynx_core.profile_storage import active_session
 from lynx_core.session_process import start_child
-from lynx_core.settings import LynxSettings, load_settings, validate_host
+from lynx_core.settings import LynxSettings, load_settings, model_address, validate_host
 
 LOGGER = logging.getLogger(__name__)
 LLAMA_CPP_DIR = PROJECT_ROOT / "llama.cpp"
@@ -29,8 +29,8 @@ _lifecycle = threading.RLock()
 
 def get_server_url(settings: LynxSettings | None = None) -> str:
     current = settings or load_settings()
-    validate_host(current.host)
-    host = f"[{current.host}]" if ":" in current.host else current.host
+    address = model_address(current.host)
+    host = f"[{address}]" if ":" in address else address
     return f"http://{host}:{current.port}"
 
 
@@ -44,7 +44,7 @@ def get_model_name(settings: LynxSettings | None = None) -> str:
 
 def build_server_command(settings: LynxSettings | None = None) -> list[str]:
     current = settings or load_settings()
-    validate_host(current.host)
+    address = model_address(current.host)
     model = current.model_name
     local = model.lower().endswith(".gguf")
     if local:
@@ -63,7 +63,7 @@ def build_server_command(settings: LynxSettings | None = None) -> list[str]:
         model,
         "--offline",
         "--host",
-        current.host,
+        address,
         "--port",
         str(current.port),
         "-c",
@@ -96,7 +96,7 @@ def _start_process(current: LynxSettings, token: str) -> subprocess.Popen:
             with socket.socket(family) as probe:
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
-                    probe.bind((current.host, current.port))
+                    probe.bind((model_address(current.host), current.port))
                 except OSError:
                     raise ModelError("Choose an available loopback port for this profile.") from None
             # The child reads the fresh credential once. The path names a
@@ -107,10 +107,15 @@ def _start_process(current: LynxSettings, token: str) -> subprocess.Popen:
             command.extend(("--api-key-file", f"/proc/self/fd/{read_fd}"))
         # Disallow inherited server flags for logging, network tools, alternate
         # credentials or caches. Preserve locations of shared offline weights.
+        excluded = {
+            "LLAMA_API_KEY", "LLAMA_LOG_FILE", "HF_TOKEN", "HF_ENDPOINT",
+            "HUGGING_FACE_HUB_TOKEN", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        }
         environment = {
             key: value for key, value in os.environ.items()
-            if not key.startswith("LLAMA_ARG_") and key not in ("LLAMA_API_KEY", "HF_TOKEN", "LLAMA_LOG_FILE")
+            if not key.startswith("LLAMA_ARG_") and key.upper() not in excluded
         }
+        environment.update(HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1", DO_NOT_TRACK="1")
         if read_fd is not None:
             return start_child(command, cwd=LLAMA_CPP_DIR, pass_fds=(read_fd,), env=environment)
         return subprocess.Popen(

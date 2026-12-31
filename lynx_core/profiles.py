@@ -11,17 +11,21 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from lynx_core.paths import DATA_DIR
 from lynx_core.profile_backup import (
-    archive_path, atomic_move, read_backup, snapshot, sync_directory, write_backup,
+    archive_path, atomic_move, read_backup, snapshot, storage_stamp, sync_directory, write_backup,
 )
 from lynx_core.profile_storage import (
     DATABASE, DB_ERRORS, HEADER, MAX_HEADER, Profile, ProfileError, ProfileSession, display_name,
     in_profile_storage, initialize, name_key, open_database, parse_header, private_file, unwrap,
     validate_database, validate_id, wrap,
 )
+
+if TYPE_CHECKING:
+    from lynx_core.legacy_profile import LegacyInventory, Migration
 
 
 def _guard(operation: Callable) -> Callable:
@@ -69,12 +73,15 @@ def _staging_directory(parent: Path) -> Iterator[Path]:
             temporary.cleanup()
 
 
-def _activate(stage: Path, destination: Path, *, replacing: bool) -> None:
+def _activate(stage: Path, destination: Path, *, replacing: bool,
+              validate: Callable[[], None] | None = None) -> None:
     """Linux renameat2 exchanges whole directories or requires a new destination."""
     atomic_move(stage, destination, exchange=replacing)
     try:
         sync_directory(destination.parent)
-    except OSError:
+        if validate:
+            validate()
+    except BaseException:
         # Roll back a failed durability check while the catalog is locked.
         try:
             atomic_move(destination, stage, exchange=replacing)
@@ -83,6 +90,11 @@ def _activate(stage: Path, destination: Path, *, replacing: bool) -> None:
                 "Activation interrupted. Keep both directories and check the profile before retrying."
             ) from None
         raise
+
+
+def _check_archive(path: Path, expected: tuple[int, ...]) -> None:
+    if storage_stamp(path) != expected:
+        raise ProfileError("The migration archive changed. Keep the originals and verify the backup.")
 
 
 def _read_header(directory: Path) -> bytes:
@@ -162,11 +174,41 @@ class ProfileStore:
     def guest(self) -> ProfileSession:
         return ProfileSession(Profile(uuid4().hex, "Guest", False), os.urandom(32), None, None, root=self.root)
 
+    def _migration_backup(self, db, profile: Profile, password: str, legacy: Migration) -> Callable[[], None]:
+        backups = self.root / "backups"
+        if backups.is_symlink():
+            raise ProfileError("The backup directory cannot be a link.")
+        backups.mkdir(mode=0o700, exist_ok=True)
+        backup = backups / f"legacy-{profile.identifier}.lynx"
+        with tempfile.TemporaryDirectory(prefix=".migration-", dir=backups) as temp:
+            candidate = Path(temp) / "archive.lynx"
+            write_backup(db, profile, password, candidate, legacy_snapshots=legacy.snapshots)
+            checked = storage_stamp(candidate)
+            with read_backup(candidate, password, self.directory) as (identity, verified):
+                if identity != profile:
+                    raise ProfileError("Migration archive identity mismatch.")
+                legacy.verify(verified, archive=True)
+                legacy.verify(db)
+            legacy.check()
+            _check_archive(candidate, checked)
+            atomic_move(candidate, backup)
+            sync_directory(backups)
+            published = storage_stamp(backup)
+            if published[:4] != checked[:4]:  # A rename may change ctime.
+                raise ProfileError("Migration archive publication failed. Keep the originals.")
+
+        def validate() -> None:
+            legacy.check()
+            _check_archive(backup, published)
+
+        return validate
+
     def _stage(self, profile: Profile, password: str, *, kind: str = "personal",
-               source=None, replacing: bool = False, legacy: bool = False) -> Profile:
+               source=None, replacing: bool = False, legacy: Migration | None = None) -> Profile:
         key = os.urandom(32)
         header = wrap(profile, password, key)
         destination = self.directory / profile.identifier
+        check_migration = None
         with _staging_directory(self.directory) as stage:
             path = stage / DATABASE
             with closing(open_database(path, key, create=True)) as db:
@@ -175,37 +217,44 @@ class ProfileStore:
                     if legacy:
                         from lynx_core.legacy_profile import import_legacy
 
-                        import_legacy(self.root, db)
+                        import_legacy(legacy, db)
                 else:
                     snapshot(source, db)
                     with db:
                         db.execute("UPDATE lynx_profile SET id=?", (profile.identifier,))
                         if not replacing:
-                            db.execute("DELETE FROM lynx_objects WHERE category='legacy_cleanup'")
+                            db.execute("DELETE FROM lynx_objects "
+                                       "WHERE category IN ('legacy_cleanup','legacy_snapshot')")
                 db.execute("PRAGMA journal_mode=DELETE")
+            vault_stamp = storage_stamp(path)
             with closing(open_database(path, key)) as db:
                 validate_database(db, profile.identifier)
                 if legacy:
-                    backups = self.root / "backups"
-                    if backups.is_symlink():
-                        raise ProfileError("The backup directory cannot be a link.")
-                    backups.mkdir(mode=0o700, exist_ok=True)
-                    backup = backups / f"legacy-{profile.identifier}.lynx"
-                    write_backup(db, profile, password, backup)
-                    with read_backup(backup, password, self.directory):
-                        pass
+                    check_migration = self._migration_backup(db, profile, password, legacy)
             with os.fdopen(os.open(stage / HEADER, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
                 stream.write(header)
                 stream.flush()
                 os.fsync(stream.fileno())
-            if unwrap((stage / HEADER).read_bytes(), password)[1] != key:
+            header_stamp = storage_stamp(stage / HEADER)
+            written = (stage / HEADER).read_bytes()
+            if written != header or unwrap(written, password)[1] != key:
                 raise ProfileError("Could not verify profile protection.")
             sync_directory(stage)
+
+            def validate(folder: Path) -> None:
+                if check_migration:
+                    check_migration()
+                if (storage_stamp(folder / DATABASE) != vault_stamp
+                        or storage_stamp(folder / HEADER) != header_stamp
+                        or {entry.name for entry in folder.iterdir()} != {DATABASE, HEADER}):
+                    raise ProfileError("Profile files changed during activation. Keep the originals.")
+
             # Lock the new directory inode across the rename and durability
             # check. No second process may unlock a candidate still subject to rollback.
             new_lock = _lock(stage)
             try:
-                _activate(stage, destination, replacing=replacing)
+                validate(stage)
+                _activate(stage, destination, replacing=replacing, validate=lambda: validate(destination))
             finally:
                 os.close(new_lock)
         return profile
@@ -269,22 +318,40 @@ class ProfileStore:
                 profile = Profile(uuid4().hex, new_name, old.protected)
                 return self._stage(profile, password, source=source)
 
+    @_guard
     def has_legacy(self) -> bool:
         from lynx_core.legacy_profile import legacy_present
 
         return not self.list_profiles() and not self.damaged and legacy_present(self.root)
 
     @_guard
-    def adopt(self, name: str, password: str = "") -> Profile:
+    def legacy_inventory(self, *, project_root: Path | None = None) -> LegacyInventory:
+        from lynx_core.legacy_profile import legacy_inventory
+
+        if not self.has_legacy():
+            raise ProfileError("Adoption is available only for the first profile on a legacy installation.")
+        return legacy_inventory(self.root, project_root)
+
+    @_guard
+    def adopt(self, name: str, password: str = "", *, inventory: LegacyInventory | None = None,
+              playground: Path | None = None, project_root: Path | None = None,
+              allow_missing_notes: bool = False) -> Profile:
+        from lynx_core.legacy_profile import prepare_legacy
+
         with self._exclusive():
             if not self.has_legacy():
                 raise ProfileError("Adoption is available only for the first profile on a legacy installation.")
             profile = Profile(uuid4().hex, self._unique(name), bool(password))
-            return self._stage(profile, password, legacy=True)
+            review = inventory or self.legacy_inventory(project_root=project_root)
+            if project_root is not None and review.project_root != project_root:
+                raise ProfileError("Review the changed project location before adoption.")
+            with prepare_legacy(self.root, review, playground,
+                                allow_missing_notes=inventory is not None and allow_missing_notes) as migration:
+                return self._stage(profile, password, legacy=migration)
 
     @_guard
     def cleanup_legacy(self, session: ProfileSession, password: str, *, confirmed: bool,
-                       backup_password: str | None = None) -> None:
+                       backup_password: str | None = None, project_root: Path | None = None) -> None:
         from lynx_core.legacy_profile import cleanup_legacy
 
         if confirmed is not True:
@@ -292,7 +359,10 @@ class ProfileStore:
         self.authenticate(session, password)
         backup = self.root / "backups" / f"legacy-{session.profile.identifier}.lynx"
         original_password = password if backup_password is None else backup_password
-        with read_backup(backup, original_password, self.directory) as (old, verified):
-            if old.identifier != session.profile.identifier:
-                raise ProfileError("The migration backup does not match.")
-            cleanup_legacy(self.root, session, verified)
+        with self._exclusive():
+            checked = storage_stamp(backup)
+            with read_backup(backup, original_password, self.directory) as (old, verified):
+                if old.identifier != session.profile.identifier:
+                    raise ProfileError("The migration backup does not match.")
+                cleanup_legacy(self.root, session, verified, project_root=project_root,
+                               check_backup=lambda: _check_archive(backup, checked))

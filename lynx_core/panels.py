@@ -48,6 +48,21 @@ class Panel(QWidget):
     finished = Signal(int)
     initial_focus: QWidget | None = None
     persistent = False
+    _host: QScrollArea | None = None
+
+    def mount(self, container: QWidget) -> QScrollArea:
+        """Move a retained panel's scroll area with its viewport and event filter intact."""
+        host = self._host
+        if host is None:
+            host = scroll(self)
+            if self.persistent:
+                self._host = host
+        owner = host.parentWidget()
+        if owner is not container:
+            if owner and owner.layout() and owner.layout().indexOf(host) >= 0:
+                owner.layout().removeWidget(host)
+            container.layout().addWidget(host, 1)
+        return host
 
     def done(self, result: int) -> None:
         self.finished.emit(result)
@@ -69,6 +84,7 @@ class Pages(QStackedWidget):
         self.addWidget(root)
         self.panels: list[Panel] = []
         self._focus: list[QWidget | None] = []
+        self._retained: dict[Panel, QWidget] = {}
 
     @property
     def current(self) -> Panel | None:
@@ -78,24 +94,29 @@ class Pages(QStackedWidget):
         if panel in self.panels:
             return
         self._focus.append(QApplication.focusWidget())
-        frame = QWidget(self)
-        frame.setObjectName("panelFrame")
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(14, 6, 14, 12)
-        header = QHBoxLayout()
-        back = button("‹  Back", panel.reject)
-        header.addWidget(back)
-        title = note(panel.windowTitle().upper())
-        title.setObjectName("pageHeading")
-        header.addWidget(title, 1)
-        layout.addLayout(header)
-        layout.addWidget(scroll(panel), 1)
+        frame = self._retained.get(panel)
+        if frame is None:
+            frame = QWidget(self)
+            frame.setObjectName("panelFrame")
+            layout = QVBoxLayout(frame)
+            layout.setContentsMargins(14, 6, 14, 12)
+            header = QHBoxLayout()
+            back = button("‹  Back", panel.reject)
+            header.addWidget(back)
+            title = note(panel.windowTitle().upper())
+            title.setObjectName("pageHeading")
+            header.addWidget(title, 1)
+            layout.addLayout(header)
+            if panel.persistent:
+                self._retained[panel] = frame
+        host = panel.mount(frame)
         self.panels.append(panel)
         self.addWidget(frame)
         self.setCurrentWidget(frame)
         panel.finished.connect(self._pop)
+        host.show()
         panel.show()
-        (panel.initial_focus or back).setFocus()
+        (panel.initial_focus or frame.findChild(QPushButton)).setFocus()
 
     def _pop(self, result: int) -> None:
         panel = self.current
@@ -106,12 +127,13 @@ class Pages(QStackedWidget):
         frame = self.currentWidget()
         self.setCurrentIndex(self.count() - 2)
         self.removeWidget(frame)
-        if panel.persistent:
-            panel.hide()
-            panel.setParent(self.parentWidget())
-        frame.deleteLater()
+        # removeWidget hides a frame but keeps it owned by this session.
+        # Do not pull a live panel out of a viewport pending deferred deletion.
+        if not panel.persistent:
+            frame.deleteLater()
         focus = self._focus.pop()
-        if focus and isValid(focus) and focus.isVisible() and focus.isEnabled():
+        if (focus and isValid(focus) and focus.window() is self.window()
+                and focus.isVisible() and focus.isEnabled()):
             focus.setFocus()
 
     def back(self) -> bool:
@@ -470,8 +492,7 @@ class SettingsPage(Panel):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.list)
-        self.pane = scroll(QWidget())
-        layout.addWidget(self.pane, 1)
+        self.pane: QScrollArea | None = None
         self.list.currentTextChanged.connect(self.select)
         self.list.setCurrentRow(self.categories.index(category))
 
@@ -481,21 +502,24 @@ class SettingsPage(Panel):
             return
         self.content = None
         content.finished.disconnect(self._finish)
-        self.pane.takeWidget()
-        content.hide()
+        pane, self.pane = self.pane, None
+        pane.hide()
+        self.layout().removeWidget(pane)
         if cancel:
             content.reject()
         if content.persistent:
-            content.setParent(pages_of(self).parentWidget())
+            # Return the whole scroll area to the current navigation host.
+            # Its viewport remains the sole owner of the embedded panel.
+            pane.setParent(pages_of(self))
         else:
-            content.setParent(self)
-            content.deleteLater()
+            pane.deleteLater()
 
     def select(self, name: str) -> None:
         self._detach(True)
         self.content = self._factory(name)
         self.content.finished.connect(self._finish)
-        self.pane.setWidget(self.content)
+        self.pane = self.content.mount(self)
+        self.pane.show()
         self.content.show()
 
     def _finish(self, result: int) -> None:
