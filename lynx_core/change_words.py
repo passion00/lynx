@@ -27,7 +27,7 @@ PERSONAL_FORMS = {
 _NOUNS = {
     word: activity
     for activity, forms in (
-        ("walking", "yuruyuse yuruyusune yuruyusume yuruyusunun yurumeyi yurumeye"),
+        ("walking", "yuruyuse yuruyusune yuruyusume yuruyusunun yuruyusleri yuruyuslerini yurumeyi yurumeye"),
         ("running", "kosuyu kosuya kosusuna kosuma kosusunun"),
         ("swimming", "yuzmeyi yuzmeye yuzmesini yuzmesine yuzmemi yuzmemize yuzus yuzusu yuzusunu"),
         ("driving", "suruse surusune surusume surusunun"),
@@ -62,6 +62,23 @@ EQUIPMENT = re.compile(
 ENTRY_NOUN = re.compile(
     r"\b(?:entr(?:y|ies)|records?|rows?|readings?|measurements?|values?|logs?|"
     r"kay(?:it|d)\w*|satir\w*|olcum\w*|deger\w*|giris\w*)\b"
+)
+# Remove a denied omission before interpreting its embedded verb. The
+# rest of the line can still contain a separate objection or a correction.
+RETAIN_ENTRY = re.compile(
+    r"\b(?:(?:do not|don't|never) (?:ignore|omit|exclude|leave out|disregard)|"
+    r"(?:is|was|has|were)(?:n't| not) (?:been )?(?:excluded|omitted|ignored)|"
+    r"(?:not|isn't|wasn't) the same (?=walk|run|measurement|reading|entry|record|weighing))\b"
+)
+# Equal measured values on two different days remain independent.
+# These forms instead question the identity of the recorded event.
+REPEATED_ENTRY = re.compile(
+    r"\b(?:same (?:walk|run|ride|swim|trip|workout|entry|record|measurement|reading|weighing|weight)"
+    r"(?: (?:as|again|twice)|(?=[.!?;]?$))|(?:repeat of|repeats) (?:[a-z']+ ){0,3}"
+    r"(?:walk|run|ride|swim|trip|entry|measurement|record|reading|weighing)|"
+    r"ayni (?:kay(?:it|d)\w*|olcum\w*|yuruyus\w*|kosu\w*|tartim\w*|agirlig\w*) "
+    r"(?:(?:bir|ikinci) (?:kez|kere|defa)(?: daha)?|tekrar|yeniden)|"
+    r"ile ayni (?:yuruyus|kosu|olcum|kayit|tartim)|(?:kayit|olcum|tartim) (?:\w+ ){0,4}ile ayni)\b"
 )
 ORDINAL = re.compile(r"\b(?:first|second|third|earlier|previous|ilk|ikinci|ucuncu|onceki|\d+(?:st|nd|rd|th))\b")
 DEFECT = re.compile(

@@ -12,8 +12,11 @@ from pathlib import Path
 
 from lynx_core.conversation_titles import generate_semantic_title
 from lynx_core.database import LynxDatabase
+from lynx_core.everyday import identify_choice
 from lynx_core.fact_extractor import extract_and_store_facts
 from lynx_core.memory_text import fold
+from lynx_core.personal_memory import question, tentative_statement
+from lynx_core.personal_claims import declarations
 from lynx_core.profile_storage import active_session, session_worker
 from lynx_core.model_http import (
     Cancellation,
@@ -37,7 +40,9 @@ def trivial_message(text: str) -> bool:
 
 def may_contain_facts(text: str) -> bool:
     """Skip simple questions and acknowledgements, retain mixed statements."""
-    if trivial_message(text):
+    if trivial_message(text) or identify_choice(text) or tentative_statement(text):
+        return False
+    if question(text) and not declarations(text):
         return False
     clean = fold(text.strip())
     return not (

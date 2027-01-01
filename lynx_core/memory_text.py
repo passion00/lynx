@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import re
-import unicodedata
+
+from lynx_core.personal_claims import declarations
+from lynx_core.text_normalization import fold
 
 MIN_CONFIDENCE = 0.35
-
-
-def fold(text: str) -> str:
-    folded = text.casefold().replace("ı", "i")
-    if folded.isascii():
-        return folded
-    decomposed = unicodedata.normalize("NFKD", folded)
-    return "".join(c for c in decomposed if not unicodedata.combining(c))
 
 
 _GROUPS = {
@@ -30,7 +24,10 @@ _GROUPS = {
     "preference": "preferences tercihlerim tercihim tercih",
     "favorite": "favourite favorites favourites favori favorim",
     "like": "likes love loves prefer prefers liked seviyorum severim sevdigim sevdigi",
-    "color": "colour colors colours renk rengi rengim",
+    "color": "colour colors colours renk rengi rengim rengini renkte",
+    "eyes": "eye goz gozleri gozlerinin gozu",
+    "coat": "fur tuy tuyleri kurk kurku",
+    "collar": "tasma tasmasi",
     "live": "lives location yasiyorum yasiyor yasadigim oturuyorum",
     "city": "sehir sehirde sehrim",
     "work": "works job meslek meslegim isimdir calisiyorum",
@@ -93,6 +90,10 @@ def tokenize(text: str) -> list[str]:
 
 def fact_key(text: str, *, words: set[str] | None = None) -> str | None:
     """Group only likely single-valued claims, leaving general preferences plural."""
+    if len(text) <= 600:
+        claims = declarations(text)
+        if len(claims) == 1:
+            return claims[0].key
     if words is None:
         words = set(tokenize(text))
     entities = words & ENTITIES
@@ -116,7 +117,7 @@ def fact_key(text: str, *, words: set[str] | None = None) -> str | None:
 
 def asserted_claims(text: str) -> dict[str, str]:
     """Use only clear declarations to bridge the delay before fact extraction."""
-    claims = {}
+    claims = {c.key: c.sentence() for c in declarations(text)}
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sentence = sentence.strip()
         if not sentence or len(sentence) > 600 or "?" in sentence:
@@ -129,7 +130,8 @@ def asserted_claims(text: str) -> dict[str, str]:
             normalized,
         ):
             continue
-        if key := fact_key(sentence):
+        key = fact_key(sentence)
+        if key and (key in claims or key == "identity.residence"):
             claims[key] = sentence
     return claims
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime
 
+from lynx_core.personal_claims import ATTRIBUTES, COLORS, declarations
+from lynx_core.personal_memory import related_keys, source_claims
 from lynx_core.memory_text import (
     MIN_CONFIDENCE,
     claim_cues,
@@ -95,8 +97,26 @@ class MemoryStore:
             else set()
         )
         cues = claim_cues(key, values) if key else set()
+        keys = related_keys(self, key)
 
-        def matches(text: str) -> bool:
+        typed = key and (key.startswith("budget.") or key.rpartition(".")[2] in ATTRIBUTES)
+        previous = set()
+        if typed:
+            for item in declarations(row["fact"]):
+                previous.update((fold(item.value), fold(COLORS.get(item.value, ""))))
+            previous.discard("")
+
+        def matches(item: sqlite3.Row) -> bool:
+            text = item["text"]
+            if typed:
+                if item["generated"]:
+                    return bool(previous.intersection(tokenize(text)))
+                # Resolve an elided subject just as extraction does. Otherwise
+                # a delayed "His eyes are ..." can resurrect a disabled value.
+                possible = declarations(text, prior="pronoun")
+                if any(c.subject == "pronoun" for c in possible):
+                    possible = source_claims(self, text, item["conversation_id"], item["id"])
+                return any(c.key in keys for c in possible)
             if cues:
                 normalized = fold(text)
                 if not any(cue in normalized for cue in cues):
@@ -108,8 +128,10 @@ class MemoryStore:
 
         for table, column in (("messages", "content"), ("conversation_summaries", "summary")):
             stale = []
+            generated = "role='assistant'" if table == "messages" else "1"
             for item in self.connection.execute(
-                f"SELECT id, conversation_id, {column} AS text FROM {table} WHERE recall_allowed"
+                f"SELECT id, conversation_id, {column} AS text, {generated} AS generated "
+                f"FROM {table} WHERE recall_allowed"
             ):
                 if table == "messages" and before_message and item["id"] >= before_message:
                     continue
@@ -118,7 +140,7 @@ class MemoryStore:
                     if table == "messages"
                     else item["conversation_id"] == row["source_conversation_id"]
                 )
-                if is_source or matches(item["text"]):
+                if is_source or matches(item):
                     stale.append((item["id"],))
             self.connection.executemany(
                 f"UPDATE {table} SET recall_allowed=0 WHERE id=?", stale
@@ -129,9 +151,10 @@ class MemoryStore:
         row = self.connection.execute("SELECT * FROM facts WHERE id=?", (fact_id,)).fetchone()
         if not row["memory_key"]:
             return
+        keys = related_keys(self, row["memory_key"])
         others = self.connection.execute(
-            "SELECT * FROM facts WHERE memory_key=? AND id!=? AND is_active=1",
-            (row["memory_key"], fact_id),
+            f"SELECT * FROM facts WHERE memory_key IN ({','.join('?' for _ in keys)}) AND id!=? AND is_active=1",
+            (*keys, fact_id),
         ).fetchall()
         for older in others:
             self._exclude_old_claim(
@@ -168,11 +191,12 @@ class MemoryStore:
                 if source_conversation_id not in (None, source["conversation_id"]):
                     raise ValueError("Mismatched fact provenance")
                 source_conversation_id = source["conversation_id"]
+                keys = related_keys(self, fact_key(text))
                 if self.connection.execute(
-                    """SELECT 1 FROM facts WHERE is_active AND memory_key=? AND (
-                        source_message_id>? OR (source_message_id IS NULL AND updated_at>?)
+                    f"""SELECT 1 FROM facts WHERE is_active AND memory_key IN ({','.join('?' for _ in keys)}) AND (
+                        source_message_id>? OR ((source_message_id IS NULL OR updated_at!=created_at) AND updated_at>?)
                     )""",
-                    (fact_key(text), source_message_id, source["created_at"]),
+                    (*keys, source_message_id, source["created_at"]),
                 ).fetchone():
                     return None
             if self.connection.execute(
@@ -199,6 +223,13 @@ class MemoryStore:
             self._index_fact(fact_id, text, category)
             if active:
                 self._select_winner(fact_id, new=True)
+            elif source_message_id is not None:
+                # A source awaiting review must not skip that review by
+                # returning through raw history or a queued extraction.
+                self.connection.execute(
+                    "UPDATE messages SET recall_allowed=0, needs_facts=0, needs_title=0 WHERE id=?",
+                    (source_message_id,),
+                )
             return fact_id
 
     def edit_fact(self, fact_id: int, fact: str, category: str | None = None) -> bool:

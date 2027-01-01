@@ -68,3 +68,11 @@ def _utf8_sequence_length(first_byte: int) -> int:
     if 0xF0 <= first_byte <= 0xF4:
         return 4
     return 0
+
+
+def fold(text: str) -> str:
+    folded = text.casefold().replace("ı", "i")
+    if folded.isascii():
+        return folded
+    decomposed = unicodedata.normalize("NFKD", folded)
+    return "".join(c for c in decomposed if not unicodedata.combining(c))

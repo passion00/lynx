@@ -32,6 +32,17 @@ Home and Chat share a single active conversation. Opening either page or reviewi
 
 Lock hides the existing view immediately, skips summarization and stops foreground work, speech and indexing. No other profile can open until cleanup succeeds. A new unlock creates a new view and scheduler. Stopping background inference leaves unfinished work flagged on the original rows. Each worker uses a separate SQLite connection. The GUI closes its connection after all workers are finished. See the [desktop guide](COLD_SIGNAL.md#closing-lynx).
 
+## Personal questions in a profile
+
+For supported English and Turkish questions, the desktop resolves each requested attribute before starting visible generation. For example, knowing a cat's name, age and coat color supports those three answers. Its eye color remains unknown. A combined question can receive the known name and an explicit gap. An ambiguous reference such as “my cat” after two cats are named prompts a clarification.
+
+- `personal_claims.py` parses positive user statements into separate subject, attribute and value records. A pronoun needs one local referent. Questions, quotations and hypothetical colors supply no new value. Clear declarations can be confirmed directly. Ordinary conversation and mixed requests retain the normal generation path.
+- `personal_memory.py` checks up to 200 recent user rows and looks up eligible saved facts by key. It resolves a name to a relation only when the link is unambiguous. It orders the evidence by the original statement or explicit edit, so a delayed extraction cannot undo a correction. A pending assertion can answer the next chat immediately. The deferred worker still calls the local model and separately checks covered attributes against the source. For a statement it can parse completely, it saves only the explicit declarations. Personal model suggestions imported through the legacy API without a source row remain inactive pending review.
+- Only current, eligible user evidence can establish a covered value. Assistant replies, summaries, similarity scores and the suggested answer inside a question cannot establish it. Saved direct replies remain readable, with automatic recall disabled for that assistant row. The speech service receives the same completed answer.
+- At **0** cross-chat items, a new chat starts without recalled personal details. Eligible statements in the current chat remain available. **Disable**, **Forget** and explicit edits still use the existing memory controls. The repair uses the existing tables and indexes without changing the database version.
+
+This is a bounded grammar for common relatives, pets and attributes such as name, age, eyes, coat, collar, breed, birthday, weight and preferences. Unfamiliar wording, very long messages and distant references can fall outside it. Check important saved details in **Memory Manager**. The standalone, unprofiled evaluation path still exercises lexical retrieval and model generation for an isolated name question.
+
 ## Retrieval and corrections
 
 `memory_text.py` case-folds text, handles Turkish dotted and dotless I, strips diacritics and maps common English and Turkish terms and inflections to shared words. The original text is preserved. Indexed terms in `fact_terms` make older facts eligible even outside a recent-message window.

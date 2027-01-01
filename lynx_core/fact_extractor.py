@@ -11,6 +11,10 @@ from lynx_core.profile_storage import DB_ERRORS
 from lynx_core.database import LynxDatabase
 from lynx_core.model_http import Cancelled, check_cancelled
 from lynx_core.model_response import complete_chat
+from lynx_core.monthly import TL
+from lynx_core.personal_claims import declarations
+from lynx_core.personal_memory import current_declarations, mentions_personal_attribute, source_claims
+from lynx_core.text_normalization import fold
 from lynx_core.settings import LynxSettings, load_settings
 
 LOGGER = logging.getLogger(__name__)
@@ -321,16 +325,42 @@ def extract_and_store_facts(
     database save errors and logs them instead of crashing Lynx.
     """
 
-    items = extract_fact_items_from_user_message(user_message, strict=strict, settings=settings)
-    saved_facts: list[str] = []
-
-    for item in items:
-        fact = _clean_text(item.get("fact", ""))
+    proposals = extract_fact_items_from_user_message(user_message, strict=strict, settings=settings)
+    if source_message_id is not None:
+        # Never persist a model translation, a guessed attribute or a lost
+        # pronoun as evidence. Split supported assertions at their source.
+        source = db.connection.execute(
+            "SELECT content, conversation_id FROM messages WHERE id=? AND role='user' AND recall_allowed",
+            (source_message_id,),
+        ).fetchone()
+        if not source or source["content"] != user_message:
+            return []
+        claims = source_claims(db, user_message, source["conversation_id"], source_message_id)
+    else:
+        claims = declarations(user_message)
+    items = [
+        (claim.sentence(), "general" if claim.subject == "budget" else
+         "preference" if claim.attribute == "favorite_color" else "family", 1.0)
+        for claim in current_declarations(claims, db)
+    ]
+    # A wholly parsed declaration gives the complete set of supported
+    # claims. A model paraphrase must not add an unrelated attribute.
+    if claims and declarations(user_message, complete=True):
+        proposals = []
+    for proposal in proposals:
+        fact = _clean_text(proposal.get("fact", ""))
         if not fact:
             continue
+        protected = mentions_personal_attribute(fact) or TL.search(fold(fact))
+        if protected and (source_message_id is not None or claims):
+            continue
+        # The legacy API can import proposals without a source row. Such
+        # proposals must await review, never count as manual user evidence.
+        category = _clean_text(proposal.get("category", "")) or guess_fact_category(fact)
+        items.append((fact, category, 0.0 if protected else 1.0))
 
-        category = _clean_text(item.get("category", "")) or guess_fact_category(fact)
-
+    saved_facts: list[str] = []
+    for fact, category, confidence in items:
         check_cancelled()
         try:
             row_id = db.save_fact(
@@ -338,6 +368,7 @@ def extract_and_store_facts(
                 category=category,
                 source_conversation_id=conversation_id,
                 source_message_id=source_message_id,
+                confidence=confidence,
             )
         except (*DB_ERRORS, ValueError) as error:
             if strict:

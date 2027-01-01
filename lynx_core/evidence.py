@@ -356,10 +356,13 @@ def _matching_lines(
                     raise _question("Whose measurements should I include in this calculation?")
                 if item.reason == Reason.ROUTE:
                     raise _question("Which routes were completed, and what distance was covered?")
+                turkish = re.search(r"\b(?:notlar\w*|toplam|agirlik|mesafe\w*|nedir|kac)\b", query)
                 if item.reason == Reason.AMBIGUOUS_TARGET:
-                    raise _question("Which labeled measurements does the change affect?")
+                    raise _question("Bu değişiklik hangi kaydı veya kayıtları etkiliyor?" if turkish else
+                                    "Which labeled measurements does the change affect?")
                 if item.reason == Reason.CONFLICT:
-                    raise _question("Which labeled measurements are valid, distinct and complete?")
+                    raise _question("Hangi kaydı ayrı ve geçerli bir ölçüm olarak kullanmalıyım?" if turkish else
+                                    "Which labeled measurements are valid, distinct and complete?")
                 if item.reason == Reason.SECTION:
                     raise _question("Which labeled measurements are exact and completed?")
             raise _question("What exact value was actually measured for each record?")

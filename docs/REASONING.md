@@ -2,6 +2,17 @@
 
 Lynx 0.5.1 checks each proposed record against the original indexed evidence before calculation and again before accepting the result. The release candidate uses the existing local index without a migration or reindex. [Independent validation is pending](../PROJECT_STATUS.md#051-validation-status).
 
+## Everyday questions
+
+For short, explicit English and Turkish requests, Lynx can answer these locally before text generation. **Actions** shows the operands and operations for a calculation. The answer stays **Unchecked** because the interpretation of the word problem has no independent source audit.
+
+- An equal split uses each person's actual payment, including zero. Lynx balances the transfers in integer kuruş and checks that everyone's resulting share is equal. A missing payment or indivisible remainder can require clarification.
+- A timetable needs the event time, early arrival margin, ride and walk durations and listed departures on a single day. Lynx chooses the latest departure that meets the deadline, including an exact tie.
+- For a monthly TL budget, state your income and recurring bills explicitly. Ask for a daily amount with a savings target and day count. Lynx subtracts known costs and savings before dividing. The rounded average and a strict daily cap can differ by one kuruş. A missing charge or incomplete set of eligible amounts requires clarification.
+- A random choice alone cannot identify an item. A unique observed label with a stated meaning can resolve it.
+
+These rules cover a limited vocabulary and number formats. They do not interpret arbitrary contracts, exchange rates or overnight schedules.
+
 ## Try a worksheet
 
 Create a UTF-8 file called `Worksheet.md` with these two lines.
@@ -35,9 +46,13 @@ Use a separate labeled line for each measurement. Add the file or folder to **So
 | The same two walks followed by `- Cancelled at 8:00.` or `- Cancelled (rain).` | In my notes, how much distance did I walk in total? | 4 km. The time or reason describes the cancellation of Tuesday's walk. |
 | The same two walks followed by `Tuesday’s meeting was cancelled.` | In my notes, how much distance did I walk in total? | 14 km. The meeting is separate from the walks. |
 | `Monday walking distance: 7 km`, `Tuesday walking distance: 11 km`, `- Status: cancelled after I missed the bus.` | In my notes, how much distance did I walk in total? | 7 km from Monday. A missed bus explains the cancellation of Tuesday's walk. |
+| The same two walks followed by `Tuesday's entry doesn't count.` | In my notes, how much distance did I walk in total? | 7 km. Monday alone appears in the calculator inputs and Actions. |
+| The same two walks followed by `This is the same walk as Monday's.` | In my notes, how much distance did I walk in total? | Asks which reading is valid. The values conflict. |
 | The same two walks followed by `The bus was cancelled.` | In my notes, how much distance did I walk in total? | 18 km. The bus is the subject. |
 | The same two walks followed by `Not sure.` | In my notes, how much distance did I walk in total? | Asks which records are reliable. The uncertainty applies to the preceding walk. |
 | `Pazartesi yürüyüş mesafesi: 7 km`, `Salı yürüyüş mesafesi: 11 km`, `- Bu yürüyüşü yapmadım.` | Notlarımda yürüdüğüm toplam mesafe nedir? | 7 km. The speaker denies doing the preceding walk. |
+| The same Turkish walks followed by `Salı günkü kaydı hesaba katma.` | Notlarımda yürüdüğüm toplam mesafe nedir? | 7 km from Monday. |
+| The same Turkish walks followed by `Aynı kaydı bir kez daha girdim.` | Notlarımda yürüdüğüm toplam mesafe nedir? | Asks which reading to use. |
 | The same Turkish walks followed by `Mükerrer kayıt.` | Notlarımda yürüdüğüm toplam mesafe nedir? | Asks which entries are valid and distinct. Neither distance is offered as a subtotal. |
 | `Monday weight: 2 kg`, `Tuesday weight: 3 kg`, `The second entry is a duplicate.` | In my notes, what is the total weight? | Asks for clarification. The two different values do not establish which reading is correct. |
 | `Pazartesi 4 km yürüdüm.`, `Salı 10 km yürüdüm.`, `- Saat 8'de iptal edildi.` | Notlarımda yürüdüğüm toplam mesafe nedir? | 4 km. Only the first record supplies a calculator input. |

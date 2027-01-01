@@ -144,6 +144,24 @@ done
 
 Use `--case tools-07` for one scenario or `--category uncertainty --review` in a terminal to inspect manual responses. The JSON lines separate scored results, missing tools, manual review, skipped cases, failures and timeouts. [Evaluation design and measurements](docs/PERFORMANCE.md#reasoning-evaluation-in-030) explain the denominators and comparison conditions.
 
+## Optional live desktop checks
+
+Use an existing offline llama-server build and a local Qwen3 4B Q4_K_M file. These checks run separately from unit discovery. They create disposable, password-protected Testing profiles, use free loopback ports, start a fresh Python process for each restart and replace the speech sink. They do not download a model or play audio.
+
+```bash
+export LYNX_TEST_GGUF=/path/to/Qwen3-4B-Q4_K_M.gguf
+.venv/bin/python tools/check_desktop.py --case cat --mode auto --seed 17 --review
+.venv/bin/python tools/check_desktop.py --case cat --mode auto --seed 29 --review
+.venv/bin/python tools/check_desktop.py --case cat --mode auto --seed 43 --review
+.venv/bin/python tools/check_desktop.py --case main --mode instant --seed 17 --review
+.venv/bin/python tools/check_desktop.py --case main --mode deep --seed 17 --review
+.venv/bin/python tools/check_desktop.py --case all --mode auto --seed 43 --review
+```
+
+`cat` also runs the combined question in a separate profile. `all` includes the longer memory scenarios, word problems, labeled choices and indexed notes with both search engines. The checks compare visible text, streamed deltas, persisted answers, speech calls and Actions. The main scenarios include a separate ordinary chat requiring streamed model output. The seed is passed to the server. Exact wording may vary.
+
+`--review` prints synthetic transcripts and numeric provenance. For selected screenshots, add `--screenshots` with a new output directory outside version control. See [personal recall](docs/MEMORY_ARCHITECTURE.md#personal-questions-in-a-profile) and [everyday questions](docs/REASONING.md#everyday-questions) for limits.
+
 ## Development
 
 ```bash

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import itertools
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from typing import Protocol
 
 from lynx_core.database import LynxDatabase
@@ -18,6 +19,9 @@ from lynx_core.memory_text import (
     fold,
     lookup_terms,
     tokenize,
+)
+from lynx_core.personal_memory import (
+    answer_from_memory, generated_context, grounded_fact, mentions_personal_attribute, question, related_keys,
 )
 
 
@@ -139,10 +143,12 @@ def _unique(ranked: list[tuple[MemoryHit, str | None, str]], k: int) -> list[Mem
 
 
 def _pending_claims(
-    db: LynxDatabase, current_message_id: int | None
+    db: LynxDatabase, current_message_id: int | None,
+    equivalents: Callable[[str], tuple[str | None, ...]],
 ) -> dict[str, tuple[int, int, str, str]]:
     """Surface clear corrections during preemption without persisting guesses."""
     pending = {}
+    handled = set()
     rows = db.connection.execute(
         """SELECT id, conversation_id, created_at, content FROM messages
            WHERE (needs_facts OR needs_title) AND needs_facts AND recall_allowed
@@ -150,14 +156,17 @@ def _pending_claims(
         (current_message_id, current_message_id),
     )
     for row in rows:
-        for key, value in asserted_claims(row["content"]).items():
-            if key in pending:
+        for key, value in reversed(asserted_claims(row["content"]).items()):
+            if key in handled:
                 continue
+            keys = equivalents(key)
+            handled.update(keys)
             if db.connection.execute(
-                """SELECT 1 FROM facts WHERE memory_key=? AND is_active AND (
-                       source_message_id>=? OR (source_message_id IS NULL AND updated_at>?)
+                f"""SELECT 1 FROM facts WHERE memory_key IN ({','.join('?' for _ in keys)}) AND is_active AND (
+                       source_message_id>? OR (source_message_id=? AND memory_key=?) OR
+                       ((source_message_id IS NULL OR updated_at!=created_at) AND updated_at>?)
                    )""",
-                (key, row["id"], row["created_at"]),
+                (*keys, row["id"], row["id"], key, row["created_at"]),
             ).fetchone():
                 continue
             pending[key] = (row["id"], row["conversation_id"], row["created_at"], value)
@@ -186,15 +195,43 @@ def ranked_memories(
     excluded = set(exclude_message_ids or ())
     if current_message_id is not None:
         excluded.add(current_message_id)
-    present = set(asserted_claims(user_message))
-    pending = _pending_claims(db, current_message_id) if message_limit > 0 else {}
+    # A lexical or vector match on "color" is not evidence for eye
+    # color. Use the same source checks as the foreground answer.
+    asked = question(user_message)
+    if asked and any(attr != "name" for _, attr in asked.fields):
+        current = db.connection.execute(
+            "SELECT conversation_id FROM messages WHERE id=?", (current_message_id,)
+        ).fetchone()
+        result = answer_from_memory(
+            db, asked, current[0] if current else -1, current_message_id, top_k
+        )
+        hits = []
+        for source in result.sources:
+            if source.message_id in excluded:
+                continue
+            if source.fact_id and fact_limit > 0:
+                kind, key = "fact", source.fact_id
+            elif source.message_id and message_limit > 0:
+                kind, key = "message", source.message_id
+            else:
+                continue
+            hits.append(MemoryHit(kind, key, source.claim.sentence(), 1.0, source.conversation_id,
+                                  source.message_id))
+        return hits[:top_k]
+
+    @cache
+    def equivalents(key: str) -> tuple[str | None, ...]:
+        return related_keys(db, key)
+
+    present = {alias for key in asserted_claims(user_message) for alias in equivalents(key)}
+    pending = _pending_claims(db, current_message_id, equivalents) if message_limit > 0 else {}
     for key, (message_id, chat_id, stamp, text) in pending.items():
         if key in present or message_id in excluded:
             continue
         if score := query.score(text):
             hit = MemoryHit("message", message_id, text, score, chat_id, message_id)
             ranked.append((hit, key, stamp))
-    overridden = present | pending.keys()
+    overridden = present | {alias for key in pending for alias in equivalents(key)}
 
     @cache
     def latest_id(key: str) -> int | None:
@@ -233,7 +270,7 @@ def ranked_memories(
             similarity = similarities.get(row["id"], 0.0)
             if similarity and query.compatible(set(tokenize(text)), row["category"]):
                 score += 4 * similarity
-            if score <= 0:
+            if score <= 0 or not grounded_fact(db, row):
                 continue
             hit = MemoryHit(
                 "fact",
@@ -250,6 +287,8 @@ def ranked_memories(
         if ranked:
             return _unique(ranked, min(top_k, fact_limit))
 
+    # Only parse personal claims in sentences that could reach a prompt.
+    score_part = lru_cache(maxsize=128)(query.score)
     for kind, rows in (
         ("summary", db.list_recent_summaries(limit=summary_limit, for_recall=True)),
         ("message", db.list_recent_messages(limit=message_limit, for_recall=True)),
@@ -265,10 +304,15 @@ def ranked_memories(
             for part in re.split(r"(?<=[.!?])\s+|\n+", text):
                 if not part.strip() or part.rstrip().endswith("?"):
                     continue
-                score = query.score(part)
-                if score > 0:
+                if (score := score_part(part)) > 0:
+                    if kind == "summary" and not asked and not generated_context(part):
+                        continue
+                    if kind == "message" and mentions_personal_attribute(part) and not asserted_claims(part):
+                        continue
                     key = fact_key(part)
-                    if key in overridden or (key and fact_limit > 0 and latest_id(key)):
+                    if key in overridden or (key and fact_limit > 0 and any(
+                        latest_id(alias) for alias in equivalents(key) if alias
+                    )):
                         continue
                     hit = MemoryHit(
                         kind,

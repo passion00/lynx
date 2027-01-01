@@ -170,6 +170,7 @@ class TurnReport:
     evidence_verification: Verification = Verification.UNCHECKED
     arithmetic_verification: Verification = Verification.UNCHECKED
     indexed_records: bool = False
+    personal: bool = False
 
     @property
     def answer_verification(self) -> Verification:

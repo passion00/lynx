@@ -16,8 +16,9 @@ from lynx_core.model_server import (
     start_llama_server,
     stop_llama_server,
 )
+from lynx_core.personal_memory import answer_from_memory, confirmation, question, tentative_statement
 from lynx_core.semantic_memory import LocalEmbeddings
-from lynx_core.profile_storage import ProfileError, ProfileSession, protect_process
+from lynx_core.profile_storage import ProfileError, ProfileSession, active_session, protect_process
 from lynx_core.profiles import ProfileStore
 from lynx_core.turn import SYSTEM_PROMPT
 from lynx_core.settings import load_settings
@@ -234,26 +235,36 @@ def run_chat() -> bool:
                 session_messages_for_summary.append({"role": "user", "content": user_input})
 
                 settings = load_settings()
-                recalled_context = retrieve_relevant_context(
-                    db=db,
-                    user_message=user_input,
-                    summary_limit=SUMMARY_RETRIEVAL_LIMIT,
-                    current_message_id=current_id,
-                    top_k=settings.memory_top_k,
-                    semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
-                )
+                asked = question(user_input)
+                confirmed = tentative_statement(user_input)
+                if not confirmed and active_session():
+                    confirmed = confirmation(user_input, db if settings.memory_top_k else None)
+                if confirmed:
+                    answer = confirmed
+                elif asked:
+                    answer = answer_from_memory(
+                        db, asked, conversation_id, current_id, settings.memory_top_k,
+                    ).answer
+                else:
+                    recalled_context = retrieve_relevant_context(
+                        db=db,
+                        user_message=user_input,
+                        summary_limit=SUMMARY_RETRIEVAL_LIMIT,
+                        current_message_id=current_id,
+                        top_k=settings.memory_top_k,
+                        semantic=LocalEmbeddings(settings) if settings.semantic_enabled else None,
+                    )
 
-                messages_for_model = build_messages_for_model(
-                    memory=memory,
-                    recalled_context=recalled_context,
-                )
+                    messages_for_model = build_messages_for_model(
+                        memory=memory,
+                        recalled_context=recalled_context,
+                    )
 
-                answer = ask_model(messages_for_model)
+                    answer = ask_model(messages_for_model)
 
-                # Save assistant message in all three places.
-                memory.add_assistant_message(answer)
-                db.save_message(conversation_id, "assistant", answer)
-                session_messages_for_summary.append({"role": "assistant", "content": answer})
+                    memory.add_assistant_message(answer)
+                    session_messages_for_summary.append({"role": "assistant", "content": answer})
+                db.save_message(conversation_id, "assistant", answer, recall=not (asked or confirmed))
 
                 print(f"\nLynx: {answer}")
 

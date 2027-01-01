@@ -13,6 +13,7 @@ from lynx_core.database import LynxDatabase
 from lynx_core.diagnostics import Diagnostics
 from lynx_core.document_search import Passage
 from lynx_core.document_store import DocumentStore
+from lynx_core.everyday import daily_budget, identify_choice, latest_bus, split_bill
 from lynx_core.evidence import (
     check_source_answer, document_request, evidence_json, memory_conflict, note_advice,
 )
@@ -22,6 +23,11 @@ from lynx_core.inference import trivial_message
 from lynx_core.memory_retriever import retrieve_relevant_context
 from lynx_core.model_http import Cancelled, ModelError, inference_scope
 from lynx_core.model_response import ModelResponse, stream_chat_completion
+from lynx_core.monthly import acknowledge_amounts
+from lynx_core.personal_memory import (
+    answer_from_memory, confirmation, generated_context, monthly_ledger, question, tentative_statement,
+)
+from lynx_core.profile_storage import active_session
 from lynx_core.reasoning import DEEP_INSTRUCTION, TemplateOptions, decide_mode, template_options
 from lynx_core.semantic_memory import LocalEmbeddings
 from lynx_core.tool_execution import Actions, choose_actions
@@ -83,7 +89,12 @@ def _history(db: LynxDatabase, request: TurnRequest) -> tuple[list[Message], set
     if not history or history[-1]["id"] != request.message_id or history[-1]["role"] != "user":
         raise ContextOverflow("Current message unavailable. Please retry.")
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages.extend({"role": row["role"], "content": row["content"]} for row in history)
+    for row in history:
+        text = row["content"]
+        if row["role"] == "assistant":
+            text = generated_context(text)
+        if text:
+            messages.append({"role": row["role"], "content": text})
     return messages, {row["id"] for row in history}
 
 
@@ -151,13 +162,14 @@ class ForegroundTurn:
         self.actions = Actions(request, self.hooks.phase, None)
         self.template_status = ""
         self.clarification = False
+        self.personal = False
 
     def report(self) -> TurnReport:
         return TurnReport(self.request.turn_id, self.decision, tuple(self.actions.results),
                           self.template_status, self.clarification, self.actions.choice,
                           evidence_verification=self.actions.evidence_verification,
                           arithmetic_verification=self.actions.arithmetic_verification,
-                          indexed_records=self.actions.indexed_records)
+                          indexed_records=self.actions.indexed_records, personal=self.personal)
 
     def run(self) -> TurnOutput:
         request = self.request
@@ -244,6 +256,43 @@ class ForegroundTurn:
                 failure=None if source else FailureKind.MISSING,
             ))
         elif not file:
+            # Physical items can contain "documents" without a request
+            # to search a collection. Never bypass a directed source turn.
+            if not request.attachments and not request.choice and not (documents and request.collection_id):
+                if choice := identify_choice(prompt):
+                    return choice, None, TemplateOptions()
+            if not documents and not full_text and len(prompt) <= 2048:
+                problem = split_bill(prompt) or latest_bus(prompt) or daily_budget(
+                    prompt, lambda: monthly_ledger(
+                        self.db, request.conversation_id, request.message_id, settings.memory_top_k,
+                    ),
+                )
+                if problem:
+                    self.actions.results.append(ToolResult(
+                        request.turn_id, identifier(), Tool.CALCULATOR, problem.answer,
+                        inputs=problem.inputs, operations=problem.operations,
+                    ))
+                    return problem.answer, None, TemplateOptions()
+                if acknowledgement := acknowledge_amounts(prompt):
+                    answer, self.clarification = acknowledgement
+                    self.personal = True
+                    return answer, None, TemplateOptions()
+                answer = tentative_statement(prompt)
+                if not answer and active_session():
+                    answer = confirmation(prompt, self.db if settings.memory_top_k else None)
+                if answer:
+                    self.personal = True
+                    return answer, None, TemplateOptions()
+            if not documents and not full_text and (asked := question(prompt)):
+                # A profile can answer even a simple name lookup locally.
+                # Standalone clients keep the legacy lexical name lookup.
+                if active_session() or len(asked.fields) > 1 or asked.fields[0][1] != "name":
+                    recall = answer_from_memory(self.db, asked, request.conversation_id,
+                                                request.message_id, settings.memory_top_k)
+                    self.clarification = recall.clarification
+                    self.personal = True
+                    return recall.answer, None, TemplateOptions()
+
             def planner(*args, **kwargs):
                 self.hooks.phase("Planning local steps")
                 return services.planner(*args, **kwargs)
@@ -285,7 +334,7 @@ class ForegroundTurn:
                 return conflict, None, TemplateOptions()
         context["recalled_context"] = recalled
         if self.active_messages is None and settings.memory_top_k:
-            context["summary"] = self.db.latest_summary(request.conversation_id)
+            context["summary"] = generated_context(self.db.latest_summary(request.conversation_id))
         request.cancel.check()
         options = TemplateOptions()
         if self.active_messages is None:

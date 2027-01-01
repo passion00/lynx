@@ -9,7 +9,7 @@ from itertools import groupby
 
 from lynx_core.change_words import (
     CONDITION, CONNECTIVE, CONSEQUENCE, DEFECT, ENTRY_NOUN, EQUIPMENT, INCIDENT, NEGATIVE_PAST,
-    NEGATED_DUPLICATE, ORDINAL, PERSONAL_FORMS, POSTPOSITION, change_word,
+    NEGATED_DUPLICATE, ORDINAL, PERSONAL_FORMS, POSTPOSITION, REPEATED_ENTRY, RETAIN_ENTRY, change_word,
 )
 from lynx_core.change_words import EVENT_NOUN as _UNRELATED
 from lynx_core.document_search import ACTIVITIES, WEEKDAYS
@@ -50,6 +50,14 @@ _CANCELLED = re.compile(
 _NEGATIVE_AUX = (
     r"(?:(?:did|could)(?: not|n't|nt)(?: (?:get|manage) to)?|never(?: managed to)?|"
     r"(?:was|were)(?: unable| not able|n't able) to|failed to)"
+)
+_OMISSION = re.compile(
+    r"\b(?:(?:does|do|did|should|must)(?:n't| not) (?:count|include|be counted|be included)|"
+    r"leave out|exclude|ignore|omit|disregard|(?:hesaba katma|sayma)(?:yin)?|dahil etme(?:yin)?|"
+    r"haric(?: tut(?:un)?)?|toplamdan cikar(?:in)?|yok say(?:in)?)\b"
+)
+_COLLECTIVE = re.compile(
+    r"\b(?:they (?:both|each|all)|(?:both|all) (?:of )?(?:them|their)|both .{0,40} their|ikisi de|ikisi birden|her ikisi)\b"
 )
 _DENIED = re.compile(
     rf"\b(?:{_NEGATIVE_AUX} (?:actually )?"
@@ -262,9 +270,20 @@ def _annotation(row: str, adjacent: bool) -> _Annotation | None:
     tag = _TAG.match(text)
     if tag:
         text = text[tag.end():].strip(" .!;")
+    text = RETAIN_ENTRY.sub(" ", text)
+    if REPEATED_ENTRY.search(text) or re.search(r"\bneither (?:of )?them\b", text) and _words(text) & ACTIVITIES:
+        # A reference to the original is not a date for the later
+        # occurrence. Neither measurement can be assumed correct.
+        return _Annotation(Change.QUESTION, _words(text) & ACTIVITIES, Actor.NEUTRAL,
+                           challenge=True, multiple=True)
     issue = _entry_issue(text)
     negated = _NOT_CANCELLED.search(text)
-    cancelled = _CANCELLED.search(text)
+    omitted = _OMISSION.search(text)
+    if omitted and not (tag or ENTRY_NOUN.search(text) or _words(text) & _TARGET_WORDS
+                        or re.search(r"\b(?:this|it|that|bu|bunu|onu)\b", text)):
+        # A general statement about counting has no object in the log.
+        omitted = None
+    cancelled = _CANCELLED.search(text) or omitted
     denied = _DENIED.search(text) or NEGATIVE_PAST.search(text)
     partial = _PARTIAL.search(text)
     predicate = negated or cancelled or denied or partial
@@ -278,6 +297,11 @@ def _annotation(row: str, adjacent: bool) -> _Annotation | None:
     anchor = predicate or (DEFECT.search(text) if issue else None)
     subject = _clause(text, anchor) if anchor else text
     subject = EQUIPMENT.sub("equipment", subject)
+    if predicate and _COLLECTIVE.search(subject) and not _UNRELATED.search(subject):
+        # "They both" can refer back to separate he/she observations.
+        # It cannot inherit a single adjacent subject.
+        return _Annotation(Change.QUESTION, _words(subject) & ACTIVITIES, Actor.OTHER,
+                           challenge=True, multiple=True)
     # Check the whole note for a conflicting change or new quantity, but
     # don't turn "the meeting ran late" into a completed run.
     residue = text if not predicate else text[:predicate.start()] + " " + text[predicate.end():]
@@ -314,13 +338,17 @@ def _annotation(row: str, adjacent: bool) -> _Annotation | None:
         tail = subject[marker.end():]
         if _UNRELATED.search(tail) and re.match(r"\s*(?:[(\[,;–—-]|(?:to|for)\b)", tail):
             return _Annotation(Change.QUESTION, frozenset(), Actor.NEUTRAL, challenge=True)
+    if omitted:
+        subject = ENTRY_NOUN.sub(" ", _OMISSION.sub(" ", subject))
+        subject = re.sub(r"\b(?:please|lutfen)\b", " ", subject)
     subject = _PARTIAL.sub(" ", _NOT_CANCELLED.sub(" ", subject))
     subject = NEGATIVE_PAST.sub(" ", _DENIED.sub(" ", _CANCELLED.sub(" ", subject)))
     if _UNRELATED.search(subject) and not target & (ACTIVITIES | DIMENSIONS.keys()):
         # Require a simple noun phrase. "Bus" in an unparsed explanation
         # cannot, on its own, establish an unrelated cancellation.
         phrase = _UNRELATED.sub(" ", DEFECT.sub(" ", ENTRY_NOUN.sub(" ", subject)))
-        modifiers = {"work", "business", "school", "last", "next", "service", "seferi", "family", "team"}
+        modifiers = {"work", "business", "school", "last", "next", "service", "seferi", "family", "team",
+                     "both", "each", "ikisi"}
         if not label_words(_GLUE.sub(" ", phrase)) - target - modifiers:
             return _Annotation(Change.RETRACT, frozenset(), actor, unrelated=True)
     subject = _AFFIRMATIVE.sub(" ", _CONFIRM.sub(" ", subject))

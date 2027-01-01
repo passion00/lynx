@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from lynx_core.change_words import (
     CONDITION, CONNECTIVE, CONSEQUENCE, DEFECT, ENTRY_NOUN, EQUIPMENT, INCIDENT, NEGATIVE_PAST,
-    NEGATED_DUPLICATE, ORDINAL, PERSONAL_FORMS, POSTPOSITION, change_word,
+    NEGATED_DUPLICATE, ORDINAL, PERSONAL_FORMS, POSTPOSITION, REPEATED_ENTRY, RETAIN_ENTRY, change_word,
 )
 from lynx_core.change_words import EVENT_NOUN as _OTHER_SUBJECTS
 from lynx_core.document_search import ACTIVITIES, WEEKDAYS, record_keywords, record_word, terms
@@ -121,6 +121,9 @@ _MISSING = re.compile(
 _RETRACTION = re.compile(
     r"\b(?:cancel(?:l?ed|lation)|had to cancel|ended up cancell?ing|called (?:it )?off|"
     r"called(?=(?: [a-z']+){1,5} off\b)|withdrawn|voided|retracted|"
+    r"(?:do(?:es)?|did|should|must)(?:n'?t| not) (?:count|include|be (?:counted|included))|"
+    r"leave out|disregard|ignore|omit|exclude|toplamdan cikar(?:in)?|yok say(?:in)?|"
+    r"hesaba katma(?:yin)?|dahil etme(?:yin)?|haric(?: tut(?:un)?)?|sayma(?:yin)?|"
     r"iptal(?: (?:edildi|edilmis|edilmisti|etti[mkn]?|ettiler|oldu|"
     r"(?P<negated>(?:et|ed(?:il)?|ol)[ae]?m[ae]\w*)))?)\b"
 )
@@ -295,7 +298,7 @@ def _relevant(q: RecordQuestion, line: _Line) -> bool:
             or words & _LENGTH_UNITS or _PAST.search(text)):
         return True
     if line.activities:
-        if line.amounts or _MISSING.search(text) or _UNCERTAIN.search(text):
+        if line.amounts or _MISSING.search(text) or _UNCERTAIN.search(RETAIN_ENTRY.sub(" ", text)):
             return True
         # A missing activity log is relevant. A passing mention in a diary
         # sentence, e.g. a purchase of walking shoes, isn't a measurement.
@@ -659,8 +662,14 @@ def _qualified(text: str, change: bool) -> bool:
 
 def _notice(line: _Line) -> _Notice | None:
     """Challenge a change even if its line supplied no search term or quantity."""
-    text = EQUIPMENT.sub("equipment", line.text)
+    text = RETAIN_ENTRY.sub(" ", EQUIPMENT.sub("equipment", line.text))
     retract = _RETRACTION.search(text)
+    if (retract and retract[0].endswith((" count", " include")) and not line.address
+            and not ENTRY_NOUN.search(text) and not line.words & {"it", "this", "that"}):
+        # Its negative auxiliary belongs to the unrelated verb. Do not
+        # reinterpret it as an isolated warning about the preceding row.
+        text = text[:retract.start()] + " " + text[retract.end():]
+        retract = _RETRACTION.search(text)
     absence = _ABSENCE.search(text) or NEGATIVE_PAST.search(text)
     # In a negated compound verb, the negative auxiliary belongs to the
     # cancellation. It does not independently deny doing the activity.
@@ -672,6 +681,8 @@ def _notice(line: _Line) -> _Notice | None:
     amendment = _AMENDMENT.search(text) or _UNCERTAIN.search(text)
     if retract and (absence or unfinished or _RETRACTION.search(text, retract.end())):
         return _Notice(Change.QUESTION, frozenset(), Actor.NEUTRAL, challenge=True, multiple=True)
+    if REPEATED_ENTRY.search(text):
+        return _Notice(Change.QUESTION, line.activities, Actor.NEUTRAL, challenge=True, multiple=True)
     defect = DEFECT.search(text)
     if defect:
         # Demand a connection to the log. A duplicate key or an invalid
@@ -730,6 +741,13 @@ def _notice(line: _Line) -> _Notice | None:
     target = _notice_labels(topic)
     if external and not target & (ACTIVITIES | _FIELDS):
         return _Notice(Change.QUESTION, target, Actor.NEUTRAL, outside=True)
+    if pivot and (
+        line.words & {"both", "each", "all"} and line.words & {"they", "their", "them"}
+        or "ikisi" in line.words
+    ):
+        # A plural change requires a set of referents. A single adjacent
+        # correction cannot validate all of them.
+        return _Notice(Change.QUESTION, target, Actor.OTHER, challenge=True, multiple=True)
     action = Change.QUESTION
     if not (cancel_denied or unfinished or _qualified(residue, bool(pivot))
             or re.search(r"\[[ x]?\]|\d", text)):

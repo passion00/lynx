@@ -1798,11 +1798,13 @@ class SessionView(QWidget):
         self._turn = None
         self._cancel = None
         tool_turn = bool(file_tool_title or report and (report.results or report.clarification))
-        cited = bool(report and report.citations)
+        # The personal reply is a view of existing user evidence. It must
+        # not later become a second source, including via a summary.
+        generated_evidence = bool(report and (report.citations or report.personal))
         extract = bool(
             message_id
             and may_contain_facts(text)
-            and not tool_turn
+            and (not tool_turn or report and report.personal)
             and not extract_wikipedia_query(text)
         )
         title = bool(message_id and generated_title and not tool_turn and not trivial_message(text))
@@ -1810,7 +1812,7 @@ class SessionView(QWidget):
         try:
             reply_id = self.db.save_message(
                 chat, "assistant", answer, reply_to=message_id, extract=extract, title=title,
-                recall=not cited,
+                recall=not generated_evidence,
             )
             self._completed_chats.add(chat)
             if generated_title:
@@ -1823,7 +1825,7 @@ class SessionView(QWidget):
         if chat == self.active_conversation_id:
             if not (report and report.clarification):
                 self.clear_attachments()
-            if not cited:
+            if not generated_evidence:
                 self.memory.add_assistant_message(answer)
                 self.session_messages_for_summary.append({"role": "assistant", "content": answer})
             span = self._finish_stream(answer)
