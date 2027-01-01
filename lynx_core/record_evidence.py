@@ -215,7 +215,8 @@ _CLOCK = re.compile(
     rf"(?:saat\s+{_HOUR}{_MINUTE}?\s*|{_HOUR}{_MINUTE}?){_LOCATIVE}|"
     rf"(?:at\s+)?{_HOUR}{_MINUTE}?\s*{_MERIDIEM}|"
     rf"(?:at\s+)?{_HOUR}\s+o['’‘]clock|"
-    rf"(?:at|saat)\s+{_HOUR}{_MINUTE}?(?=\s*[,;.!]*(?:\s*$|\s*[(\[]|\s+(?:iptal|cancel|due|because))))"
+    rf"(?:at|saat)\s+{_HOUR}{_MINUTE}?(?=\s*[,;.!]*(?:\s*$|\s*[(\[]|"
+    r"\s+(?:iptal|(?:i )?cancell?ed|due|because|after|before|when|so)\b)))"
     r"(?!\w)", re.I,
 )
 _NUMBERED = re.compile(r"^\s*\d{1,3}[.)]\s+(?=[^\d\s])")

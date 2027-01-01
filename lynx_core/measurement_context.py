@@ -7,6 +7,11 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
 from itertools import groupby
 
+from lynx_core.change_words import (
+    CONDITION, CONNECTIVE, CONSEQUENCE, DEFECT, ENTRY_NOUN, EQUIPMENT, INCIDENT, NEGATIVE_PAST,
+    NEGATED_DUPLICATE, ORDINAL, PERSONAL_FORMS, POSTPOSITION, change_word,
+)
+from lynx_core.change_words import EVENT_NOUN as _UNRELATED
 from lynx_core.document_search import ACTIVITIES, WEEKDAYS
 from lynx_core.memory_text import fold
 from lynx_core.model_http import check_cancelled
@@ -16,7 +21,7 @@ from lynx_core.record_evidence import (
     identifier, labels, quantities, too_much_evidence, without_metadata,
 )
 from lynx_core.record_forms import (
-    CONFIRMED, DIMENSIONS, EXACT, LIMIT, Actor, label_words, plain_label, record_actor,
+    CONFIRMED, DIMENSIONS, EXACT, LIMIT, PAST_ACTION, Actor, label_words, plain_label, record_actor,
 )
 from lynx_core.record_selection import UNCERTAIN, RecordScope, RecordSections
 from lynx_core.turn_types import FailureKind, TurnFailure
@@ -36,16 +41,43 @@ _TAG = re.compile(
     r"^(?:(?:goal |task |target |entry )?status|(?:hedef |gorev )?durumu?)\b\s*[:|=–—-]?\s*"
 )
 _CANCELLED = re.compile(
-    r"\b(?:cancell?ed|called off|retracted|withdrawn|voided|did(?: not|n't) (?:happen|take place)|"
-    r"iptal(?: (?:edildi|edilmis|edilmisti|ettim|ettik|oldu))?|gerceklesmedi)\b"
+    r"\b(?:cancell?ed|had to cancel|ended up cancell?ing|called (?:it )?off|"
+    r"called(?=(?: [a-z']+){1,5} off\b)|retracted|withdrawn|voided|"
+    r"iptal(?: (?:edildi|edilmis|edilmisti|etti[mkn]?|ettiler|oldu))?)\b"
+)
+# The governed verb distinguishes absence from a potentially partial
+# effort and from a denial of the cancellation itself.
+_NEGATIVE_AUX = (
+    r"(?:(?:did|could)(?: not|n't|nt)(?: (?:get|manage) to)?|never(?: managed to)?|"
+    r"(?:was|were)(?: unable| not able|n't able) to|failed to)"
+)
+_DENIED = re.compile(
+    rf"\b(?:{_NEGATIVE_AUX} (?:actually )?"
+    r"(?:walk|run|swim|drive|cycle|ride|hike|jog|ski|row|climb|skate|sail|bike|"
+    r"go(?: ahead)?|do|take|happen|occur|attend|join|participate|make|perform|start|begin)|"
+    r"(?:never|(?:have|has|had)(?: not|n't)) (?:actually )?"
+    r"(?:happened|occurred|took|taken|went|gone|did|done|walked|swam|swum|ran|run|"
+    r"drove|driven|cycled|ridden|hiked|jogged|joined|attended|participated)|"
+    r"(?:was|were)(?:n't| not) (?:done|held|performed)|skipped|"
+    r"no (?=walk(?:ing)?\b|run(?:ning)?\b|swim(?:ming)?\b|driv(?:e|ing)\b|rid(?:e|ing)\b|"
+    r"hik(?:e|ing)\b|activity\b)|"
+    r"(?:gercekles|gerceklestiril|yapil|ol|duzenlen|yurun)[ae]?m[ae](?:di|mis)(?:r|tir|ti)?)\b"
+)
+_PARTIAL = re.compile(
+    rf"\b(?:(?:{_NEGATIVE_AUX}|not|haven't|hasn't) (?:finish(?:ed)?|completed?)|"
+    r"(?:tamamlan?|bitir)(?:y?[ae])?m[ae]\w*|bitmedi)\b"
 )
 _CONFIRM = re.compile(
     rf"\b(?:{CONFIRMED}|{EXACT}|complete|verified|(?:goal|target) (?:met|reached|achieved)|"
-    r"tamam|bitti|yapildi|hedef\w* (?:gerceklesti|ulasildi|ulastim))\b"
+    r"tamam|bitti|yapildi|gerceklestirdim|katildim|hedef\w* (?:gerceklesti|ulasildi|ulastim)|"
+    r"did go (?:on|for)|(?:did|took)(?= (?:it|this|that|the|my|walk|run|swim|drive|cycle|"
+    r"walking|running|swimming)\b)|went (?:on|for)|took place|happened)\b"
 )
+_AFFIRMATIVE = re.compile(rf"\b(?:{PAST_ACTION})\b")
 _QUALIFIER = re.compile(
     r"\b(?:give or take|or so|more or less|at (?:most|least)|kadar|awaiting confirmation|"
-    r"to be confirmed|in progress|inaccurate|unfulfilled|unconfirmed|abandoned|not sure|not final|"
+    r"to be confirmed|in progress|inaccurate|unfulfilled|unconfirmed|abandoned|not final|"
+    r"(?:not|isn't|wasn't|aren't|weren't) (?:(?:quite|so|too|really|entirely|completely|at all) )?sure|"
     r"did(?: not|n't) (?:finish|go|complete)|was(?: not|n't) completed|never happened|"
     r"planned only|only (?:planned|a plan)|unreliable|aborted|postponed|deferred|"
     r"rescheduled|reinstated|reversed|mistake|void|in doubt|on hold|went (?:anyway|after all)|"
@@ -54,17 +86,22 @@ _QUALIFIER = re.compile(
 _GLUE = re.compile(
     r"\b(?:the|a|an|was|were|has|had|been|is|got|on|for|of|it|this|that|only|yet|just|"
     r"entry|record|value|measurement|activity|trip|goal|task|target|status|note|correction|"
-    r"i|my|our|his|her|their|"
-    r"gunu|gunku|kayit|etkinlik|hedef\w*|durumu?|notu?|duzeltme|henuz|sadece|yalnizca|"
-    r"ben|benim|bizim|onun)\b"
-)
-_UNRELATED = re.compile(
-    r"\b(?:meetings?|class|appointments?|bus|train|flight|concert|lesson|call|reservation|"
-    r"toplanti\w*|randevu\w*|otobus\w*|tren\w*|ders\w*|konser\w*)\b"
+    r"i|my|our|his|her|their|he|she|they|we|you|your|to|place|part|in|actually|one|off|"
+    r"bu|bunu|su|sunu|o|onu|bir|de|da|aslinda|hic|"
+    r"gun|gunu|gunku|kayit|etkinlik|hedef\w*|durumu?|notu?|duzeltme|henuz|sadece|yalnizca|"
+    r"ben|benim|biz|bizim|onun|etkinlig\w*|aktivite\w*|gezi\w*)\b"
 )
 _PARTS = frozenset("morning evening afternoon night sabah sabahi aksam aksami gece gecesi".split())
 _TARGETS = (WEEKDAYS, ACTIVITIES, frozenset(DIMENSIONS), _PARTS)
 _TARGET_WORDS = frozenset().union(*_TARGETS)
+_NOT_CANCELLED = re.compile(
+    rf"\b(?:{_NEGATIVE_AUX} (?:cancel|call off)|(?:not|never|(?:was|were|is|has|had)n't)"
+    r"(?: been)? (?:cancell?ed|called off)|"
+    r"iptal (?:degil\w*|(?:edil|et|ed|ol)[ae]?m[ae]\w*))\b"
+)
+_OWNER = re.compile(
+    r"\b(?:my|our|his|her|their|your|benim|bizim|onun|yuruyusumu?|kosumu?|surusumu?|yuzmemi?)\b"
+)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -73,6 +110,13 @@ class _Annotation:
     target: frozenset[str]
     actor: Actor
     unrelated: bool = False
+    nearby: bool = False
+    # An explicit challenge still matters if it precedes the first reading
+    # or is separated from a possible target by prose.
+    challenge: bool = False
+    pronouns: frozenset[str] = frozenset()
+    ordinal: bool = False
+    multiple: bool = False
 
     def could_describe(self, actor: Actor) -> bool:
         if self.actor == Actor.OTHER:
@@ -81,14 +125,132 @@ class _Annotation:
             return actor in (Actor.NEUTRAL, Actor.SELF)
         return True
 
+    def matches(self, item: Observation) -> bool:
+        if not self.could_describe(item.actor):
+            return False
+        if self.target & ACTIVITIES and not item.activities and item.fields & {
+            "mass", "weight", "temperature", "width", "height",
+        }:
+            return False
+        if self.actor == Actor.OTHER:
+            explicit = {PERSONAL_FORMS[word.canonical] for word in item.labels
+                        if word.canonical in PERSONAL_FORMS}
+            return not (explicit and self.pronouns and self.pronouns.isdisjoint(explicit))
+        return True
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(change_word(word) for word in re.findall(r"[a-z]+", text))
+
+
+_BREAK = re.compile(r"[.,;:!–—]|\s+-\s+")
+
+
+def _clause(text: str, predicate: re.Match[str]) -> str:
+    """Reduce reason and time clauses around the change, retaining its arguments."""
+    before, after = text[:predicate.start()], text[predicate.end():]
+
+    def aside(match: re.Match[str]) -> str:
+        phrase = match[0]
+        if INCIDENT.search(phrase) or CONNECTIVE.search(phrase):
+            return " "
+        if _UNRELATED.search(phrase) or _words(phrase) & _TARGET_WORDS:
+            return phrase
+        return " "
+
+    before = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", aside, before)
+    after = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", aside, after)
+    # In "cancelled the meeting after ..." the object precedes the
+    # connective. In "cancelled after ..." the change has no such object.
+    after = CONNECTIVE.split(after, maxsplit=1)[0]
+    parts = _BREAK.split(after, maxsplit=1)
+    if len(parts) == 2 and (INCIDENT.search(parts[1]) or POSTPOSITION.search(parts[1])):
+        after = parts[0]
+
+    # A leading subordinate clause can close with a comma, a conjunction
+    # or a Turkish postposition. Keep an activity named *before* an inset
+    # reason, e.g. "Salı yürüyüşümü otobüsü kaçırdığım için iptal ettim".
+    if closing := POSTPOSITION.search(before):
+        prefix = before[:closing.start()]
+        front = ""
+        if cause := CONDITION.search(prefix):
+            front = prefix[:cause.start()]
+        elif event := _UNRELATED.search(prefix):
+            if _words(prefix[:event.start()]) & ACTIVITIES:
+                front = prefix[:event.start()]
+        elif _words(prefix) & ACTIVITIES:
+            # Preserve a leading object even with an unfamiliar reason.
+            # A lone activity immediately before "nedeniyle" is itself a cause.
+            for word in re.finditer(r"[a-z]+", prefix):
+                if change_word(word[0]) in ACTIVITIES and prefix[word.end():].strip():
+                    front = prefix[:word.end()]
+                    break
+        before = front + " " + before[closing.end():]
+    # A result clause begins a new assertion. An inset reason can
+    # leave the day or activity of the main clause to its left.
+    before = CONSEQUENCE.split(before)[-1]
+    opening = CONNECTIVE.search(before)
+    if opening or INCIDENT.search(before):
+        leading = before[:opening.start()] if opening else ""
+        if INCIDENT.search(leading) or not (_words(leading) & _TARGET_WORDS or _UNRELATED.search(leading)):
+            leading = ""
+        split = _BREAK.finditer(before, opening.end() if opening else 0)
+        cut = max((m.end() for m in split), default=0)
+        if cut:
+            before = leading + " " + re.sub(r"^\s*(?:and|ve)\s+", "", before[cut:])
+        elif leading:
+            before = leading
+        else:
+            # Without punctuation keep a trailing finite subject or agent.
+            agent = re.search(r"\b(i|she|he|we|they|it|ben|biz)(?:\s+(?:was|had|got))?\s*$", before)
+            if agent:
+                before = agent[0]
+    return " ".join((before + " " + predicate[0] + " " + after).split())
+
+
+def _change_actor(clause: str, cancelled: bool) -> Actor:
+    # An explicit possessor belongs to the activity even if someone else
+    # cancelled it. The agent alone cannot override that owner.
+    if cancelled and (owned := _OWNER.findall(clause)):
+        return record_actor(" ".join(owned).replace("yuzmemi", "yuzmem"))
+    person = record_actor(clause)
+    agreement = None
+    if verb := NEGATIVE_PAST.search(clause):
+        agreement = verb[2] or ""
+    elif agent := re.search(r"\biptal etti(m|n|k|ler)?\b", clause):
+        agreement = agent[1] or ""
+    if agreement is not None:
+        speaker = (Actor.SELF if agreement in ("m", "im", "tim") else
+                   Actor.GROUP if agreement in ("k", "iz", "tik") else Actor.OTHER)
+        return speaker if person in (Actor.NEUTRAL, speaker) else Actor.UNCLEAR
+    return person
+
+
+def _entry_issue(text: str) -> bool:
+    """A fault can be asserted of an entry, or stand alone as its status."""
+    if not DEFECT.search(text):
+        return False
+    if ENTRY_NOUN.search(text) or re.search(
+        r"\b(?:entered|recorded|logged|copied|kaydedil\w*|girildi|yazildi)\b", text,
+    ):
+        return True
+    residue = re.sub(r"\b(?:first|second|last|ilk|ikinci|son|one|has|been|a|bir)\b", " ", text)
+    return not _words(_GLUE.sub(" ", DEFECT.sub(" ", residue))) - _TARGET_WORDS
+
+
+def _possessor(match: re.Match[str]) -> str:
+    word = match[1]
+    if (change_word(word) in _TARGET_WORDS or _UNRELATED.fullmatch(word)
+            or word in {"it", "that", "this", "yesterday", "today"}):
+        return word
+    return "their"
+
 
 def _annotation(row: str, adjacent: bool) -> _Annotation | None:
     """Identify a possible change before treating digits as measured quantities."""
     text = plain_label(fold(without_metadata(row))).replace("’", "'").replace("‘", "'")
-    text = " ".join(text.strip(" .!;,…").split())
-    if not text or text.startswith("#") or (
-        text.endswith(":") and not (_TAG.match(text) or _CANCELLED.search(text))
-    ):
+    text = " ".join(text.strip(" .!;,…*_").split())
+    if not text:
         return None
     checkbox = re.match(r"^\[[ x]?\]\s*", text)
     if checkbox:
@@ -100,56 +262,90 @@ def _annotation(row: str, adjacent: bool) -> _Annotation | None:
     tag = _TAG.match(text)
     if tag:
         text = text[tag.end():].strip(" .!;")
-    text = re.sub(r"(?<=\w)'s\b", "", text)
+    issue = _entry_issue(text)
+    negated = _NOT_CANCELLED.search(text)
     cancelled = _CANCELLED.search(text)
-    if not cancelled and not tag and re.search(r"\d", text):
+    denied = _DENIED.search(text) or NEGATIVE_PAST.search(text)
+    partial = _PARTIAL.search(text)
+    predicate = negated or cancelled or denied or partial
+    if not (issue or predicate or tag) and (
+        text.startswith("#") or text.endswith(":") or re.search(r"\d", text)
+    ):
         return None
-    confirmed = _CONFIRM.search(text)
-    uncertain = (_QUALIFIER.search(text) or LIMIT.search(text)
-                 or UNCERTAIN.search(_CANCELLED.sub(" ", text)))
-    if not (tag or wrapped or cancelled or confirmed or uncertain):
+    if cancelled and not negated and (denied or partial or issue or _CANCELLED.search(text, cancelled.end())):
+        # Two events in a single line need separate labels and statuses.
+        return _Annotation(Change.QUESTION, frozenset(), Actor.NEUTRAL, challenge=True, multiple=True)
+    anchor = predicate or (DEFECT.search(text) if issue else None)
+    subject = _clause(text, anchor) if anchor else text
+    subject = EQUIPMENT.sub("equipment", subject)
+    # Check the whole note for a conflicting change or new quantity, but
+    # don't turn "the meeting ran late" into a completed run.
+    residue = text if not predicate else text[:predicate.start()] + " " + text[predicate.end():]
+    residue = re.sub(r"\b(?:after|before|due to|because of) missing\b|\bso (?:i|we|he|she|they) could\b|"
+                     r"\bran over\b", " ", residue)
+    confirmed = _CONFIRM.search(residue) or _AFFIRMATIVE.search(_DENIED.sub(" ", subject))
+    uncertain = (issue or negated or checkbox or partial or _QUALIFIER.search(residue)
+                 or LIMIT.search(residue) or UNCERTAIN.search(residue)
+                 or re.search(r"[\d?]|\b(?:but|unless|if|or|ama|veya)\b", text))
+    if not (tag or wrapped or predicate or confirmed or uncertain):
         return None
-    subject = text
-    if cancelled:
-        # Comments after a retraction can explain it. Still inspect the full
-        # change above for contradictions, uncertainty and new measurements.
-        head, tail = text[:cancelled.end()], text[cancelled.end():]
 
-        def retain_subject(match: re.Match[str]) -> str:
-            phrase = match[0]
-            if _UNRELATED.search(phrase) or label_words(phrase) & _TARGET_WORDS:
-                return phrase
-            return " "
+    # An apostrophe on a weekday marks the date. A person's possessive
+    # supplies an owner. Turkish "o yürüyüşü" uses a determiner, not "he".
+    subject = re.sub(r"\b([a-z]+)'(?:s|n?in|n?un)\b", _possessor, subject)
+    subject = re.sub(r"\bo (?=yuruyus|kosu|yuzme|surus|etkinlig|aktivite|gun(?:ku|u)?\b)", "su ", subject)
+    cancellation = bool(cancelled or negated)
+    actor = _change_actor(subject, cancellation)
+    # Resolve whole qualifiers before looking up bilingual field names.
+    # In "not sure" the adjective folds to the same token as Turkish süre.
+    subject = _QUALIFIER.sub(" ", subject)
+    target = _words(subject) & _TARGET_WORDS
+    if not predicate and not issue and _UNRELATED.search(subject) and INCIDENT.search(subject):
+        return _Annotation(Change.QUESTION, frozenset(), actor, unrelated=True)
+    if not predicate and not re.search(r"[\d?]", text) and DEFECT.search(text):
+        if not DEFECT.search(NEGATED_DUPLICATE.sub(" ", text)):
+            return None
+        if not (issue or tag or target or wrapped):
+            return None
 
-        tail = re.sub(r"\([^()]*\)|\[[^\[\]]*\]", retain_subject, tail)
-        tail = re.split(r"\b(?:due to|because(?: of)?|owing to|on account of)\b", tail, maxsplit=1)[0]
-        subject = re.sub(
-            r"\b(?:(?:yogun|kotu|siddetli) )?(?:yagmur|kar|sis|dolu|hava(?: sartlari| kosullari)?|"
-            r"hastalik|firtina) (?:nedeniyle|sebebiyle|yuzunden)\b", " ", head + tail,
-        )
-    actor = record_actor(subject)
-    if _UNRELATED.search(subject) and not label_words(subject) & ACTIVITIES:
-        if cancelled and not re.search(r"\d", subject):
+    if not adjacent and not target and not (tag or predicate or issue):
+        return None
+    if cancelled and (marker := _CANCELLED.search(subject)):
+        tail = subject[marker.end():]
+        if _UNRELATED.search(tail) and re.match(r"\s*(?:[(\[,;–—-]|(?:to|for)\b)", tail):
+            return _Annotation(Change.QUESTION, frozenset(), Actor.NEUTRAL, challenge=True)
+    subject = _PARTIAL.sub(" ", _NOT_CANCELLED.sub(" ", subject))
+    subject = NEGATIVE_PAST.sub(" ", _DENIED.sub(" ", _CANCELLED.sub(" ", subject)))
+    if _UNRELATED.search(subject) and not target & (ACTIVITIES | DIMENSIONS.keys()):
+        # Require a simple noun phrase. "Bus" in an unparsed explanation
+        # cannot, on its own, establish an unrelated cancellation.
+        phrase = _UNRELATED.sub(" ", DEFECT.sub(" ", ENTRY_NOUN.sub(" ", subject)))
+        modifiers = {"work", "business", "school", "last", "next", "service", "seferi", "family", "team"}
+        if not label_words(_GLUE.sub(" ", phrase)) - target - modifiers:
             return _Annotation(Change.RETRACT, frozenset(), actor, unrelated=True)
+    subject = _AFFIRMATIVE.sub(" ", _CONFIRM.sub(" ", subject))
+    words = _words(_GLUE.sub(" ", UNCERTAIN.sub(" ", LIMIT.sub(" ", subject))))
+    if words - target and not (tag or wrapped or predicate or issue or _QUALIFIER.search(text)):
         return None
-    subject = _CANCELLED.sub(" ", _CONFIRM.sub(" ", _QUALIFIER.sub(" ", subject)))
-    words = label_words(_GLUE.sub(" ", UNCERTAIN.sub(" ", LIMIT.sub(" ", subject))))
-    target = _TARGET_WORDS & words
-    if not adjacent and not target and not (tag or cancelled):
-        return None
-    if words - target and not (tag or wrapped or cancelled or _QUALIFIER.search(text)):
-        return None
-    if target and not (cancelled or tag or wrapped) and re.search(
+    if target and not (predicate or issue or tag or wrapped) and re.search(
         r"\b(?:missing|pending|unavailable|unrecorded|not recorded|eksik|yok)\b", text,
     ):
         return None
     change = Change.QUESTION
-    if not (uncertain or checkbox or words - target or re.search(r"[\d?]", text)):
-        if cancelled and not confirmed:
+    if not (uncertain or words - target):
+        if predicate and not confirmed:
             change = Change.RETRACT
-        elif confirmed and not cancelled:
+        elif confirmed and not predicate:
             change = Change.CONFIRM
-    return _Annotation(change, target, actor)
+    nearby = bool(re.search(r"\b(?:this|that|bu|su|bunu|sunu)\b", subject)
+                  or actor != Actor.NEUTRAL and (denied or change == Change.CONFIRM))
+    # Preserve the same ownership decision within Actor.OTHER, where
+    # "he cancelled her walk" must not match a walk by the agent.
+    owners = _OWNER.findall(subject) if cancellation else []
+    persons = owners or _words(subject)
+    pronouns = frozenset(PERSONAL_FORMS[w] for w in persons if w in PERSONAL_FORMS)
+    return _Annotation(change, target, actor, nearby=nearby, challenge=bool(predicate or issue),
+                       pronouns=pronouns, ordinal=bool(issue and ORDINAL.search(subject)))
 
 
 def _decision(
@@ -222,25 +418,29 @@ def _observe(
 
 def _correction(
     record: SourceRecord, note: _Annotation, entries: dict[int, Observation], previous: int | None,
-    tokens: tuple[Label, ...], sections: RecordSections,
+    tokens: tuple[Label, ...], sections: RecordSections, *, unbound: bool = False,
 ) -> tuple[Correction, list[int]]:
     if note.unrelated:
         targets = []
-    elif note.target:
+    elif (not unbound and previous is not None and note.nearby
+          and not note.target & (WEEKDAYS | _PARTS) and note.target <= entries[previous].subject):
+        # "I didn't do this walk" beside somebody else's walk must not
+        # jump back to an earlier walk by the speaker.
+        targets = [previous] if note.matches(entries[previous]) else []
+    elif note.target or unbound:
         targets = [
             index for index, item in entries.items()
-            if note.could_describe(item.actor) and not any(
+            if note.matches(item) and not any(
                 note.target & group and item.subject & group and not note.target & item.subject & group
                 for group in _TARGETS
             )
         ]
     else:
-        targets = ([previous] if previous is not None and note.could_describe(entries[previous].actor)
-                   else [])
+        targets = [previous] if previous is not None and note.matches(entries[previous]) else []
     disposition, reason = Disposition.CONTEXT, Reason.OUTSIDE
     if targets:
         item = entries[targets[0]]
-        if (len(targets) != 1 or not note.target <= item.subject or note.actor == Actor.UNCLEAR
+        if (unbound or len(targets) != 1 or not note.target <= item.subject or note.actor == Actor.UNCLEAR
                 or note.actor == Actor.GROUP and item.actor != Actor.GROUP):
             disposition, reason = Disposition.UNRESOLVED, Reason.AMBIGUOUS_TARGET
         elif (note.change == Change.QUESTION
@@ -294,6 +494,7 @@ def contextual_records(
         sections = RecordSections(scope.actor if scope else Actor.NEUTRAL)
         journal: list[SourceRecord] = []
         entries: dict[int, Observation] = {}
+        pending: list[tuple[int, _Annotation, Correction]] = []
         previous: int | None = None
         changes = 0
         for record in document:
@@ -310,8 +511,20 @@ def contextual_records(
                 changes += 1
                 if changes > MAX_CHANGES:
                     raise too_much_evidence()
+                if note.ordinal or note.multiple:
+                    # The second entry need not be the adjacent one, and
+                    # several changes cannot inherit one adjacent subject.
+                    previous = None
                 event, targets = _correction(record, note, entries, previous, tokens, sections)
-                if targets or not note.target or note.change == Change.RETRACT:
+                if note.challenge and event.quantities and matches(record):
+                    # A status sharing a line with a possible value cannot
+                    # silently remove that value or an earlier observation.
+                    raise TurnFailure(FailureKind.AMBIGUOUS, "Which entries are valid measurements?")
+                if note.challenge and not targets and (
+                    previous is None or note.target and (not note.nearby or note.target & (WEEKDAYS | _PARTS))
+                ):
+                    pending.append((len(journal), note, event))
+                if targets or not note.target or note.challenge:
                     amount_count += len(event.quantities)
                     if amount_count > MAX_QUANTITIES:
                         raise too_much_evidence()
@@ -337,6 +550,28 @@ def contextual_records(
                 previous = len(journal)
                 entries[previous] = item
             journal.append(replace(record, evidence=item))
+        # A warning can come first. Challenge possible readings in this
+        # document without treating a later observation as a retraction.
+        for index, note, original in pending:
+            check_cancelled()
+            row = journal[index]
+            possible = entries
+            if not note.target and not note.multiple and original.sections:
+                # A heading can limit a detached warning only if it names
+                # one subject and the section actually records that subject.
+                heading = original.sections[-1]
+                topic = {label.canonical for label in heading.labels} & (ACTIVITIES | DIMENSIONS.keys())
+                if len(topic) == 1 and heading.role != RowRole.UNCERTAIN:
+                    local = {i: item for i, item in entries.items() if heading in item.sections}
+                    if any(item.quantities and topic <= item.subject for item in local.values()):
+                        possible = local
+            event, targets = _correction(row, note, possible, None, original.labels, sections, unbound=True)
+            if targets and validate:
+                validate(row)
+            event = replace(event, sections=original.sections)
+            journal[index] = replace(row, evidence=event)
+            for target in targets:
+                entries[target] = _with_change(entries[target], event)
         for index, record in enumerate(journal):
             item = entries.get(index)
             if item is None:

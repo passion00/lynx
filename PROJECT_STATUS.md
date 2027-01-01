@@ -1,6 +1,6 @@
 # Lynx project status
 
-**Version 0.5.0 · Independent checks for indexed records · Release candidate**
+**Version 0.5.1 · Corrections to indexed measurements · Release candidate**
 
 Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for the PySide6 desktop or `.venv/bin/python lynx.py` for the terminal. Both start with profile selection. Use the [pinned environment](requirements.txt). Before upgrading from 0.2.1 or 0.3.0, close old clients and read [migration, backup and restore](docs/MIGRATION.md). Choose adoption before creating the first profile to bring across existing data. Originals remain in place until verified, deliberate cleanup.
 
@@ -24,11 +24,29 @@ Lynx is experimental, local-first desktop software. Run `./run_lynx_gui.sh` for 
 - Local template tokenization or a conservative byte estimate protects required context and reserves output. The desktop shows context use and optional numeric performance diagnostics.
 - File tools use per-profile permission checks and metadata-only audits. New notes are create-only in the profile's virtual playground. Model weights and voice assets can be shared read-only. Piper playback uses anonymous memory.
 
+## 0.5.1 validation status
+
+**Runtime validation is pending. Hold personal upgrades.** In the independent review of 0.5.0 at `42a1518`, the desktop showed verified totals that included disputed or retracted entries. The same text reached saved replies and the speech interface. Correct arithmetic alone could not detect that the wrong entries were included.
+
+The 0.5.1 selector separates the reason for a change from its subject and binds changes to occurrences within one document. The independent auditor checks the words around each predicate and tests the possible owners and targets against raw authorized lines, including unranked notices. Both checks use original passage text. A warning such as `Bu kayıt hatalı.` can stop a calculation before arithmetic. A failed final check discards the provisional result. See the [record examples and limits](docs/REASONING.md#calculate-from-labeled-records).
+
+The change is local to indexed calculations. There is no migration, index rebuild, dependency, configuration, model or server change. The profile format, encryption, permission checks, telemetry opt-out, history and speech routes stay in place. Existing saved answers are unchanged. Refresh Sources after editing a document.
+
+The original 597 tests and their 3,680 generated pairs are unchanged. The 48 new `test_051_` methods include a separate matrix of 1,152 cases. It varies four activities, two languages, spelling, causes, participants, amounts, record order and passage boundaries. The tests also challenge the auditor with forged journals that preserve every source line, span and fingerprint. Indexed cases cover FTS5 and scan search in plain and protected profiles and changes during verification. Protected desktop cases inspect Actions, saved text and the mock speech argument.
+
+The release driver ran 637 tests on the first 0.5.1 candidate at each of 100% and 150% scale. Both runs reported the same failure. After two walks, `Not sure.` left both measurements in a verified total. The English adjective shares a folded spelling with Turkish `süre` (duration). Both checks treated the qualifier as a field name. This revision separates status phrases from field labels and adds regressions for both readings, including an intact but misleading journal.
+
+**Self-review.** The selector reads the main clause and records its proposed links. The auditor independently scans the original words around each change and checks possible matches across that file. Both rely on a bounded bilingual vocabulary. Unfamiliar expressions can still escape recognition, and a line with competing changes can require clarification even when a reader could resolve it. The existing publication path holds back the calculation until the final evidence and arithmetic checks finish. When the records are disputed, Actions can still show a verified read. History and speech receive only the clarification.
+
+Python syntax and diff checks passed for this revision. Runtime validation is pending. The driver handles the complete offscreen runs, independent cases and historical protected-index checks. No personal upgrade, live inference, audio playback or publication is claimed.
+
 ## 0.5.0 validation status
 
-**Independent validation is pending. Hold personal upgrades.** In 0.4.4 the selector and inventory guard shared the same interpretation of each row. They could both miss a cancellation containing a time or misread a reason in parentheses. Correct arithmetic on the resulting operands could still produce an incorrect verified answer.
+The 31 December independent review of `42a1518` reported 597 distinct passes without skips at 100% scale, all 30 new regressions passing at 150%, and 3,680 generated pairs. The review also reported 108 successful queries against six protected indexes from 0.4.2 through 0.4.4 without rebuilding. On the protected desktop, five controls passed and six additional cases failed at each scale. The failures involved reasons mentioning a missed bus, a Turkish denial and plain duplicate warnings. The review also reproduced the problem with missed trains, late meetings, weights and durations.
 
-In this candidate, `record_evidence` carries source locations, normalized labels, quantities, ownership, sections and the reasons for selection or exclusion. `indexed_evidence` checks the authorized inventory against original passage boundaries. `evidence_audit` independently challenges the proposed occurrences, including unranked lines and changes without measurements. `operand_audit` checks the calculator request and expected value in the recorded units. The final check also compares the worker result and its displayed form with the calculation in standard units. A veto withholds the total and its inputs. A stale source invalidates its handles.
+The following notes describe the earlier development work. In 0.4.4 the selector and inventory guard shared the same interpretation of each row. They could both miss a cancellation containing a time or misread a reason in parentheses. Correct arithmetic on the resulting operands could still produce an incorrect verified answer.
+
+In 0.5.0, `record_evidence` carries source locations, normalized labels, quantities, ownership, sections and the reasons for selection or exclusion. `indexed_evidence` checks the authorized inventory against original passage boundaries. `evidence_audit` independently challenges the proposed occurrences, including unranked lines and changes without measurements. `operand_audit` checks the calculator request and expected value in the recorded units. The final check also compares the worker result and its displayed form with the calculation in standard units. A veto withholds the total and its inputs. A stale source invalidates its handles.
 
 For example, `- Cancelled (rain).` after a Tuesday walk of 10 km leaves Monday's 4 km. If there are several plausible targets or no actual measurement remains, Lynx asks which records to use. The grammar is bounded and cannot resolve arbitrary free text or infer a correction across documents. See the [English and Turkish examples](docs/REASONING.md#calculate-from-labeled-records).
 
@@ -36,7 +54,7 @@ The changes use the existing permission checks and profile-bound indexes. No new
 
 The 567 existing tests are unchanged. The 30 new `test_050_` methods include a deterministic matrix of 3,680 bilingual diaries, injected faults, real foreground turns with FTS5 and scan search, ordinary and protected storage, a reopened protected index with simulated older tokens, and the desktop's saved replies, speech routing and Actions panel.
 
-The isolated driver ran the previous candidate's 28 new regressions at 100% and 150%. Both runs reported the same failure. The auditor blocked a bad total under a nested estimates heading, but the test expected one citation for a file with two matching passages. The revised regression checks both line ranges, distinct passage identities and the shared revision. Additional checks cover clock placement, detached qualifiers and a conflicting message from the arithmetic worker. Only static checks have been performed on this revision. Both complete offscreen suites, independent acceptance cases and checks against historical indexes remain pending. No live model, audio playback, personal upgrade or deployment is claimed.
+The isolated driver ran an earlier 0.5.0 candidate's 28 new regressions at 100% and 150%. Both runs reported the same failure. The auditor blocked a bad total under a nested estimates heading, but the test expected one citation for a file with two matching passages. The revised regression checks both line ranges, distinct passage identities and the shared revision. Additional checks cover clock placement, detached qualifiers and a conflicting message from the arithmetic worker.
 
 ## 0.4.4 validation status
 

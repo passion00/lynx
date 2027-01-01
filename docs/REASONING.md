@@ -1,6 +1,6 @@
 # Reasoning, calculations and document evidence
 
-Lynx 0.5.0 checks each proposed record against the original indexed evidence before calculation and again before accepting the result. The release candidate uses the existing local index without a migration or reindex. [Independent validation is pending](../PROJECT_STATUS.md#050-validation-status).
+Lynx 0.5.1 checks each proposed record against the original indexed evidence before calculation and again before accepting the result. The release candidate uses the existing local index without a migration or reindex. [Independent validation is pending](../PROJECT_STATUS.md#051-validation-status).
 
 ## Try a worksheet
 
@@ -34,6 +34,12 @@ Use a separate labeled line for each measurement. Add the file or folder to **So
 | `Monday walking distance: 4 km`, `Tuesday walking distance: 10 km` | In my notes, how much distance did I walk in total? | 14 km, with both original rows in Actions. |
 | The same two walks followed by `- Cancelled at 8:00.` or `- Cancelled (rain).` | In my notes, how much distance did I walk in total? | 4 km. The time or reason describes the cancellation of Tuesday's walk. |
 | The same two walks followed by `Tuesday’s meeting was cancelled.` | In my notes, how much distance did I walk in total? | 14 km. The meeting is separate from the walks. |
+| `Monday walking distance: 7 km`, `Tuesday walking distance: 11 km`, `- Status: cancelled after I missed the bus.` | In my notes, how much distance did I walk in total? | 7 km from Monday. A missed bus explains the cancellation of Tuesday's walk. |
+| The same two walks followed by `The bus was cancelled.` | In my notes, how much distance did I walk in total? | 18 km. The bus is the subject. |
+| The same two walks followed by `Not sure.` | In my notes, how much distance did I walk in total? | Asks which records are reliable. The uncertainty applies to the preceding walk. |
+| `Pazartesi yürüyüş mesafesi: 7 km`, `Salı yürüyüş mesafesi: 11 km`, `- Bu yürüyüşü yapmadım.` | Notlarımda yürüdüğüm toplam mesafe nedir? | 7 km. The speaker denies doing the preceding walk. |
+| The same Turkish walks followed by `Mükerrer kayıt.` | Notlarımda yürüdüğüm toplam mesafe nedir? | Asks which entries are valid and distinct. Neither distance is offered as a subtotal. |
+| `Monday weight: 2 kg`, `Tuesday weight: 3 kg`, `The second entry is a duplicate.` | In my notes, what is the total weight? | Asks for clarification. The two different values do not establish which reading is correct. |
 | `Pazartesi 4 km yürüdüm.`, `Salı 10 km yürüdüm.`, `- Saat 8'de iptal edildi.` | Notlarımda yürüdüğüm toplam mesafe nedir? | 4 km. Only the first record supplies a calculator input. |
 | `Tuesday walking distance: 10 km`, `- Cancelled.` | In my notes, how much distance did I walk in total? | Asks for a completed measurement. The cancellation supplies no measured distance. |
 | `Monday walking distance: 4 km`, `Tuesday walking distance: under 10 km` | In my notes, how much distance did I walk in total? | Asks for the exact measurement. Neither the bound nor Monday alone answers the question. |
@@ -74,6 +80,14 @@ For these requests, search, reading, calculation and verification fit in four lo
 **Personal totals** depend on the actor in the question. “My notes” identifies a source. “How far did I walk in total?” asks for my activity. Ordinary short diary labels can supply my measurements. Lynx checks pronouns and verb endings before using search aliases. The distinction between `yürüdüm` and `yürüdü` also applies to `koştum/koştu`, `yüzdüm/yüzdü` and `sürdüm/sürdü`. Ask for “total walking distance for everyone” to combine distinct recorded walks across participants. A group activity can leave an individual's share unknown. Unclear authorship, unfamiliar names or conflicting subjects can require clarification.
 
 **Corrections** can appear on a later line in the same document. A following `- Status: cancelled`, `**Durum:** iptal` or `(Cancelled.)` can retract the preceding entry, including at a passage boundary. A specific correction such as `Salı yürüyüşü iptal edildi.` can refer back to a Tuesday walk even after a Wednesday entry. A swim cancellation leaves a walking record alone. If Tuesday lists both a walk and a swim, “Tuesday was cancelled” needs an activity label. Keep the correction in the same file as the measurement. Clock notation and a simple reason can accompany a cancellation. A new measurement, another possible subject or a conflicting completion status may require clarification. With no remaining actual measurements, or with a note like `Estimate only.` or `Henüz tamamlanmadı.`, Lynx asks for clarification.
+
+**Reasons and participants** matter. After a walk, `Cancelled after the meeting ran late.` and `Otobüsü kaçırdığım için iptal ettim.` can withdraw the preceding record. `I cancelled the meeting.` and `Otobüs iptal edildi.` describe a different event. An explicit weekday and activity take priority over proximity. `Salı günü yürümedim.` and `Salı günkü yürüyüşü yapmadım.` both deny the speaker's Tuesday walk. `Salı günü yürümedi.` refers to another person.
+
+`I was unable to walk on Tuesday.` can exclude a Tuesday walk. `I was unable to finish this walk.` leaves the distance covered before stopping unknown. Saying that someone could not cancel a trip also leaves the actual distance open. Give the day, participant and actual measurement if the status is ambiguous.
+
+**Entry warnings** can appear before or after the measurements, with or without a bullet or status label. `Duplicate entry.`, `This entry was duplicated.`, `Yanlış kayıt.` and `Bu kayıt hatalı.` challenge the affected records. A warning can invalidate a proposed total of distances, weights or durations even if it has no numbers. Lynx asks for clarification before arithmetic. Correct the disputed rows and refresh the source. Equal amounts recorded on clearly different days can both count. A warning in a separate file cannot withdraw an entry in this one.
+
+These rules cover short diary entries. A reason can mention another event, but an unfamiliar clause, multiple plausible targets, uncertain ownership or conflicting follow-ups can still require clarification. Keep separate events on separate lines. A cancellation supplies no measured zero. Lynx cannot reconstruct an actual amount from a duplicated or mistaken entry.
 
 **Limits and routes** need an actual measurement. A cap, threshold, `süre sınırı` or `azami ağırlık` can appear in the field name. A route length describes a path. To include the distance in a walking total, give a completed entry such as `Tuesday: I walked the entire 10 km route.` A duration or a shelf length belongs to a different field.
 

@@ -356,7 +356,11 @@ def _matching_lines(
                     raise _question("Whose measurements should I include in this calculation?")
                 if item.reason == Reason.ROUTE:
                     raise _question("Which routes were completed, and what distance was covered?")
-                if item.reason in (Reason.SECTION, Reason.CONFLICT, Reason.AMBIGUOUS_TARGET):
+                if item.reason == Reason.AMBIGUOUS_TARGET:
+                    raise _question("Which labeled measurements does the change affect?")
+                if item.reason == Reason.CONFLICT:
+                    raise _question("Which labeled measurements are valid, distinct and complete?")
+                if item.reason == Reason.SECTION:
                     raise _question("Which labeled measurements are exact and completed?")
             raise _question("What exact value was actually measured for each record?")
         if role == RowRole.AVERAGE:

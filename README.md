@@ -1,4 +1,4 @@
-# Lynx 0.5.0 · Local profiles
+# Lynx 0.5.1 · Local profiles
 
 Lynx is a local-first English and Turkish assistant for Linux. The Cold Signal desktop streams answers from llama.cpp, remembers facts across conversations and can speak completed replies through Piper. Ordinary chat runs offline on a CPU. No paid API, online account, embedding model or dedicated GPU is required.
 
@@ -22,11 +22,13 @@ The launcher resolves its own directory. Use `./run_lynx_gui.sh --version` to ch
 
 **Already on 0.4.0 or 0.4.1**  Keep the existing vault, password, local assets, compatible server and dependency pins. Check that your profile and each backup have the protection you intended. Earlier migration manifests cannot authorize deletion. Preserve the originals and follow the [recovery guidance](docs/MIGRATION.md#existing-040-and-041-profiles). An update cannot restore missing content or protect earlier unprotected archives.
 
-**0.5.0 release candidate**  Independent validation is pending. Hold personal upgrades. Calculations use the original passages in existing indexes, including protected profiles. The update requires no migration, reindex, new dependency, model or settings change. Refresh Sources after editing a file.
+**0.5.1 corrective release candidate**  Independent validation is pending. Hold personal upgrades. Calculations use the original passages in existing indexes, including protected profiles. The update requires no migration, reindex, new dependency, model or settings change. Refresh Sources after editing a file.
 
-Ask “In my notes, how much distance did I walk in total?” With `Monday walking distance: 4 km` and `Tuesday walking distance: 10 km`, both records support 14 km. Add `- Cancelled (rain).` or `- Cancelled at 8:00.` on the next line and only Monday's 4 km remains. A cancelled meeting leaves both walks intact. For “Notlarımda yürüdüğüm toplam mesafe nedir?”, try `Pazartesi 4 km yürüdüm.`, `Salı 10 km yürüdüm.` and `- Saat 8'de iptal edildi.` on separate lines.
+Ask “In my notes, how much distance did I walk in total?” With `Monday walking distance: 7 km` and `Tuesday walking distance: 11 km`, both records support 18 km. Append `- Cancelled after I missed the bus.` and only Monday's 7 km remains. Appending `- The bus was cancelled.` instead leaves both walks intact. For “Notlarımda yürüdüğüm toplam mesafe nedir?”, try `Pazartesi 7 km yürüdüm.`, `Salı 11 km yürüdüm.` and `- Bu yürüyüşü yapmadım.` on separate lines.
 
-Lynx keeps a temporary record of measurements and corrections in document order. A separate check reads the full requested index scope before calculation and again before accepting the answer. Keep one labeled measurement per line. Estimates, limits, unfinished goals, unclear ownership, routes without a completed trip and conflicting changes can require clarification. A source read can still be verified while **Actions** shows no calculator inputs and the reply asks for evidence. See the [bilingual examples and limits](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md#050-validation-status).
+Keep one labeled measurement per line. A warning such as `Duplicate entry.` or `Mükerrer kayıt.` leaves the valid records in doubt. Lynx asks which entries to use and withholds the subtotal from **Actions**, chat history and speech. The source read can still be verified.
+
+Lynx keeps a temporary record of measurements and corrections in document order. A separate check reads the full requested index scope before calculation and again before accepting the answer. Estimates, limits, unfinished goals, unclear ownership, routes without a completed trip and conflicting changes can require clarification. See the [bilingual examples and limits](docs/REASONING.md#calculate-from-labeled-records) and [validation status](PROJECT_STATUS.md#051-validation-status).
 
 ## New installation
 

@@ -1,12 +1,19 @@
 # Changelog
 
+## 0.5.1 · Corrections to indexed measurements · Release candidate
+
+- Distinguish the subject of a cancellation from its reason. A missed train or a meeting running late can explain why a walk was cancelled. A cancelled train or meeting leaves the walk intact.
+- Associate English and Turkish denials with the participant, activity and day. A clear denial can withdraw a recorded trip, including across an indexed passage boundary. Conflicting changes, ambiguous references and a lone retracted record require clarification.
+- Challenge duplicate, mistaken and invalid entries even when a warning has no quantity or status label. Preserve distinct equal measurements on different days. Check the source text independently before arithmetic and again before publishing the result.
+- Keep the existing offline runtime, permissions, profiles, encryption, migration, telemetry opt-out, desktop and index format. No new model, dependency, setting or index rebuild is required. See the [examples and limits](docs/REASONING.md#calculate-from-labeled-records). [Validation is pending](PROJECT_STATUS.md#051-validation-status).
+
 ## 0.5.0 · Independent checks for indexed records · Release candidate
 
 - Build an immutable, turn-local record of observations, section context and corrections from original indexed lines. Keep each occurrence distinct across revisions, files and passages.
 - Audit the proposed inputs against fresh unranked evidence before calculation and during final verification. Check the participants, amounts, units, daily groups and requested operation order. A mismatch discards the provisional calculation.
 - Recognize time and reason annotations in English and Turkish. After a Tuesday walk, `- Cancelled at 8:00.`, `- Cancelled (rain).` and `- Saat 8'de iptal edildi.` can retract just that walk. Unresolved targets and missing measurements require clarification.
 - Show **Evidence** and **Arithmetic** separately in **Actions** alongside the source and answer checks. A mean of undated averages can have verified arithmetic and an inconclusive answer. Keep unverified totals out of history and speech.
-- Preserve the offline runtime, permissions, profile protection, migration, dependencies and index formats. See the [supported forms and limits](docs/REASONING.md#calculate-from-labeled-records). [Independent validation is pending](PROJECT_STATUS.md#050-validation-status).
+- Preserve the offline runtime, permissions, profile protection, migration, dependencies and index formats. See the [0.5.0 validation history and subsequent review](PROJECT_STATUS.md#050-validation-status).
 
 ## 0.4.4 · Context for indexed measurements · Release candidate
 
